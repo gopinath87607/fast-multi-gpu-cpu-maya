@@ -2132,6 +2132,7 @@ struct GArgs {
     __half* h;                // ... or (gate/up) the swiglu as FP16 rows (ldh)
     int ldh;
     float limit;
+    int skip_ge;
 };
 
 // one matrix: y = beta y + H(H(x * suh) W') * svh.  grid (row blocks, n / 128, experts)
@@ -2146,6 +2147,7 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
     const int e0 = a.bounds != nullptr ? a.bounds[e] - a.row0 : 0;
     const int ne = a.bounds != nullptr ? a.bounds[e + 1] - a.bounds[e] : a.m;
+    if (a.skip_ge > 0 && a.bounds != nullptr && ne >= a.skip_ge) return;
     const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
     if (nrows <= 0) return;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -2233,6 +2235,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     float* T = reinterpret_cast<float*>(sm);
     const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
+    if (a.skip_ge > 0 && ne >= a.skip_ge) return;
     const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
     if (nrows <= 0) return;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -4405,6 +4408,7 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     a.h = (__half*) h16;
     a.ldh = ldh;
     a.limit = sa.limit;
+    a.skip_ge = sa.skip_ge;
     const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
     if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, grid, s))
         std::fprintf(stderr, "exl3 set_gate_up: K %g cb %d\n", sa.lay.k2[0] / 2.0, sa.lay.cb);
@@ -4480,6 +4484,7 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     a.ldx = ldh;
     a.y = y;
     a.ldy = ldy;
+    a.skip_ge = sa.skip_ge;
     const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
     if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, grid, s))
         std::fprintf(stderr, "exl3 set_down: K %g cb %d\n", sa.lay.k2[2] / 2.0, sa.lay.cb);

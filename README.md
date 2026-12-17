@@ -17,20 +17,28 @@ see [Credits & License](#credits--license).
 
 ## Verified Speeds (Mixed 4× GPU + 2× CPU Rig)
 
-**Hardware:** 2× RTX 3060 12 GB (PCIe Gen3 x16) + 2× RTX 5060 8 GB (PCIe Gen3 x8), 2× Xeon E5-2680 v4
+**Hardware:** `CUDA0, CUDA3` RTX 3060 12 GB (PCIe Gen3 x16) + `CUDA1, CUDA2` RTX 5060 8 GB (PCIe Gen3 x8), 2× Xeon E5-2680 v4
 (28 physical cores / 56 threads, **AVX-2 only**), 247 GiB DDR4 across 2 NUMA nodes, 1M (`1,048,576`) context,
-`temperature=1.0`, `top_p=0.95`, `reasoning_effort=max`, DSpark + Engram + vision enabled, `VmSwap: 0 kB`,
-`>= 300 MiB` free VRAM per card.
+`temperature=1.0`, `top_p=0.95`, `reasoning_effort=max`, DSpark + Engram + vision enabled, `>= 300 MiB` free VRAM per card
+(`--reserve-mib 300` on `1.60bpw`, `450` on `2.9bpw`), `VmSwap: 0 kB` on `1.60bpw` (and `0 kB` on `2.9bpw` with clean page-cache headroom).
 
-| Model | Config highlights | Code | Prose | 21.2K PF / Decode | Vision | Overall Decode |
-| --- | --- | --- | --- | --- | --- | --- |
-| **DeepSeek-V4.1-Flash-1214 EXL3 1.60bpw** | `STREAM=2`, `AUTO=1`, `PEER_MAX=2`, `OVH=0.0`, `dspark-conf=0.60`, `DRAFT_VRAM=64`, `AVX2_SHUF=1` | **31.04 tok/s** | **23.48 tok/s** | **897.8 / 26.91 tok/s** | **28.86 tok/s** | **27.50 tok/s** (+11.3% vs baseline `24.71`) |
-| **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `OVH=0.0`, `PACKED_INTERLEAVE=2`, `dspark-conf=0.60`, `AVX2_SHUF=1` | **20.7 tok/s** | **18.49 tok/s** | **700.0 / 17.31 tok/s** | **19.64 tok/s** | **19.58 tok/s** (+8.7% vs `AUTO=0` `18.01`) |
-| **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
+| Model | Config highlights | Code (`87` PF / `600` dec) | Prose (`94` PF / `600` dec) | `21.2K` PF (`19.3K` read / `300` dec) | `120K+` Fresh PF | Vision (`227` PF / `256` dec) | Overall Decode |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **DeepSeek-V4.1-Flash-1214 EXL3 1.60bpw** | `DS4_SPLIT=4,6,6,5,8@0,2@1,1@2,8@3`, `RING=512,512,384,512`, `SLAB=32,32,24,32`, `W16=64,64,48,64`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=2,2,2,2`, `CE=0`, `AVX2_SHUF=1` | **45.6 / 24.86 tok/s** | **44.0 / 24.89 tok/s** | **1,101.0 / 23.21 tok/s** (**+23.1%** vs `894.7`) | **1,777.9 tok/s** (`121.3K` read, `68.3 s`, **23.99 tok/s** @ 121K) | **46.6 / 22.80 tok/s** | **24.25 tok/s** (`93.5K` trace: **1,663.3–1,678.0 tok/s**, **+29.8–31.0%** vs `1,281.4`) |
+| **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3`, `RING=320,384,384,320`, `SLAB=16`, `W16=32`, `ENGRAM=1536`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `CE=0`, `AVX2_SHUF=1` | **29.9 / 18.36 tok/s** | **28.1 / 20.16 tok/s** | **749.9 / 17.28 tok/s** (**+7.0%** vs `701.0`) | **1,288.9 tok/s** (`121.3K` read, `94.2 s`) | **33.8 / 16.64 tok/s** | **18.45 tok/s** (`93.5K` trace: **1,169.5 tok/s**, **+8.3%** vs `1,079.7`) |
+| **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
 
-> `DS4_EXL3_STREAM_AUTO=1` replaced static GB/s guesses with measured per-GPU EMA feedback, cutting peer waits
-> **3×** on `1.60bpw` (`0.198–0.334 → 0.080–0.176 ms/job`) and **6–8×** on `2.9bpw` (`0.306–1.074 → 0.046–0.140 ms/job`).
-> On `2.9bpw`, `T=4` decode latency dropped **-30%** (`236.0 → 165.0 ms`) and `T=5` dropped **-15%**.
+> **YOCO + Heterogeneous Prefill Tuning:**
+> - Rebalancing YOCO Pass 1 (`0..20`) per bottleneck — off slow `sm_86` cards on `1.60bpw` (`6,4,4,7 → 4,6,6,5`)
+>   and across `x16`/`x8` PCIe links on `2.9bpw` (`6,4,4,7 → 5,5,5,6`) — plus per-GPU staging rings (`DS4_RING_MB`),
+>   larger attention/workspace slabs (`DS4_ATTN_SLAB_MB`, `DS4_W16_MB`), coalesced H2D DMA (`DS4_STREAM_COALESCE`),
+>   and fat-batch cuBLAS fallback (`DS4_X3_FAT_ROWS=64` + `skip_ge`) raised **`1.60bpw`** `93.5K–93.6K` prefill from
+>   `1,281.4` to **`1,663.3–1,678.0 tok/s`** (**`1,777.9 tok/s`** at `121K` fresh) and **`2.9bpw`** to **`1,169.5 tok/s`**
+>   (**`1,288.9 tok/s`** at `121K` fresh).
+> - `DS4_EXL3_STREAM_AUTO=1` uses GPU `%globaltimer` EMA feedback, cutting peer waits **3×** on `1.60bpw`
+>   (`0.198–0.334 → 0.080–0.176 ms/job`) and **6–8×** on `2.9bpw` (`0.306–1.074 → 0.046–0.140 ms/job`).
+> - `DS4_EXL3_STREAM_CE=0` (SM warp pull) is now recommended over `CE=1` on long multi-turn runs to avoid async
+>   copy-engine `(device not ready)` stalls.
 
 ---
 
@@ -51,20 +59,28 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Mixed EXL3 + dense `mv_any()` split | built-in | [`#1766`](https://github.com/mw00/project-maya/pull/1766) (in v1.2.20) | Splits mixed EXL3 and BF16/GGUF jobs in `mv_any()` |
 | Uneven EXL3 TP & TPS support | `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS` | branch commits | 128-aligned EXL3 slicing for uneven `shared_experts`, `packed_off[4]`, `TP=4` TPS, `MAYA_DS4_TPS_VRAM_OVERLAP` |
 | Growable KV cache | `MAYA_DS4_KV_GROW=1` | port `#1615` | Starts small and grows KV allocation dynamically |
+| Coalesced prefill H2D expert DMA | `DS4_STREAM_COALESCE=1` | local opt | Precomputes contiguous layout equivalence (`l.hl_contig`) at load and collapses 9 `cudaMemcpyAsync` calls per streamed `NH==1` expert into 1 |
+| Fat-batch EXL3 cuBLAS prefill | `DS4_X3_FAT_ROWS=64` | local opt | Routes EXL3 experts with `>= N` rows through zero-extra-VRAM `reconstruct_inner_rows` + `cublasGemmEx`, skipping them cleanly via `exl3::SetArgs::skip_ge` |
+| Per-GPU prompt slab & ring sizing | `DS4_RING_MB`, `DS4_ATTN_SLAB_MB`, `DS4_W16_MB` | local opt | Accepts comma-separated per-GPU values (e.g. `512,512,384,512`) so fast cards get deeper PCIe/compute workspaces without crowding 8 GB cards |
 | Decoder tail / prefill lending / RAM residency | `DS4_TAIL_PREFILL=1`, `DS4_ENGRAM_RAM=1`, `DS4_REQUIRE_ALL_RAM=1`, `--reserve-pct`, `--prefill-chunk-max`, `--ram-resident` | upstream + prior syncs | Full 1M prompt lending, two-pass encoder/decoder prefill, Engram caching, Monitor dashboard, OpenAI/Anthropic/Responses API |
 
-### Key `DS4_EXL3_STREAM` Tuning Knobs
+### Key `DS4_EXL3_STREAM` & Prefill Tuning Knobs
 
 | Env | Typical Value (`1.60bpw` / `2.9bpw`) | Purpose |
 | --- | --- | --- |
 | `DS4_EXL3_STREAM` | `2` / `2` | `1`: owner pull only; `2`: owner + lock-free peer GPU streaming |
-| `DS4_EXL3_STREAM_CE` | `1` / `0` | `0`: SM pull (preserves lazy VRAM headroom on tight `2.9bpw`); `1`: async Copy Engine DMA (`CUDA_MODULE_LOADING=EAGER` recommended) |
+| `DS4_EXL3_STREAM_CE` | `0` / `0` | `0`: SM warp pull (recommended for stability & tight VRAM); `1`: async Copy Engine DMA |
 | `DS4_EXL3_STREAM_AUTO` | `1` / `1` | Dynamically update per-GPU `sm_gbps`/`dma_gbps` via GPU timestamps |
 | `DS4_EXL3_STREAM_PEER_MAX` | `2,2,2,2` / `1` | Max experts per peer GPU per layer window (scalar or comma-list, up to `kPeerSlots=4`) |
 | `DS4_EXL3_STREAM_OWNER_OVH_MS` | `0.25` / `0.25` | Fixed per-owner dispatch overhead bias in ms |
 | `DS4_EXL3_STREAM_PEER_OVH_MS` | `0.10` / `0.10` | Fixed per-peer dispatch overhead bias in ms |
 | `DS4_EXL3_STREAM_CPU_MS` | auto / `0.41` | Initial CPU cost hint per expert unit before EMA warms up |
 | `DS4_PACKED_INTERLEAVE` | `1` / `1` | `1`: interleave layers across NUMA nodes for PCIe bandwidth; `2`: strict per-layer `MPOL_BIND` |
+| `DS4_RING_MB` | `512,512,384,512` / `320,384,384,320` | Prefill H2D pinned staging ring size in MiB (scalar, `auto`, or per-GPU list) |
+| `DS4_ATTN_SLAB_MB` | `32,32,24,32` / `16` | Prefill attention batch slab MiB (scalar or per-GPU list) |
+| `DS4_W16_MB` | `64,64,48,64` / `32` | Prefill FP16 weight scratch MiB (scalar or per-GPU list) |
+| `DS4_X3_FAT_ROWS` | `64` / `64` | Min expert row count routed to `cublasGemmEx` (`0`: disable) |
+| `DS4_STREAM_COALESCE` | `1` / `1` | Coalesce contiguous `NH==1` expert DMA copies (`0`: 9 separate copies) |
 | `MAYA_EXL3_AVX2_SHUF` | `1` / `1` | Enables bit-exact AVX-2 `half_span` 16-bit fold for odd `K2` |
 | `MAYA_DS4_DRAFT_VRAM` | `64` / `32` | Drafter VRAM reserve tuning |
 | `thinking_budget` (config) | `0` (default for DeepSeek) | `0` = unlimited thinking (model closes `</think>` itself, matching official DeepSeek) |
@@ -148,9 +164,7 @@ PORT=9000 ./run.sh          # custom port
    `peer_pull_ring_kernel` run a 1×-unrolled `d4[j] = s4[j]` loop over mapped host memory.
 2. **Keep DSpark drafter experts in VRAM (`DS4_DRAFT_VRAM`).** Live `2.9bpw` logs show `13,090 / 71,280` (18.4%)
    drafter expert picks falling onto the CPU lane before verification even starts.
-3. **Lossless layer compression prototype.** Measure entropy / `zstd` / `lz4` compression ratios on `1.60bpw` and
-   `2.9bpw` expert blobs to store more experts in VRAM and cut PCIe bytes transferred per miss.
-4. **Upstream `v1.2.21` cherry-picks** (`c3ca271b` cache `DS4_IQ_AVX2` once, `1e5b51f9` multi-indexer key rows,
+3. **Upstream `v1.2.21` cherry-picks** (`c3ca271b` cache `DS4_IQ_AVX2` once, `1e5b51f9` multi-indexer key rows,
    `cbf1f90f` per-layer `ExpertStore` size classes / `DS4_STORE_PIN`).
 
 ---

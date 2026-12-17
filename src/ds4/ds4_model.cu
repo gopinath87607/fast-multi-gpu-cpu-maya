@@ -964,6 +964,7 @@ struct Layer {
     // routed experts
     x3::ExpertLayout lay;
     size_t blob = 0;                            // bytes of one expert's blob
+    bool hl_contig = false;                     // NH == 1 && !file_experts: host expert matches l.lay byte-for-byte
     // a mixed-precision quant's layer (a K per expert and part): its experts in classes of one layout -
     // class c: clay[c], cblob[c] bytes, its pieces where cpiece_src / cpiece_bytes say - every expert in VRAM, expert e
     // in slot e at maddr[e] (d_maddr: the same on the device), class c's arena [mix.lo[c], mix.hi[c]); lay and blob are
@@ -6128,8 +6129,23 @@ struct Model::Impl {
     static constexpr int kGfx11Chunk = 4096;
     // a device's chunk dimensions in a group of nm members: its heads' width, wo_a groups and FFN share (the widest
     // member's: member 0 takes split128's odd blocks), the attention's and the indexer's slabs (the indexer's scores
+    // parse scalar or comma-separated per-device env value (empty if unset or blank)
+    static std::string dev_env_tok(const char* name, int dev_id) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return {};
+        std::string s(v);
+        if (s.find(',') == std::string::npos) return s;
+        const int idx = std::max(0, dev_id);
+        size_t start = 0;
+        for (int k = 0;; ++k) {
+            const size_t comma = s.find(',', start);
+            std::string tok = comma == std::string::npos ? s.substr(start) : s.substr(start, comma - start);
+            if (k == idx || comma == std::string::npos) return tok;
+            start = comma + 1;
+        }
+    }
     // rows are the context wide - about 64 MB of them)
-    void chunk_dims(Chunk& c, int nm, size_t mem = 0) const {
+    void chunk_dims(Chunk& c, int nm, size_t mem = 0, int dev_id = -1) const {
         const int NHL = g.heads / head_members(nm), HQ = NHL * g.hd, OG = g.o_groups / head_members(nm);
         int FF = 0, ff0_ = 0;
         if (tp_uneven) splitb(g.ff, tp_blk, nm, 0, ff0_, FF);   // (rot 0: member 0 takes the odd block - the widest)
@@ -6162,15 +6178,15 @@ struct Model::Impl {
                 break;
             }
         }
-        const char* slab_mb = std::getenv("DS4_ATTN_SLAB_MB");
-        const char* w16_mb = std::getenv("DS4_W16_MB");
-        const size_t qb = (slab_mb != nullptr ? (size_t) std::max(1, std::atoi(slab_mb)) : auto_mb) << 20;
+        const std::string slab_s = dev_env_tok("DS4_ATTN_SLAB_MB", dev_id);
+        const std::string w16_s = dev_env_tok("DS4_W16_MB", dev_id);
+        const size_t qb = (!slab_s.empty() ? (size_t) std::max(1, std::atoi(slab_s.c_str())) : auto_mb) << 20;
         c.A = std::max(64, (int) (qb / (size_t) HQ) / 64 * 64);
         c.AI = std::max(32, std::min(128, (int) (((size_t) 64 << 20) / (((size_t) o.max_context + 64) * 4)) / 32 * 32));
         // (DS4_AI_RUN, on unless 0 since v1.1.55: room for a run's own rows; 0: the context's rows, the buffers and expert placement of before)
         static const bool ai_run = [] { const char* e = std::getenv("DS4_AI_RUN"); return e == nullptr || *e == 0 || std::atoi(e) != 0; }();
         c.AIM = ai_run ? std::max(c.AI, 128) : c.AI;
-        c.w16_elems = (w16_mb != nullptr ? (size_t) std::max(1, std::atoi(w16_mb)) : 2 * auto_mb) << 19;
+        c.w16_elems = (!w16_s.empty() ? (size_t) std::max(1, std::atoi(w16_s.c_str())) : 2 * auto_mb) << 19;
     }
 
     // the chunk buffers, or a smaller chunk where they do not fit: what one try allocated given back, the chunk halved
@@ -6324,7 +6340,7 @@ struct Model::Impl {
             const size_t s0 = d.scratch;   // (this device's chunk buffers: d.prompt, not d.scratch)
             chunks[di] = std::make_unique<Chunk>();
             Chunk& c = *chunks[di];
-            chunk_dims(c, (int) groups[(size_t) d.grp].mem.size(), d.free0);
+            chunk_dims(c, (int) groups[(size_t) d.grp].mem.size(), d.free0, d.id);
             if (o.verbose)
                 std::fprintf(stderr, "ds4: CUDA%d prompt slabs: the attention %d rows, the dense weights' FP16 scratch %zu MB\n",
                              d.id, c.A, c.w16_elems >> 19);
@@ -6357,13 +6373,13 @@ struct Model::Impl {
                 // (DS4_RING_MB=auto, opt-in until measured: from this device's VRAM room for experts, what is free now
                 // less --reserve-mib - 64 MB a GB of it, 400 to 1200 MB: the deeper ring lets a prompt queue more of
                 // its likely experts early where the cards cannot hold them, for that much VRAM less for experts)
-                const char* rm = std::getenv("DS4_RING_MB");
+                const std::string rm = dev_env_tok("DS4_RING_MB", d.id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 const double room =
                     std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
                 c.ring_stride = stride;
-                if (rm == nullptr || rm[0] == '\0') {
+                if (rm.empty()) {
                     const double link = link_h2d(d);
                     // (the one-a-batch rule only under 8 GB/s; MAYA_DS4_RING_FAST_LINK=0: on any link, as before)
                     static const bool fast_link = [] {
@@ -6376,8 +6392,8 @@ struct Model::Impl {
                                  d.id, c.ring_n, stride / 1048576.0, c.ring_n / Chunk::kParts,
                                  (double) c.ring_n * stride / 1048576.0, link / 1e9);
                 } else {
-                    size_t mb = (size_t) std::atoi(rm);
-                    if (std::strcmp(rm, "auto") == 0) {
+                    size_t mb = (size_t) std::atoi(rm.c_str());
+                    if (rm == "auto") {
                         mb = (size_t) staging_ring_mb(room);
                         std::fprintf(stderr, "ds4: CUDA%d staging ring (DS4_RING_MB=auto): %.1f GB of VRAM room -> %zu MB\n",
                                      d.id, room / 1e9, mb);
@@ -6582,6 +6598,60 @@ struct Model::Impl {
         }
         return true;
     }
+    static int x3_fat_rows() {
+        static const int n = [] {
+            const char* v = ds4_env("DS4_X3_FAT_ROWS");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 64;
+        }();
+        return n;
+    }
+    // EXL3 expert with >= x3_fat_rows() rows: decode W' once into c.w16 and run cuBLAS FP16 GEMMs using Chunk scratch
+    // (c.w16, c.su, c.sg, c.sh16, c.y) with zero extra VRAM (same math as glm_prefill::x3_run_blas).
+    bool fat_exl3_expert(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
+                         cudaStream_t s, std::string& err) {
+        auto mat = [&](int r) {
+            x3::Mat m;
+            m.trellis = (const uint32_t*) (blob + sa.lay.trellis[r]);
+            m.suh = (const uint16_t*) (blob + sa.lay.suh[r]);
+            m.svh = (const uint16_t*) (blob + sa.lay.svh[r]);
+            m.k = r < 2 ? D : FF;
+            m.n = r < 2 ? FF : D;
+            m.k2 = sa.lay.k2[r];
+            m.cb = sa.lay.cb;
+            return m;
+        };
+        const x3::Mat m0 = mat(0), m1 = mat(1), m2 = mat(2);
+        uint16_t* X0 = (uint16_t*) c.su;
+        uint16_t* X1 = X0 + (size_t) n * D;
+        x3::rows_rot_f16_pair(c.x, D, c.row_tok + row, n, D, m0.suh, m1.suh, X0, X1, s);
+        const float one = 1.0f, zero = 0.0f;
+        x3::reconstruct_inner_rows(m0, c.w16, s);
+        if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, FF, n, D, &one, c.w16, CUDA_R_16F, D, X0, CUDA_R_16F, D,
+                         &zero, c.sg, CUDA_R_32F, 2 * FF, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+            err = "EXL3 busy expert: cublasGemmEx (gate) failed";
+            return false;
+        }
+        x3::reconstruct_inner_rows(m1, c.w16, s);
+        if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, FF, n, D, &one, c.w16, CUDA_R_16F, D, X1, CUDA_R_16F, D,
+                         &zero, c.sg + FF, CUDA_R_32F, 2 * FF, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+            err = "EXL3 busy expert: cublasGemmEx (up) failed";
+            return false;
+        }
+        x3::rows_rot_swiglu_rot_f16(c.sg, 2 * FF, n, FF, m0.svh, m1.svh, m2.suh, sa.limit, c.sh16, s);
+        x3::reconstruct_inner_rows(m2, c.w16, s);
+        const int lr0 = row - a;
+        float* Y = c.y + (size_t) lr0 * D;
+        if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, n, FF, &one, c.w16, CUDA_R_16F, FF, c.sh16, CUDA_R_16F,
+                         FF, &zero, Y, CUDA_R_32F, D, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+            err = "EXL3 busy expert: cublasGemmEx (down) failed";
+            return false;
+        }
+        x3::rows_rot_out(Y, D, n, D, m2.svh, s);
+        return true;
+    }
     // y[r][c] = alpha x16[r] . W[c] for F16 weights W [n][k] (the indexer's weights_proj)
     bool gemm_f16w(Chunk& c, const uint16_t* W, int n, int k, const uint16_t* x16, int ldx, int rows, float alpha,
                    float* y, int ldy, std::string& err) {
@@ -6676,10 +6746,17 @@ struct Model::Impl {
         if (NH == 1) {   // one part: the whole expert in exllamav3's layout, its pieces at hl's offsets
             const uint8_t* p = src != nullptr ? src : parts[0];
             if (l.nm == 1) {
-                for (int r = 0; r < 3; ++r)
-                    ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
-                         cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
-                         cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
+                static const bool coalesce = [] {
+                    const char* v = ds4_env("DS4_STREAM_COALESCE");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (coalesce && l.hl_contig && src == nullptr)
+                    ok = cp(dst, p, l.blob);
+                else
+                    for (int r = 0; r < 3; ++r)
+                        ok = ok && cp(dst + l.lay.trellis[r], p + l.hl.trellis[r], l.piece_bytes[r][0]) &&
+                             cp(dst + l.lay.suh[r], p + l.hl.suh[r], (size_t) l.hl.k[r] * 2) &&
+                             cp(dst + l.lay.svh[r], p + l.hl.svh[r], (size_t) l.hl.n[r] * 2);
             } else {   // member m's part (its FFN columns [f0, f0 + fn)), cut as blob_to_half cuts a blob
                 const Layer& x = member(l, m);
                 const int f0 = x.ff0, fn = x.ffn;
@@ -8213,6 +8290,33 @@ struct Model::Impl {
                         sa.max_rows = rest;
                     }
                 }
+                std::vector<int> x3_fat;
+                if (sa.lay.fmt != gg::kFmtMXFP4 && sa.mix.n == 0 && x3_fat_rows() > 0 && x3::prompt_tc() &&
+                    (!ringed || chunk_par()) && c.blas != nullptr && c.w16 != nullptr && c.sg != nullptr &&
+                    c.su != nullptr && c.sh16 != nullptr && c.w16_elems >= (size_t) FF * D && (D % 128) == 0 &&
+                    (FF % 128) == 0 && c.C >= 2) {
+                    const int fmin = x3_fat_rows();
+                    const int fmax = std::min((int) ((size_t) c.C * c.FF / (2 * (size_t) FF)),
+                                              (int) ((size_t) c.C * c.FF / (size_t) D));
+                    if (fmax >= fmin) {
+                        int rest = 0;
+                        bool any_over = false;
+                        for (int i = i0; i < j; ++i) {
+                            const int r = b[i + 1] - b[i];
+                            if (r >= fmin && r <= fmax) x3_fat.push_back(i);
+                            else {
+                                if (r >= fmin) any_over = true;
+                                rest = std::max(rest, r);
+                            }
+                        }
+                        if (!x3_fat.empty() && !any_over) {
+                            sa.skip_ge = fmin;
+                            sa.max_rows = rest;
+                        } else if (any_over) {
+                            x3_fat.clear();   // (fallback cleanly if any single expert exceeds scratch limit)
+                        }
+                    }
+                }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     if (sa.max_rows > 0)
                         gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
@@ -8226,8 +8330,14 @@ struct Model::Impl {
                                       d.st, err))
                             return false;
                 } else {
-                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    if (sa.max_rows > 0) {
+                        x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                        x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    }
+                    for (const int i : x3_fat)
+                        if (!fat_exl3_expert(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a,
+                                             D, FF, d.st, err))
+                            return false;
                 }
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);
@@ -9559,6 +9669,15 @@ struct Model::Impl {
                     h.bytes = off;
                 }
                 l.hl = l.hls[0];
+                if (!file_experts && NH == 1 && l.nm == 1 && l.n_cls == 1 && l.hl.bytes > 0 && l.hl.bytes == l.blob) {
+                    bool eq = true;
+                    for (int r = 0; r < 3 && eq; ++r)
+                        eq = l.lay.trellis[r] == l.hl.trellis[r] && l.lay.suh[r] == l.hl.suh[r] &&
+                             l.lay.svh[r] == l.hl.svh[r] && l.piece_bytes[r][0] <= l.hl.suh[r] - l.hl.trellis[r] &&
+                             (size_t) l.hl.k[r] * 2 <= l.hl.svh[r] - l.hl.suh[r] &&
+                             l.hl.svh[r] + (size_t) l.hl.n[r] * 2 <= l.blob;
+                    l.hl_contig = eq;
+                }
                 const char* packed = std::getenv("DS4_EXL3_PACKED_HOST");
                 bool eligible = packed && std::atoi(packed) != 0 && !file_experts && NH == 1 &&
                                 l.lay.fmt != gg::kFmtMXFP4 && l.n_cls == 1 && (l.nm == 2 || l.nm == 4) &&
