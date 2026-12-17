@@ -9169,7 +9169,8 @@ def main() -> int:
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else
-                           0 if getattr(svc.template, "inkling", False) else 32768)         if svc.has_think_budget else 0
+                           0 if (getattr(svc.template, "inkling", False) or
+                                 getattr(svc.template, "deepseek", False)) else 32768)   if svc.has_think_budget else 0
     svc.idle_unload_s = idle_unload_setting(cfg, cli=a.idle_unload)
     # GLM-5.3 (glm-dsa): a request that asks for Max itself may think up to 65536 tokens while the budget is the
     # default (the owner, 2026-11-07); a budget the user set applies at every level (Service.think_budget_max)
@@ -9178,6 +9179,8 @@ def main() -> int:
         at_max = f", up to {svc.think_budget_max} when a request asks for Max" \
             if svc.think_budget_max > svc.think_budget else ""
         print(f"[maya] thinking budget: {svc.think_budget} tokens{at_max} (then the answer)", flush=True)
+    elif svc.has_think_budget:
+        print("[maya] thinking budget: unlimited (model closes </think> itself)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
         print("[maya] model management: on (/models/load, /models/unload, /models/sse)", flush=True)

@@ -20,6 +20,7 @@
  "cwd": "/path/to/fast-multi-gpu-cpu-maya",
  "tokenizer": "/path/to/models/DeepSeek-V4.1-Flash-1214/maya-ds4/tokenizer",
  "model_name": "deepseek-v4.1-flash",
+ "thinking_budget": 0,
  "sampling": {
   "temperature": 1.0,
   "top_p": 0.95

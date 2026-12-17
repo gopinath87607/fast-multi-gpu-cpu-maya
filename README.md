@@ -64,6 +64,7 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | `DS4_PACKED_INTERLEAVE` | `1` / `2` | `2`: strict byte-balanced per-layer `MPOL_BIND` across NUMA nodes |
 | `MAYA_EXL3_AVX2_SHUF` | `1` / `1` | Enables bit-exact AVX-2 `half_span` 16-bit fold for odd `K2` |
 | `MAYA_DS4_DRAFT_VRAM` | `64` / default | Drafter VRAM reserve tuning |
+| `thinking_budget` (config) | `0` (default for DeepSeek) | `0` = unlimited thinking (model closes `</think>` itself, matching official DeepSeek) |
 | `--dspark-conf` | `0.60` / `0.60` | DSpark speculative confidence threshold |
 | `--reserve-mib` | `300` / `450` | Free VRAM margin kept on every card (`>= 300 MiB` free) |
 
