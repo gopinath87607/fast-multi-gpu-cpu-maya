@@ -1,0 +1,16 @@
+# Documentation Index (`fast-multi-gpu-cpu-maya`)
+
+| Document | Topic |
+| --- | --- |
+| [DS4-WORK.md](DS4-WORK.md) | Full work log: flags, env vars, benchmarks, dead ends, and Dec 2026 EXL3 streaming results |
+| [ds4-exl3-packs.md](ds4-exl3-packs.md) | EXL3 pack format, layout, and conversion |
+| [ds4-draft-timing.md](ds4-draft-timing.md) | DSpark drafter timing and tuning notes |
+| [ds4-skip-unpicked.md](ds4-skip-unpicked.md) | Skipping unpicked experts during prefill |
+| [DS4_CPU_LANE_ORDER.md](DS4_CPU_LANE_ORDER.md) | CPU lane ordering and core placement |
+| [DS4_PROFILE_REFRESH.md](DS4_PROFILE_REFRESH.md) | Refreshing expert heat profiles |
+| [EXL3-HELPER.md](EXL3-HELPER.md) | EXL3 helper notes |
+| [EXL3_HIP.md](EXL3_HIP.md) | EXL3 on AMD HIP |
+| [EXL3_HIP_SCALAR_ROWS.md](EXL3_HIP_SCALAR_ROWS.md) | Scalar row paths for EXL3 HIP |
+| [EXL3_RDNA4.md](EXL3_RDNA4.md) | EXL3 tuning for RDNA4 |
+| [deepseek-prompt-format.md](deepseek-prompt-format.md) | DeepSeek-V4.1 prompt formatting & tool-call protocol |
+| [RESPONSES.md](RESPONSES.md) | OpenAI Responses API notes |

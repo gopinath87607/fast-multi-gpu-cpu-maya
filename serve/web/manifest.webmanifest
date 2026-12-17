@@ -1,11 +1,11 @@
 {
- "name": "Strata-DeepSeek",
- "short_name": "Strata",
- "description": "DeepSeek-V4.1-Flash on your own machine",
- "start_url": "./",
- "scope": "./",
+ "name": "Project Maya",
+ "short_name": "Maya",
+ "description": "GLM-5.3-Flash on your own machine",
+ "start_url": "../",
+ "scope": "../",
  "display": "standalone",
- "background_color": "#f7f1e6",
- "theme_color": "#f7f1e6",
- "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+ "background_color": "#19191d",
+ "theme_color": "#19191d",
+ "icons": [{"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"}, {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}]
 }

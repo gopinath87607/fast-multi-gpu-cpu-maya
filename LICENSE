@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Gopi (gopinath87607) and the Strata-DeepSeek contributors
+Copyright (c) 2026 Gopi (gopinath87607) and the fast-multi-gpu-cpu-maya contributors
 Copyright (c) 2026 Peasant Smith and the Project Maya contributors
 Copyright (c) 2026 Niko1221 and the Strata contributors
 
@@ -25,6 +25,5 @@ SOFTWARE.
 ---
 
 The ggml CPU kernels under third_party/ggml and the ggml libraries fetched by CMake are MIT-licensed by the
-ggml authors; their license is in third_party/ggml/LICENSE.  This engine's GGUF format, i-quant block
-layouts and CPU dot-product results are matched to llama.cpp/ggml by that license and by their published
-codebooks (third_party/ggml/ggml-common.h).
+ggml authors; their license is in third_party/ggml/LICENSE.  The EXL3 CPU vector kernels follow exllamav3's
+CPU expert kernel (MIT, turboderp).

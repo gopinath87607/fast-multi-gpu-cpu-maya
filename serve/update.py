@@ -69,6 +69,7 @@ class Updater:
         self.error = None
         self.state = None                  # {"state": "updating" | "failed", "to", "started", "error"}
         self.thread = None
+        self.held = {}                     # tag -> this checkout already holds that release (asked of git once)
 
     # ---------------------------------------------------------------- is there a newer release
     def enabled(self) -> bool:
@@ -102,9 +103,23 @@ class Updater:
             self.error = f"GitHub could not be reached ({getattr(e, 'reason', None) or e})"
             self.next_check = time.time() + RETRY_AFTER
 
+    def holds(self, tag: str) -> bool:
+        """This checkout is already at the release `tag` or past it (the tag's commit is in HEAD's history).  A release
+        whose VERSION file was left at the one before (v1.1.86's) would else be offered again after every update, each
+        one a model reload.  No git, no such tag here yet, a shallow clone without it: False, and VERSION decides."""
+        if tag not in self.held:
+            try:
+                ok = ((self.root / ".git").exists() and bool(vtuple(tag))
+                      and git(self.root, "merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD",
+                              timeout=20).returncode == 0)
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            self.held[tag] = ok
+        return self.held[tag]
+
     def newer(self) -> bool:
         cur, new = vtuple(self.current), vtuple(self.latest and self.latest["version"])
-        return bool(cur and new and new > cur)
+        return bool(cur and new and new > cur) and not self.holds(self.latest.get("tag") or "")
 
     # ---------------------------------------------------------------- can this folder update itself
     def blocker(self) -> str | None:
@@ -130,7 +145,7 @@ class Updater:
         return {"current": self.current, "enabled": self.enabled(), "latest": self.latest, "newer": newer,
                 "checked": self.checked or None, "error": self.error, "can_update": newer and why is None,
                 "blocker": why, "state": state,
-                "by_hand": ("git pull, then start Strata-DeepSeek again (./setup.sh or START-MAYA.bat)" if (self.root / ".git").exists()
+                "by_hand": ("git pull, then start Maya again (./setup.sh or START-MAYA.bat)" if (self.root / ".git").exists()
                             else "download the new release from GitHub into a new folder")}
 
     def busy(self) -> bool:
@@ -139,17 +154,18 @@ class Updater:
     # ---------------------------------------------------------------- the update itself
     def start(self, svc) -> dict:
         """Update to the latest release on a thread (after the request in flight; new requests get a 503 meanwhile)."""
-        if not self.newer():
-            raise ValueError("this is the latest version")
-        why = self.blocker()
-        if why:
-            raise ValueError(f"Maya can't update itself here: {why}")
-        if self.busy():
-            raise ValueError("an update is already running")
-        self.state = {"state": "updating", "to": self.latest["version"], "started": time.time(), "error": None}
-        self.thread = threading.Thread(target=self._update, args=(svc, self.latest["tag"]), daemon=True)
-        self.thread.start()
-        return dict(self.state)
+        with self.lock:                                 # two clicks: one update
+            if not self.newer():
+                raise ValueError("this is the latest version")
+            why = self.blocker()
+            if why:
+                raise ValueError(f"Maya can't update itself here: {why}")
+            if self.busy():
+                raise ValueError("an update is already running")
+            self.state = {"state": "updating", "to": self.latest["version"], "started": time.time(), "error": None}
+            self.thread = threading.Thread(target=self._update, args=(svc, self.latest["tag"]), daemon=True)
+            self.thread.start()
+            return dict(self.state)
 
     def _update(self, svc, tag: str):
         with svc.fifo:                                  # the request in flight finishes first

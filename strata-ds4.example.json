@@ -1,17 +1,29 @@
 {
- "exe": "/path/to/Strata-DeepSeek/build/strata-ds4",
+ "exe": "/path/to/fast-multi-gpu-cpu-maya/build/maya-ds4",
  "args": [
-  "--pack", "/path/to/models/DeepSeek-V4.1-Flash/UD-Q8_K_XL/strata-ds4",
-  "--prefill-chunk-max", "8192,8192,16384,16384",
-  "--reserve-pct", "1,1,2,2"
+  "--pack", "/path/to/models/DeepSeek-V4.1-Flash-1214/maya-ds4",
+  "--max-context", "1048576",
+  "--reserve-mib", "450",
+  "--cpu-threads", "28",
+  "--dspark-conf", "0.60",
+  "--prompt-lookup", "on",
+  "--verbose"
  ],
- "cwd": "/path/to/Strata-DeepSeek",
- "tokenizer": "/path/to/models/DeepSeek-V4.1-Flash/UD-Q8_K_XL/strata-ds4/tokenizer",
+ "env": {
+  "DS4_EXL3_STREAM": "2",
+  "DS4_EXL3_STREAM_AUTO": "1",
+  "DS4_EXL3_STREAM_PEER_MAX": "1",
+  "DS4_EXL3_STREAM_PEER_OVH_MS": "0.0",
+  "DS4_PACKED_INTERLEAVE": "2",
+  "MAYA_EXL3_AVX2_SHUF": "1"
+ },
+ "cwd": "/path/to/fast-multi-gpu-cpu-maya",
+ "tokenizer": "/path/to/models/DeepSeek-V4.1-Flash-1214/maya-ds4/tokenizer",
  "model_name": "deepseek-v4.1-flash",
  "sampling": {
   "temperature": 1.0,
   "top_p": 0.95
  },
  "fit_max_tokens": true,
- "log": "/path/to/Strata-DeepSeek/strata-ds4.log"
+ "log": "/path/to/fast-multi-gpu-cpu-maya/maya-ds4.log"
 }

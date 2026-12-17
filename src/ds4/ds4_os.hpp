@@ -5,12 +5,18 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -20,7 +26,7 @@
 #endif
 #include <windows.h>
 #include <psapi.h>   // (K32QueryWorkingSetEx: kernel32's, no psapi.lib)
-#include "strata/platform/commit.hpp"
+#include "maya/platform/commit.hpp"
 #else
 #include <fcntl.h>
 #include <pthread.h>
@@ -31,7 +37,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::ds4::os {
+namespace maya::ds4::os {
 
 using fd_t = intptr_t;
 constexpr fd_t kBadFd = -1;
@@ -69,23 +75,82 @@ inline fd_t open_direct(const std::string& path) {
 }
 /// [off, off + n) through an unbuffered descriptor into dst, a kDirectAlign-aligned buffer of at least
 /// direct_span(off, n) bytes: the file read from off rounded down, so the bytes land at dst + (off % kDirectAlign).
-/// False if a read fails (the caller reads buffered instead).
+/// False if a read fails (the caller reads buffered instead, the same bytes). A descriptor whose read the system
+/// refused (any errno but EFAULT) takes no more unbuffered reads - each later call returns false at once - and the first
+/// refusal is logged with its errno and file. EFAULT (#1076) is the destination's doing, memory O_DIRECT cannot pin:
+/// that call alone returns false (logged once) and the descriptor keeps its unbuffered reads.
 constexpr uint64_t kDirectAlign = 4096;
 inline uint64_t direct_span(uint64_t off, uint64_t n) {
     const uint64_t a0 = off & ~(kDirectAlign - 1), a1 = (off + n + kDirectAlign - 1) & ~(kDirectAlign - 1);
     return a1 - a0;
 }
+#if !defined(_WIN32)
+struct DirectRefused {
+    std::mutex mu;
+    std::vector<int> fds;      // (the refused descriptors)
+    std::atomic<int> n{0};     // (their count: 0 - the reads take no lock)
+    bool said = false;
+    std::atomic<bool> said_dst{false};   // (the EFAULT line: once)
+};
+inline DirectRefused& direct_refused() {
+    static DirectRefused r;
+    return r;
+}
+inline bool direct_is_refused(int fd) {
+    DirectRefused& r = direct_refused();
+    if (r.n.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard<std::mutex> lk(r.mu);
+    return std::find(r.fds.begin(), r.fds.end(), fd) != r.fds.end();
+}
+inline void direct_refuse(int fd, int err) {
+    DirectRefused& r = direct_refused();
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        if (std::find(r.fds.begin(), r.fds.end(), fd) != r.fds.end()) return;
+        r.fds.push_back(fd);
+        r.n.store((int) r.fds.size(), std::memory_order_release);
+        if (r.said) return;
+        r.said = true;
+    }
+    char link[48], path[4096];
+    std::snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    const ssize_t k = ::readlink(link, path, sizeof path - 1);
+    path[k > 0 ? (size_t) k : 0] = '\0';
+    std::fprintf(stderr, "ds4: an unbuffered (O_DIRECT) read of %s was refused (errno %d: %s) - a file whose unbuffered "
+                 "read is refused is read through the page cache from then on (the same bytes)\n",
+                 k > 0 ? path : link, err, std::strerror(err));
+}
+inline void direct_forget(int fd) {   // (the descriptor closed: its number may name another file next)
+    DirectRefused& r = direct_refused();
+    if (r.n.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lk(r.mu);
+    r.fds.erase(std::remove(r.fds.begin(), r.fds.end(), fd), r.fds.end());
+    r.n.store((int) r.fds.size(), std::memory_order_release);
+}
+#endif
 inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
 #if defined(_WIN32)
     (void) f, (void) dst, (void) n, (void) off;
     return false;
 #else
+    if (direct_is_refused((int) f)) return false;
     const uint64_t a0 = off & ~(kDirectAlign - 1), need = direct_span(off, n), want = (off - a0) + n;
     uint8_t* p = (uint8_t*) dst;
     uint64_t got = 0;
     while (got < need) {
         const ssize_t r = ::pread((int) f, p + got, (size_t) std::min<uint64_t>(need - got, 1ull << 30), (off_t) (a0 + got));
-        if (r < 0) return false;
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            if (errno == EFAULT) {   // the destination's doing (memory O_DIRECT cannot pin), not the file's: this call only, the descriptor keeps its unbuffered reads
+                if (!direct_refused().said_dst.exchange(true))
+                    std::fprintf(stderr, "ds4: an unbuffered (O_DIRECT) read was refused with EFAULT: the destination memory cannot be pinned "
+                                 "by O_DIRECT (a hipHostMalloc staging buffer, say) - that read goes through the page cache (the same bytes), "
+                                 "the file's other unbuffered reads go on\n");
+                return false;
+            }
+            direct_refuse((int) f, errno);
+            return false;
+        }
         if (r == 0) break;   // (the file's end: the last aligned read is short)
         got += (uint64_t) r;
         if ((uint64_t) r % kDirectAlign != 0) break;
@@ -93,6 +158,19 @@ inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
     return got >= want;
 #endif
 }
+/// Read an arbitrarily aligned expert span through O_DIRECT into a reusable aligned staging buffer,
+/// then copy its exact bytes to the NUMA destination. A failure leaves the caller to use buffered I/O.
+inline bool copy_direct(fd_t f, uint64_t off, uint64_t n, void* dst, std::vector<uint8_t>& staging) {
+    if (f == kBadFd || n == 0 || off > UINT64_MAX - n || off + n > (uint64_t) INT64_MAX - kDirectAlign) return false;
+    const uint64_t span = direct_span(off, n);
+    if (span > SIZE_MAX - kDirectAlign) return false;
+    staging.resize((size_t) span + kDirectAlign);
+    auto* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(staging.data()) + kDirectAlign - 1) & ~(uintptr_t)(kDirectAlign - 1));
+    if (!pread_direct(f, aligned, n, off)) return false;
+    std::memcpy(dst, aligned + off % kDirectAlign, (size_t) n);
+    return true;
+}
+
 /// Windows: the file opened for unbuffered reads (FILE_FLAG_NO_BUFFERING), for a file no view of this process maps -
 /// unbuffered reads of a mapped file take a slow path there (open_direct); kBadFd elsewhere
 inline fd_t open_unbuffered(const std::string& path) {
@@ -107,18 +185,25 @@ inline fd_t open_unbuffered(const std::string& path) {
 }
 /// [off, off + n) through open_unbuffered's handle (one thread's) into buf, kDirectAlign-aligned and at least
 /// direct_span(off, n) bytes: the bytes land at buf + off % kDirectAlign
-inline bool pread_unbuffered(fd_t f, void* buf, uint64_t n, uint64_t off) {
+inline bool pread_unbuffered_aligned(fd_t f, void* buf, uint64_t n, uint64_t off, uint64_t alignment) {
 #if defined(_WIN32)
-    const uint64_t a0 = off & ~(kDirectAlign - 1), span = direct_span(off, n);
+    if (alignment == 0 || off > UINT64_MAX - n) return false;
+    const uint64_t a0 = off - off % alignment, delta = off - a0;
+    if (delta > UINT64_MAX - n || delta + n > UINT64_MAX - (alignment - 1)) return false;
+    const uint64_t span = (delta + n + alignment - 1) / alignment * alignment;
+    if (span > MAXDWORD) return false;
     OVERLAPPED ov{};
     ov.Offset = (DWORD) a0;
     ov.OffsetHigh = (DWORD) (a0 >> 32);
     DWORD got = 0;
-    return ReadFile((HANDLE) f, buf, (DWORD) span, &got, &ov) && got >= (off - a0) + n;
+    return ReadFile((HANDLE) f, buf, (DWORD) span, &got, &ov) && got >= delta + n;
 #else
-    (void) f, (void) buf, (void) n, (void) off;
+    (void) f, (void) buf, (void) n, (void) off, (void) alignment;
     return false;
 #endif
+}
+inline bool pread_unbuffered(fd_t f, void* buf, uint64_t n, uint64_t off) {
+    return pread_unbuffered_aligned(f, buf, n, off, kDirectAlign);
 }
 /// The same file opened for reads from many threads at once (Windows runs the reads of a synchronous handle one at a
 /// time, so an overlapped one; Linux: a plain descriptor, pread is concurrent anyway)
@@ -181,6 +266,7 @@ inline void close_fd(fd_t f) {
 #if defined(_WIN32)
     CloseHandle((HANDLE) f);
 #else
+    direct_forget((int) f);
     ::close((int) f);
 #endif
 }
@@ -215,6 +301,15 @@ inline bool pread_full(fd_t f, void* dst, uint64_t n, uint64_t off) {
     return true;
 }
 /// The whole file mapped read-only (nullptr: it could not be).
+#if defined(_WIN32)
+/// fd -> the view map_ro returned for it (advise's Windows branch unlocks through the view; a mapping is per fd here,
+/// and a stale entry can only name a dead or reused view - VirtualUnlock on it fails harmlessly).
+inline std::unordered_map<fd_t, const uint8_t*>& view_of_fd() {
+    static std::unordered_map<fd_t, const uint8_t*> r;
+    return r;
+}
+inline std::mutex& view_mu() { static std::mutex m; return m; }
+#endif
 inline void* map_ro(fd_t f, uint64_t bytes) {
     if (bytes == 0) return nullptr;
 #if defined(_WIN32)
@@ -222,6 +317,10 @@ inline void* map_ro(fd_t f, uint64_t bytes) {
     if (m == nullptr) return nullptr;
     void* v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
     CloseHandle(m);   // (the view keeps the mapping)
+    if (v != nullptr) {
+        const std::lock_guard<std::mutex> lk(view_mu());
+        view_of_fd()[(size_t) f] = (const uint8_t*) v;
+    }
     return v;
 #else
     void* p = ::mmap(nullptr, (size_t) bytes, PROT_READ, MAP_SHARED, (int) f, 0);
@@ -232,18 +331,109 @@ inline void unmap(void* p, uint64_t bytes) {
     if (p == nullptr) return;
 #if defined(_WIN32)
     (void) bytes;
+    {
+        const std::lock_guard<std::mutex> lk(view_mu());
+        auto& r = view_of_fd();
+        for (auto it = r.begin(); it != r.end();)
+            it = it->second == p ? r.erase(it) : std::next(it);
+    }
     UnmapViewOfFile(p);
 #else
     ::munmap(p, (size_t) bytes);
 #endif
 }
+/// Demote [p, p + n)'s whole interior pages of this process's working set to the standby list (Windows: VirtualUnlock
+/// on unlocked pages removes them from the working set even though it reports ERROR_NOT_LOCKED - the working set
+/// documentation; a clean file-backed page stays resident and soft-faults back with its contents, so this only makes
+/// it count as available again). Returns the bytes accepted. Interior pages only: an edge page may hold a neighbour's
+/// bytes. Linux has no equivalent for a shared map - its page cache already counts as available.
+inline uint64_t unlock_range(const void* p, uint64_t n) {
+#if defined(_WIN32)
+    if (p == nullptr || n < 4096) return 0;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint64_t pg = si.dwPageSize ? si.dwPageSize : 4096;
+    const uint64_t a = ((uint64_t) (uintptr_t) p + pg - 1) & ~(pg - 1);
+    const uint64_t b = ((uint64_t) (uintptr_t) p + n) & ~(pg - 1);
+    if (b <= a) return 0;
+    SetLastError(ERROR_SUCCESS);
+    const BOOL unlocked = VirtualUnlock((LPVOID) (uintptr_t) a, (SIZE_T) (b - a));
+    // (NOT_LOCKED is the documented success path for pages this process never locked)
+    return unlocked || GetLastError() == ERROR_NOT_LOCKED ? b - a : 0;
+#else
+    (void) p, (void) n;
+    return 0;
+#endif
+}
+
 /// A hint that [off, off + n) of the file is needed soon (need) or not again soon (!need); nothing where the OS has
-/// no such hint for a file (Windows' page cache reads ahead on its own).
+/// no such hint for a file. Windows' !need, where this process maps the file, demotes the range's interior pages out
+/// of its working set (Linux: the page cache is reclaimable and counts as available, so the hint stays a no-op there).
 inline void advise(fd_t f, uint64_t off, uint64_t n, bool need) {
 #if defined(_WIN32)
-    (void) f, (void) off, (void) n, (void) need;
+    if (need || f == kBadFd) return;
+    const uint8_t* base = nullptr;
+    {
+        const std::lock_guard<std::mutex> lk(view_mu());
+        const auto it = view_of_fd().find((size_t) f);
+        if (it == view_of_fd().end()) return;
+        base = it->second;
+    }
+    if (off > UINT64_MAX - n) return;
+    (void) unlock_range(base + off, n);
 #else
     posix_fadvise((int) f, (off_t) off, (off_t) n, need ? POSIX_FADV_WILLNEED : POSIX_FADV_DONTNEED);
+#endif
+}
+
+/// This process's resident working-set bytes (the trimmer's measure; 0: it could not be read).
+inline uint64_t working_set_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pm{};
+    pm.cb = sizeof pm;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pm, pm.cb) ? (uint64_t) pm.WorkingSetSize : 0;
+#else
+    std::FILE* f = std::fopen("/proc/self/statm", "r");
+    if (f == nullptr) return 0;
+    unsigned long long size = 0, resident = 0;
+    const int got = std::fscanf(f, "%llu %llu", &size, &resident);
+    std::fclose(f);
+    return got == 2 ? resident * 4096ull : 0;
+#endif
+}
+
+/// Release only whole source-file pages after their bytes have been copied to private RAM.
+/// Edge pages may contain another tensor or a concurrent reader's bytes: leave them cached.
+/// Windows trims those pages from this process's working set with VirtualUnlock: clean file-backed contents stay
+/// recoverable by a later fault, unlike MEM_RESET. Linux advises DONTNEED. Returns bytes accepted as a hint;
+/// neither interface promises global cache eviction (another process may still map the pages).
+inline uint64_t release_copied_cache(fd_t f, const void* mapped_base, uint64_t off, uint64_t n) {
+#if defined(_WIN32)
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint64_t p = si.dwPageSize;
+    if (mapped_base == nullptr) return 0;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t p = page > 0 ? (uint64_t) page : 0;
+    (void) mapped_base;
+#endif
+    if (f == kBadFd || p == 0 || n == 0 || off > UINT64_MAX - n || off + n > (uint64_t) INT64_MAX - p) return 0;
+    const uint64_t rem = off % p;
+    const uint64_t skip = rem == 0 ? 0 : p - rem;
+    if (skip >= n) return 0;
+    const uint64_t begin = off + skip, end = (off + n) / p * p;
+    if (end <= begin || end > (uint64_t) INT64_MAX) return 0;
+#if defined(_WIN32)
+    void* address = const_cast<uint8_t*>(static_cast<const uint8_t*>(mapped_base)) + begin;
+    SetLastError(ERROR_SUCCESS);
+    const BOOL unlocked = VirtualUnlock(address, (SIZE_T) (end - begin));
+    const DWORD error = GetLastError();
+    // Microsoft's Working Set documentation: unlocked pages are removed even though the call reports NOT_LOCKED.
+    return unlocked || error == ERROR_NOT_LOCKED ? end - begin : 0;
+#else
+    return posix_fadvise((int) f, (off_t) begin, (off_t) (end - begin), POSIX_FADV_DONTNEED) == 0
+               ? end - begin : 0;
 #endif
 }
 
@@ -293,6 +483,7 @@ inline bool resident(const void* p, size_t n) {
 /// read together, so they come and go together: a wrong "yes" costs page faults, a wrong "no" a prefetch.
 inline bool resident_sampled(const void* p, size_t bytes, int samples = 8) {
     if (bytes == 0) return true;
+    if (p == nullptr) return false;
     const uintptr_t pg = 4096, a = (uintptr_t) p, span = bytes - 1;
     samples = std::max(1, std::min(samples, 16));
 #if defined(_WIN32)
@@ -324,7 +515,7 @@ inline void prefetch_cold(const std::vector<std::pair<const void*, size_t>>& ran
     if (all) return prefetch(ranges);
     std::vector<std::pair<const void*, size_t>> cold;
     for (const auto& x : ranges)
-        if (!resident_sampled(x.first, x.second)) cold.push_back(x);
+        if (x.first != nullptr && !resident_sampled(x.first, x.second)) cold.push_back(x);
     prefetch(cold);
 #else
     prefetch(ranges);
@@ -359,9 +550,12 @@ inline void drop_cached(const std::vector<std::pair<uint8_t*, size_t>>& maps, co
 }
 
 /// Anonymous memory on NUMA node `node` of `nodes` (node < 0 or nodes < 2: wherever the first touch puts it), on huge
-/// pages where the OS gives them; nullptr if it cannot be had.
-inline void* anon_alloc(size_t bytes, int node, int nodes) {
+/// pages where the OS gives them and `thp` asks for them; nullptr if it cannot be had.  Linux: the node is preferred,
+/// not required (MPOL_PREFERRED) - a node that fills up (locked Engram tables, another program's memory) lends the rest
+/// from the other nodes, where MPOL_BIND had the kernel end the process with RAM free on the other node (#507)
+inline void* anon_alloc(size_t bytes, int node, int nodes, bool thp = true) {
 #if defined(_WIN32)
+    (void) thp;
     if (node >= 0 && nodes > 1)
         return VirtualAllocExNuma(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE,
                                   (DWORD) node);
@@ -369,11 +563,30 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
 #else
     void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return nullptr;
-    madvise(m, bytes, MADV_HUGEPAGE);
+    if (thp) madvise(m, bytes, MADV_HUGEPAGE);
     if (node >= 0 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
         mask[node / 64] = 1ul << (node % 64);
-        syscall(SYS_mbind, m, bytes, 2 /* MPOL_BIND */, mask, 256, 0);
+        // DS4_MBIND_BIND=1 (opt-in): use MPOL_BIND (2) instead of MPOL_PREFERRED (1) so temporary page cache on one
+        // node cannot silently spill gigabytes of that node's experts onto the other node (default stays MPOL_PREFERRED
+        // for #507).
+        static const int mpol = [] {
+            const char* e = std::getenv("MAYA_DS4_MBIND_BIND");
+            if (e == nullptr) e = std::getenv("DS4_MBIND_BIND");
+            return (e != nullptr && std::atoi(e) != 0) ? 2 /* MPOL_BIND */ : 1 /* MPOL_PREFERRED */;
+        }();
+        if (syscall(SYS_mbind, m, bytes, mpol, mask, 256, 0) != 0) {
+            // (said once: without it the per-node copies land wherever first touch puts them and nothing shows it -
+            //  Docker's default seccomp profile refuses mbind to a container without CAP_SYS_NICE)
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "ds4: mbind to NUMA node %d failed (%s): the RAM copies do not prefer their node "
+                                     "(a container needs SYS_NICE)\n", node, std::strerror(errno));
+        } else if (mpol == 2) {
+            static std::atomic<bool> said_bind{false};
+            if (!said_bind.exchange(true))
+                std::fprintf(stderr, "ds4: NUMA expert allocations use MPOL_BIND (DS4_MBIND_BIND=1)\n");
+        }
     }
     return m;
 #endif
@@ -385,6 +598,167 @@ inline void anon_free(void* p, size_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 #else
     ::munmap(p, bytes);
+#endif
+}
+
+/// A NUMA node's memory as the kernel counts it, bytes: free, and the file cache on its LRU lists - what a reclaim
+/// can take - less the part of it mapped into processes (a model another engine reads in place stays)
+struct NodeMem {
+    uint64_t free = 0, file = 0;
+};
+/// Linux: /sys/devices/system/node/node<N>/meminfo; false where it cannot be read (another OS, no such node)
+inline bool node_mem(int node, NodeMem& m) {
+#if defined(_WIN32)
+    (void) node, (void) m;
+    return false;
+#else
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", node);
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) return false;
+    unsigned long long fr = 0, act = 0, inact = 0, mapped = 0, v = 0;
+    bool got_free = false;
+    char line[160], key[64];
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        if (std::sscanf(line, "Node %*d %63[^:]: %llu", key, &v) != 2) continue;
+        if (std::strcmp(key, "MemFree") == 0) fr = v, got_free = true;
+        else if (std::strcmp(key, "Active(file)") == 0) act = v;
+        else if (std::strcmp(key, "Inactive(file)") == 0) inact = v;
+        else if (std::strcmp(key, "Mapped") == 0) mapped = v;
+    }
+    std::fclose(f);
+    if (!got_free) return false;
+    m.free = (uint64_t) fr << 10;
+    m.file = (uint64_t) (act + inact > mapped ? act + inact - mapped : 0) << 10;
+    return true;
+#endif
+}
+
+/// The file cache to release on a node before `need` bytes are first touched there: what its free memory lacks (and
+/// `slack` for whatever else lands there meanwhile), at most nine tenths of its reclaimable file cache - none where
+/// the node holds the bytes already, or where less than `least` could be released (nothing worth a pass)
+inline uint64_t node_room_short(const NodeMem& m, uint64_t need, uint64_t slack, uint64_t least) {
+    if (m.free >= need + slack) return 0;
+    const uint64_t take = std::min(need + slack - m.free, m.file / 10 * 9);
+    return take >= least ? take : 0;
+}
+
+/// Makes room on NUMA node `node` for `need` bytes about to be first touched there with the node preferred
+/// (anon_alloc).  A node whose free memory is short but whose file cache is not - another model's files read before
+/// this one, the usual state after a switch of models - would lend the bytes from the other nodes (MPOL_PREFERRED falls
+/// back before it reclaims), so a NUMA part's copies end up on the wrong node and what is left for them is too
+/// fragmented for huge pages.  Here a scratch mapping bound to the node, on small pages, is touched - the node's free
+/// memory, then what its reclaim releases of the file cache - and unmapped: the bytes are free on the node, in whole
+/// 2 MB runs where the cache lay in them.  In steps, each only while the node still has that much to give (a bound
+/// allocation the node cannot serve ends in the kernel's OOM killer, #507).  Returns the file cache released, bytes
+/// (0: nothing to do, or the node cannot be bound - a container without SYS_NICE).  Linux only.
+inline uint64_t node_make_room(int node, uint64_t need, int threads) {
+#if defined(_WIN32)
+    (void) node, (void) need, (void) threads;
+    return 0;
+#else
+    constexpr uint64_t kSlack = (uint64_t) 1 << 30, kLeast = (uint64_t) 256 << 20, kStep = (uint64_t) 4 << 30;
+    NodeMem m;
+    if (node < 0 || node >= 256 || !node_mem(node, m)) return 0;
+    const uint64_t take = node_room_short(m, need, kSlack, kLeast);
+    if (take == 0) return 0;
+    const uint64_t free0 = m.free, want = free0 + take;   // (the mapping takes the node's free memory first)
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t ps = page > 0 ? (uint64_t) page : 4096;
+    std::vector<std::pair<void*, uint64_t>> held;
+    uint64_t done = 0;
+    unsigned long mask[4] = {0, 0, 0, 0};
+    mask[node / 64] = 1ul << (node % 64);
+    while (done < want) {
+        const uint64_t step = std::min(kStep, want - done);
+        // (the node's memory now: a step it can no longer give is not asked of it)
+        if (!node_mem(node, m) || m.free + m.file / 10 * 9 < step) break;
+        void* p = ::mmap(nullptr, step, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        madvise(p, step, MADV_NOHUGEPAGE);
+        if (syscall(SYS_mbind, p, step, 2 /* MPOL_BIND */, mask, 256, 0) != 0) {
+            ::munmap(p, step);
+            break;
+        }
+        const int nt = (int) std::max<uint64_t>(1, std::min<uint64_t>((uint64_t) std::max(1, threads), step / ps));
+        std::vector<std::thread> th;
+        for (int t = 0; t < nt; ++t)
+            th.emplace_back([=] {
+                volatile uint8_t* b = (volatile uint8_t*) p;
+                const uint64_t pages = step / ps, a = pages * (uint64_t) t / (uint64_t) nt * ps,
+                               e = pages * (uint64_t) (t + 1) / (uint64_t) nt * ps;
+                for (uint64_t o = a; o < e; o += ps) b[o] = 1;
+            });
+        for (auto& t : th) t.join();
+        held.push_back({p, step});
+        done += step;
+    }
+    for (auto& h : held) ::munmap(h.first, h.second);
+    return done > free0 ? done - free0 : 0;
+#endif
+}
+
+/// First touches a fresh anonymous mapping now (its own policy and page size decide where and how the pages land):
+/// the kernel's MADV_POPULATE_WRITE (Linux 5.14), else a zero written a page - so only before anything is stored
+/// there.  Linux only; elsewhere nothing.
+inline void populate_fresh(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) p, (void) bytes;
+#else
+    if (p == nullptr || bytes == 0) return;
+    if (madvise(p, bytes, 23 /* MADV_POPULATE_WRITE */) == 0) return;
+    const long page = sysconf(_SC_PAGESIZE);
+    const uint64_t ps = page > 0 ? (uint64_t) page : 4096;
+    volatile uint8_t* b = (volatile uint8_t*) p;
+    for (uint64_t o = 0; o < bytes; o += ps) b[o] = 0;
+#endif
+}
+
+/// The kernel's pool of explicit 2 MB huge pages (reserved by the admin: `sysctl vm.nr_hugepages=N`): the bytes a new
+/// mapping can still take from it (free less already reserved); 0 where there is none or it cannot be read, and on
+/// Windows.  MemAvailable does not count this pool.
+constexpr size_t kHuge2M = (size_t) 2 << 20;
+inline uint64_t huge2m_free() {
+#if defined(_WIN32)
+    return 0;
+#else
+    auto num = [](const char* path) -> uint64_t {
+        std::FILE* f = std::fopen(path, "r");
+        if (f == nullptr) return 0;
+        unsigned long long v = 0;
+        const bool ok = std::fscanf(f, "%llu", &v) == 1;
+        std::fclose(f);
+        return ok ? (uint64_t) v : 0;
+    };
+    const uint64_t fr = num("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages"),
+                   rs = num("/sys/kernel/mm/hugepages/hugepages-2048kB/resv_hugepages");
+    return fr > rs ? (fr - rs) * kHuge2M : 0;
+#endif
+}
+
+/// Anonymous memory on explicit 2 MB pages from that pool (MAP_HUGETLB): `bytes` rounded up to whole pages, `*got` the
+/// size mapped (what anon_free takes back), NUMA node `node` of `nodes` preferred as anon_alloc does.  The pages are
+/// reserved at the call, so a mapping it returns does not fault for want of them later; nullptr: the pool cannot hold
+/// it (or Windows).  Unlike a transparent-huge-page arena, a pin (cudaHostRegister) of it keeps its 2 MB pages.
+inline void* huge_alloc(size_t bytes, int node, int nodes, size_t* got) {
+#if defined(_WIN32)
+    (void) bytes, (void) node, (void) nodes, (void) got;
+    return nullptr;
+#else
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+    const size_t hb = (bytes + kHuge2M - 1) / kHuge2M * kHuge2M;
+    void* m = ::mmap(nullptr, hb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT),
+                     -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    if (node >= 0 && nodes > 1) {
+        unsigned long mask[4] = {0, 0, 0, 0};
+        mask[node / 64] = 1ul << (node % 64);
+        syscall(SYS_mbind, m, hb, 1 /* MPOL_PREFERRED */, mask, 256, 0);
+    }
+    if (got != nullptr) *got = hb;
+    return m;
 #endif
 }
 
@@ -481,11 +855,11 @@ inline Commit commit() {
     if (GlobalMemoryStatusEx(&s)) {
         c.limit = (uint64_t) s.ullTotalPageFile;
         // (+ what a page file Windows manages may still grow by)
-        c.avail = (uint64_t) s.ullAvailPageFile + strata::platform::commit_growth((uint64_t) s.ullTotalPhys);
+        c.avail = (uint64_t) s.ullAvailPageFile + maya::platform::commit_growth((uint64_t) s.ullTotalPhys);
         c.ram = (uint64_t) s.ullTotalPhys;
     }
 #endif
     return c;
 }
 
-}  // namespace strata::ds4::os
+}  // namespace maya::ds4::os

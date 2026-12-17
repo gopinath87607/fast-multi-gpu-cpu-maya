@@ -1,23 +1,23 @@
-// src/kernels/cuda/glm_batch.cu - see include/strata/kernels/glm_batch.hpp.
+// src/kernels/cuda/glm_batch.cu - see include/maya/kernels/glm_batch.hpp.
 //
 // Every kernel here is the batched twin of a one-token kernel in glm_fast.cu with the same per-token arithmetic
 // (same operation order where the order is observable), so a prompt read in chunks leaves the state the token path
 // would have left up to float rounding - the projections around them (FP16 tensor-core GEMMs instead of q8_1 dot
 // products) are where the two paths really differ, as llama.cpp's batched and one-token paths do.
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // rocWMMA (the f16q prompt attention) knows gfx11 and gfx12 only: its config.hpp stops a device pass for any other
 // architecture (RDNA 2, gfx1030) with a static_assert, so that pass leaves it out and compiles the f16q kernel empty -
 // a GPU without WMMA never takes f16q (glm_prefill.cu's mla_attn_path).  The host pass reads it only when the build
-// targets WMMA-capable archs (hip_backend.cmake's STRATA_HAS_WMMA) - an RDNA 2-only build skips the include entirely,
+// targets WMMA-capable archs (hip_backend.cmake's MAYA_HAS_WMMA) - an RDNA 2-only build skips the include entirely,
 // so it links without the rocWMMA headers (ROCm 7 no longer ships them).
-#if (!(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && STRATA_HAS_WMMA) || \
+#if (!(defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && MAYA_HAS_WMMA) || \
     ((defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
     defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)))
-#define STRATA_ROCWMMA 1
+#define MAYA_ROCWMMA 1
 #else
-#define STRATA_ROCWMMA 0
+#define MAYA_ROCWMMA 0
 #endif
-#if STRATA_ROCWMMA
+#if MAYA_ROCWMMA
 // The HIP bf16/fp8 headers rocWMMA pulls in define the __shfl_*_sync names that the force-included hip_compat macros
 // remap; hide the macros while they are read.
 #pragma push_macro("__shfl_xor_sync")
@@ -35,13 +35,13 @@
 #pragma pop_macro("__shfl_sync")
 #endif
 #endif
-#include "strata/kernels/glm_batch.hpp"
+#include "maya/kernels/glm_batch.hpp"
 #include "dsa_topk.cuh"
 #include "glm_lat8.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 #include <mma.h>
 #endif
 
@@ -53,18 +53,41 @@
 #include <cstring>
 #include <vector>
 
-namespace strata::kernels::glmb {
+#if !defined(MAYA_USE_HIP)
+#include "maya/core/glm_ampere_safety.hpp"
+#include "glm_prompt_dsa.cuh"   // dsa_indexer below
+#endif
+
+namespace maya::kernels::glmb {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 __device__ __forceinline__ float warp_max(float v) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x201f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101f)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
+#endif
 }
 // block-wide sum; every thread gets the total.  sh: >= 32 floats.  blockDim % 32 == 0.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
@@ -90,6 +113,11 @@ void check(const char* what) {
         std::fprintf(stderr, "glm_batch %s: %s\n", what, cudaGetErrorString(e));
         g_errors.fetch_add(1, std::memory_order_relaxed);
     }
+}
+// a shape a kernel cannot take: refused before the launch and counted like a failed launch (B2.2)
+void refused(const char* what, int n) {
+    std::fprintf(stderr, "glm_batch %s: shape %d unsupported (refused)\n", what, n);
+    g_errors.fetch_add(1, std::memory_order_relaxed);
 }
 unsigned nblk(int64_t n, int b = 256) { return (unsigned) ((n + b - 1) / b); }
 
@@ -353,6 +381,72 @@ __global__ void __launch_bounds__(256) kda_rec_kernel(const float* __restrict__ 
 // ---- kda_rec in three parts (kda_rec_split): the prologue and the output gate as parallel kernels, the
 //      recurrence with KJ value columns a block - each head over 128 / KJ blocks, 3 barriers a token, the next
 //      token's key-dim values loaded while this one computes
+#if defined(MAYA_USE_HIP)
+// HIP-only 1-wave-per-head float4 vectorized KDA prep/out (4 heads/block, zero __syncthreads(), pure warp_sum).
+__global__ void __launch_bounds__(128)
+kda_prep_hip_kernel(float* __restrict__ q, float* __restrict__ k, float* __restrict__ g1,
+                    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+                    float lb, int n_head, int T) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int th = (int) blockIdx.x * 4 + warp;
+    if (th >= T * n_head) return;
+    const int h = th % n_head;
+    const size_t base4 = (size_t) th * 32 + lane;
+    float4* q4 = (float4*) q;
+    float4* k4 = (float4*) k;
+    float4* g4 = (float4*) g1;
+    const float4* db4 = (const float4*) (dt_bias + (size_t) h * 128);
+    const float4 qv = q4[base4];
+    const float4 kv = k4[base4];
+    const float4 gv = g4[base4];
+    const float4 db = db4[lane];
+    float ssq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+    float ssk = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        ssq += __shfl_xor_sync(0xffffffffu, ssq, o);
+        ssk += __shfl_xor_sync(0xffffffffu, ssk, o);
+    }
+    const float rq = rsqrtf(ssq + 1e-6f);
+    const float rk = rsqrtf(ssk + 1e-6f);
+    const float neg_a = -ssm_a[h];
+    q4[base4] = make_float4(qv.x * rq, qv.y * rq, qv.z * rq, qv.w * rq);
+    k4[base4] = make_float4(kv.x * rk, kv.y * rk, kv.z * rk, kv.w * rk);
+    g4[base4] = make_float4(
+        __expf(lb * dsigmoid((gv.x + db.x) * neg_a)),
+        __expf(lb * dsigmoid((gv.y + db.y) * neg_a)),
+        __expf(lb * dsigmoid((gv.z + db.z) * neg_a)),
+        __expf(lb * dsigmoid((gv.w + db.w) * neg_a)));
+}
+
+__global__ void __launch_bounds__(128)
+kda_out_hip_kernel(const float* __restrict__ o_raw, const float* __restrict__ g2_raw,
+                   const float* __restrict__ norm_w, float eps, int n_head, int T,
+                   __half* __restrict__ out) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int th = (int) blockIdx.x * 4 + warp;
+    if (th >= T * n_head) return;
+    const size_t base4 = (size_t) th * 32 + lane;
+    const float4 ov = ((const float4*) o_raw)[base4];
+    const float4 gv = ((const float4*) g2_raw)[base4];
+    const float4 nw = ((const float4*) norm_w)[lane];
+    const float sc = rsqrtf(128.0f);
+    const float o0 = ov.x * sc, o1 = ov.y * sc, o2 = ov.z * sc, o3 = ov.w * sc;
+    float ss = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = rsqrtf(ss / 128.0f + eps);
+    const __half2 h01 = __floats2half2_rn(o0 * inv * nw.x * dsigmoid(gv.x), o1 * inv * nw.y * dsigmoid(gv.y));
+    const __half2 h23 = __floats2half2_rn(o2 * inv * nw.z * dsigmoid(gv.z), o3 * inv * nw.w * dsigmoid(gv.w));
+    uint2 u;
+    __builtin_memcpy(&u.x, &h01, 4);
+    __builtin_memcpy(&u.y, &h23, 4);
+    ((uint2*) out)[base4] = u;
+}
+#endif
+
 __global__ void __launch_bounds__(128) kda_prep_kernel(float* __restrict__ q, float* __restrict__ k,
                                                        float* __restrict__ g1, const float* __restrict__ dt_bias,
                                                        const float* __restrict__ ssm_a, float lb, int n_head) {
@@ -663,7 +757,7 @@ __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restric
         for (int i = threadIdx.x; i < n_vis * kpool; i += blockDim.x) cells[i] = i;
     } else {
         // the top pools in rank order, O(n_vis) - src/kernels/cuda/dsa_topk.cuh
-        strata::kernels::dsa::select_top_pools(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
+        maya::kernels::dsa::select_top_pools(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
     }
     __syncthreads();
     if (threadIdx.x == 0 && tail) {
@@ -784,7 +878,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     }
 }
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 // The same attention on the tensor cores (sm_70+): block = (token, 16 heads), 8 warps.  The token's cells are walked
 // in chunks of 32: their latent rows go to FP16 in shared memory, the scores S = Q16 . L^T come from the tensor cores
 // (two 16-cell tiles, the K = 512 split in four quarters across the warps and summed), the softmax is the online one
@@ -1050,11 +1144,457 @@ __global__ void __launch_bounds__(256) mla_attn_tc2_kernel(const float* __restri
 #endif
 }
 
+// The tc2 attention in ONE pass (Volta's default; MAYA_GLM_PREFILL_ATTN=tc2 runs tc2).  tc2 walks a token's cells
+// twice - the gather and Q.K^T once for the softmax's max / sum and again for P - because a wmma accumulator's layout
+// is not known on Volta, so O could not be rescaled in registers.  mma.sync.m8n8k4's is (the layout measured on a
+// V100): here Q.K^T stays on wmma (into shared memory, as tc2), the online softmax keeps each head's max and sum and
+// writes P (FP16) and the rescale factor, and P.V runs on mma.m8n8k4 with O in registers - warp w owns heads 16 (w & 1)
+// .. +15 and dims 128 (w >> 1) .. +127 (8 groups of 16: 64 floats a lane), rescaled by its rows' factors each tile. The
+// next tile's latent rows are read into registers while this one computes (Volta has no cp.async).  The design follows
+// 1CatAI/1Cat-vLLM #1092 / #1125 (one pass, FP32 scores and softmax, FP16 operands, F32 sums); the code is this file's.
+// Same block, tiles and shared memory as tc2: block = (token, 32 heads), 256 threads.
+// The m8n8k4 layout (sm_70): a warp's 4 quad pairs qp = (L >> 2) & 3 each compute an 8 x 8 block - rows 8 (qp & 1) ..,
+// columns 8 (qp >> 1) ..; A row 8 rb + (L & 3) + 4 (L >= 16) holds k 0..3; .row B: lane L holds k row L & 3, columns
+// 4 (L >= 16) + i of its block; accumulator c[i]: row (L & 1) + (i & 2) + 4 (L >= 16), column (i & 4) + (L & 2) + (i & 1).
+__device__ __forceinline__ void v7_mma884rr(float* c, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    (void) c, (void) a0, (void) a1, (void) b0, (void) b1;   // Pascal: never launched (major == 7 only)
+#else
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#endif
+}
+constexpr size_t kV7Smem = kT2Smem + (size_t) T2_H * 4;   // tc2's, and the heads' rescale factors
+// SPLIT (the decode, mla_decode_v70): one token's cells in splits of cblk, block (split, 32 heads) - its context
+// unnormalised and its heads' max and sum go to part[split][head][KV + 2] for mla_dec_combine_kernel (n_sel_max is the
+// token's cell count, n_sel_arr unused); else the prompt's block (token, 32 heads) over all its cells
+template <bool SPLIT>
+__global__ void __launch_bounds__(256, 1) mla_attn_v70_kernel(const float* __restrict__ q_abs,
+                                                              const uint16_t* __restrict__ lat,
+                                                              const int* __restrict__ cells_all,
+                                                              const int* __restrict__ n_sel_arr, int n_sel_max,
+                                                              int n_head, float scale, float* __restrict__ ctx, bool q8,
+                                                              int cblk = 0, float* __restrict__ part = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // Pascal (sm_6x): no tensor cores - mla_attn launches this on Volta only
+#else
+    using namespace nvcuda;
+    constexpr int KV = 512, RPT = T2_C * (KV / 8) / 256;   // a tile's 16-byte row pieces a thread
+    static_assert(T2_H == 32 && T2_C == 32 && T2_KP == 2 && T2_TPH == 8 && T2_CPT == 4, "the v70 roles assume tc2's tiles");
+    extern __shared__ __align__(128) unsigned char v7_sm[];
+    __half* sq = (__half*) v7_sm;                           // T2_H x T2_LD
+    __half* srow = sq + T2_H * T2_LD;                       // T2_C x T2_LD
+    float* spart = (float*) (srow + T2_C * T2_LD);          // T2_KP x T2_H x T2_C
+    __half* sp16 = (__half*) (spart + T2_KP * T2_H * T2_C); // T2_H x T2_CP
+    float* sm = (float*) (sp16 + T2_H * T2_CP);             // T2_H max
+    float* sl = sm + T2_H;                                  // T2_H sums
+    float* sc = sl + T2_H;                                  // T2_H this tile's rescale
+    __shared__ int s_cell[T2_C];
+    const int t = SPLIT ? 0 : blockIdx.x, h0 = blockIdx.y * T2_H, tid = threadIdx.x, wp = tid >> 5, L = tid & 31;
+    // the cells [cb0, ns) of the token: all of them, or the split's
+    const int cb0 = SPLIT ? blockIdx.x * cblk : 0;
+    const int ns = SPLIT ? min(n_sel_max, cb0 + cblk) : n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    const float* qa = q_abs + ((size_t) t * n_head + h0) * KV;
+    for (int i = tid; i < T2_H * KV; i += 256) sq[(i / KV) * T2_LD + i % KV] = __float2half_rn(qa[i]);
+    if (tid < T2_H) {
+        sm[tid] = -INFINITY;
+        sl[tid] = 0.0f;
+    }
+    // Q.K^T roles (tc2's): score tile (st_r, st_c), k-part kp
+    const int st_c = wp & 1, st_r = (wp >> 1) & 1, kp = wp >> 2;
+    // softmax roles: head hh, its columns c0 .. c0 + 3
+    const int hh = tid / T2_TPH, c0 = (tid % T2_TPH) * T2_CPT;
+    // P.V roles: the warp's 16 heads (pr) and 128 dims (cbase); the lane's quad pair (rb, cb), j, hi
+    const int pr = wp & 1, cbase = (wp >> 1) * 128;
+    const int j = L & 3, hi = L >> 4, qp = (L >> 2) & 3, rb = qp & 1, cb = qp >> 1;
+    const int ra = 8 * rb + (L & 1) + 4 * hi;   // the lane's accumulator rows ra, ra + 2 of the warp's 16
+    float o[8][8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[g][i] = 0.0f;
+    uint4 pre[RPT];
+    const auto fetch = [&](int i0) {
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            const int cell = i0 + rr < ns ? cl[i0 + rr] : -1;
+            pre[r] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                     : q8      ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
+                               : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+        }
+    };
+    if (ns > cb0) fetch(cb0);
+    for (int i0 = cb0; i0 < ns; i0 += T2_C) {
+        __syncthreads();   // (the last tile's P.V has read srow and sp16)
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            *(uint4*) (srow + rr * T2_LD + c8 * 8) = pre[r];
+        }
+        if (tid < T2_C) s_cell[tid] = i0 + tid < ns ? cl[i0 + tid] : -1;
+        __syncthreads();
+        if (i0 + T2_C < ns) fetch(i0 + T2_C);   // in flight while this tile computes
+        {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+            wmma::fill_fragment(sacc, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < T2_KW; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, sq + st_r * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::load_matrix_sync(fb, srow + st_c * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::mma_sync(sacc, fa, fb, sacc);
+            }
+            wmma::store_matrix_sync(spart + kp * T2_H * T2_C + st_r * 16 * T2_C + st_c * 16, sacc, T2_C,
+                                    wmma::mem_row_major);
+        }
+        __syncthreads();
+        {
+            float sv[T2_CPT];
+            float mt = -INFINITY;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const int c = c0 + jj;
+                const float v = spart[hh * T2_C + c] + spart[T2_H * T2_C + hh * T2_C + c];
+                sv[jj] = s_cell[c] >= 0 ? v * scale : -INFINITY;
+                mt = fmaxf(mt, sv[jj]);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, x));
+            const float mo = sm[hh], mn = fmaxf(mo, mt);
+            float ps = 0.0f;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const float p = sv[jj] > -INFINITY ? expf(sv[jj] - mn) : 0.0f;
+                ps += p;
+                sp16[hh * T2_CP + c0 + jj] = __float2half_rn(p);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, x);
+            __syncwarp();
+            if (tid % T2_TPH == 0) {
+                const float corr = mo > -INFINITY ? expf(mo - mn) : 0.0f;
+                sl[hh] = sl[hh] * corr + ps;
+                sm[hh] = mn;
+                sc[hh] = corr;
+            }
+        }
+        __syncthreads();
+        // O = O * corr + P V: A = P's row (16 pr +) 8 rb + j + 4 hi, cells 4 st ..; B (.row) = the latent row 4 st + j,
+        // dims cbase + 16 g + 8 cb + 4 hi ..
+        {
+            const float k0 = sc[pr * 16 + ra], k1 = sc[pr * 16 + ra + 2];
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[g][i] *= ((i >> 1) & 1) ? k1 : k0;
+#pragma unroll
+            for (int st = 0; st < T2_C / 4; ++st) {
+                const uint2 a = *(const uint2*) (sp16 + (pr * 16 + 8 * rb + j + 4 * hi) * T2_CP + 4 * st);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint2 b = *(const uint2*) (srow + (4 * st + j) * T2_LD + cbase + 16 * g + 8 * cb + 4 * hi);
+                    v7_mma884rr(o[g], a.x, a.y, b.x, b.y);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if constexpr (SPLIT) {   // the split's partial: the context as summed (unnormalised), then each head's max and sum
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+            const int hl = pr * 16 + ra + 2 * x;
+            float* orow = part + ((size_t) blockIdx.x * n_head + h0 + hl) * (KV + 2) + cbase;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    if (((i >> 1) & 1) != x) continue;
+                    orow[16 * g + 8 * cb + (i & 4) + (L & 2)] = o[g][i];
+                    orow[16 * g + 8 * cb + (i & 4) + (L & 2) + 1] = o[g][i + 1];
+                }
+        }
+        if (tid < T2_H) {
+            float* ph = part + ((size_t) blockIdx.x * n_head + h0 + tid) * (KV + 2);
+            ph[KV] = sm[tid];
+            ph[KV + 1] = sl[tid];
+        }
+    } else {
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+            const int hl = pr * 16 + ra + 2 * x;
+            const float Ls = sl[hl];
+            const float inv = Ls > 0.0f ? 1.0f / Ls : 0.0f;
+            float* orow = ctx + ((size_t) t * n_head + h0 + hl) * KV + cbase;
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; i += 2) {
+                    if (((i >> 1) & 1) != x) continue;
+                    *(float2*) (orow + 16 * g + 8 * cb + (i & 4) + (L & 2)) =
+                        make_float2(o[g][i] * inv, o[g][i + 1] * inv);
+                }
+        }
+    }
+#endif
+}
+
+// mla_decode_v70's merge of its splits' partials: a block per (head, 128 columns), the splits' weights once into shared
+// memory (exp(m_split - M)), then one coalesced pass over the splits' rows; ctx = sum w O / sum w l
+__global__ void __launch_bounds__(128) mla_dec_combine_kernel(const float* __restrict__ part, int n_split, int n_head,
+                                                              float* __restrict__ ctx) {
+    constexpr int KV = 512;
+    __shared__ float s_w[64];
+    __shared__ float s_L;
+    const int h = blockIdx.x, tid = threadIdx.x;
+    const size_t st = (size_t) n_head * (KV + 2);
+    const float* ph = part + (size_t) h * (KV + 2);
+    if (tid < 32) {
+        float M = -INFINITY;
+        for (int b = tid; b < n_split; b += 32) M = fmaxf(M, ph[b * st + KV]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+        float Lsum = 0.0f;
+        for (int b = tid; b < n_split; b += 32) {
+            const float mb = ph[b * st + KV];
+            const float w = mb == -INFINITY ? 0.0f : expf(mb - M);
+            s_w[b] = w;
+            Lsum += w * ph[b * st + KV + 1];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) Lsum += __shfl_xor_sync(0xffffffffu, Lsum, o);
+        if (tid == 0) s_L = Lsum;
+    }
+    __syncthreads();
+    const float invL = s_L > 0.0f ? 1.0f / s_L : 0.0f;
+    const int c = blockIdx.y * 128 + tid;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int b = 0; b < n_split; ++b) acc += s_w[b] * ph[b * st + c];
+    ctx[(size_t) KV * h + c] = acc * invL;
+}
+
+// the batched rows' v70 attention (glmf's mla_attend_rows on Volta): a row's partial slots, as glm_fast's MLA_NC, so
+// the rows' partials buffer (mla_rows_part_floats) is this kernel's own
+constexpr int kV7NC = 16;
+// a row's cells a slot: whole 32-cell tiles, at most kV7NC slots - a function of the row's cell count alone, so a row's
+// sums are the same whichever rows share its launch (mla_cblk's rule, the v70 tile instead of the mma chunk)
+__host__ __device__ __forceinline__ int v7_rblk(int n_sel) {
+    const int tiles = (n_sel + T2_C - 1) / T2_C;
+    return T2_C * max(1, (tiles + kV7NC - 1) / kV7NC);   // (the CUDA max: std::max miscompiles on the device)
+}
+// a launch's rows, as glm_fast's MlaToks: each row's own cell count, latent cache and selected cells (rows of different
+// conversations: a streamed layer's slot rows)
+constexpr int kV7RTok = 8;   // as glmf::kMlaTokMax
+struct MlaV7Rows {
+    int n_sel[kV7RTok];
+    const uint16_t* lat[kV7RTok];
+    const int* cells[kV7RTok];
+};
+// mla_attn_v70_kernel<true>'s arithmetic with the row axis of glm_fast's mla_split_mma_kernel: a block (slot, 32 heads,
+// row) over that row's cells [blockIdx.x * rblk, + rblk), its partial to part[(row * kV7NC + slot)][head] (the rows'
+// layout glm_fast.cu merges), merged by mla_dec_combine_rows_v70 below
+__global__ void __launch_bounds__(256, 1) mla_attn_rows_v70_kernel(const float* __restrict__ q_abs, int64_t q_stride,
+                                                                   MlaV7Rows rt, int n_head, float scale,
+                                                                   float* __restrict__ part, bool q8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // Pascal (sm_6x): no tensor cores - the rows' v70 path runs on Volta only
+#else
+    using namespace nvcuda;
+    constexpr int KV = 512, RPT = T2_C * (KV / 8) / 256;   // a tile's 16-byte row pieces a thread
+    static_assert(T2_H == 32 && T2_C == 32 && T2_KP == 2 && T2_TPH == 8 && T2_CPT == 4, "the v70 roles assume tc2's tiles");
+    extern __shared__ __align__(128) unsigned char v7_sm[];
+    __half* sq = (__half*) v7_sm;                           // T2_H x T2_LD
+    __half* srow = sq + T2_H * T2_LD;                       // T2_C x T2_LD
+    float* spart = (float*) (srow + T2_C * T2_LD);          // T2_KP x T2_H x T2_C
+    __half* sp16 = (__half*) (spart + T2_KP * T2_H * T2_C); // T2_H x T2_CP
+    float* sm = (float*) (sp16 + T2_H * T2_CP);             // T2_H max
+    float* sl = sm + T2_H;                                  // T2_H sums
+    float* sc = sl + T2_H;                                  // T2_H this tile's rescale
+    __shared__ int s_cell[T2_C];
+    const int tk = blockIdx.z, h0 = blockIdx.y * T2_H, tid = threadIdx.x, wp = tid >> 5, L = tid & 31;
+    const int n_sel = rt.n_sel[tk], cblk = v7_rblk(n_sel);
+    // the cells [cb0, ns) of this row: the slot's
+    const int cb0 = blockIdx.x * cblk;
+    if (cb0 >= n_sel) return;   // (an empty slot: the combine reads only this row's n_chunks slots)
+    const int ns = min(n_sel, cb0 + cblk);
+    const int* cl = rt.cells[tk];
+    const uint16_t* lat = rt.lat[tk];
+    const float* qa = q_abs + (size_t) tk * q_stride + (size_t) h0 * KV;
+    for (int i = tid; i < T2_H * KV; i += 256) sq[(i / KV) * T2_LD + i % KV] = __float2half_rn(qa[i]);
+    if (tid < T2_H) {
+        sm[tid] = -INFINITY;
+        sl[tid] = 0.0f;
+    }
+    // Q.K^T roles (tc2's): score tile (st_r, st_c), k-part kp
+    const int st_c = wp & 1, st_r = (wp >> 1) & 1, kp = wp >> 2;
+    // softmax roles: head hh, its columns c0 .. c0 + 3
+    const int hh = tid / T2_TPH, c0 = (tid % T2_TPH) * T2_CPT;
+    // P.V roles: the warp's 16 heads (pr) and 128 dims (cbase); the lane's quad pair (rb, cb), j, hi
+    const int pr = wp & 1, cbase = (wp >> 1) * 128;
+    const int j = L & 3, hi = L >> 4, qp = (L >> 2) & 3, rb = qp & 1, cb = qp >> 1;
+    const int ra = 8 * rb + (L & 1) + 4 * hi;   // the lane's accumulator rows ra, ra + 2 of the warp's 16
+    float o[8][8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[g][i] = 0.0f;
+    uint4 pre[RPT];
+    const auto fetch = [&](int i0) {
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            const int cell = i0 + rr < ns ? cl[i0 + rr] : -1;
+            pre[r] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                     : q8      ? lat8_h8(lat8_rec(lat, KV, cell), KV, c8)
+                               : ((const uint4*) (lat + (size_t) KV * cell))[c8];
+        }
+    };
+    if (ns > cb0) fetch(cb0);
+    for (int i0 = cb0; i0 < ns; i0 += T2_C) {
+        __syncthreads();   // (the last tile's P.V has read srow and sp16)
+#pragma unroll
+        for (int r = 0; r < RPT; ++r) {
+            const int i = tid + 256 * r, rr = i / (KV / 8), c8 = i % (KV / 8);
+            *(uint4*) (srow + rr * T2_LD + c8 * 8) = pre[r];
+        }
+        if (tid < T2_C) s_cell[tid] = i0 + tid < ns ? cl[i0 + tid] : -1;
+        __syncthreads();
+        if (i0 + T2_C < ns) fetch(i0 + T2_C);   // in flight while this tile computes
+        {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> sacc;
+            wmma::fill_fragment(sacc, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < T2_KW; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, sq + st_r * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::load_matrix_sync(fb, srow + st_c * 16 * T2_LD + kp * T2_KW + kk, T2_LD);
+                wmma::mma_sync(sacc, fa, fb, sacc);
+            }
+            wmma::store_matrix_sync(spart + kp * T2_H * T2_C + st_r * 16 * T2_C + st_c * 16, sacc, T2_C,
+                                    wmma::mem_row_major);
+        }
+        __syncthreads();
+        {
+            float sv[T2_CPT];
+            float mt = -INFINITY;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const int c = c0 + jj;
+                const float v = spart[hh * T2_C + c] + spart[T2_H * T2_C + hh * T2_C + c];
+                sv[jj] = s_cell[c] >= 0 ? v * scale : -INFINITY;
+                mt = fmaxf(mt, sv[jj]);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, x));
+            const float mo = sm[hh], mn = fmaxf(mo, mt);
+            float ps = 0.0f;
+#pragma unroll
+            for (int jj = 0; jj < T2_CPT; ++jj) {
+                const float p = sv[jj] > -INFINITY ? expf(sv[jj] - mn) : 0.0f;
+                ps += p;
+                sp16[hh * T2_CP + c0 + jj] = __float2half_rn(p);
+            }
+#pragma unroll
+            for (int x = T2_TPH / 2; x > 0; x >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, x);
+            __syncwarp();
+            if (tid % T2_TPH == 0) {
+                const float corr = mo > -INFINITY ? expf(mo - mn) : 0.0f;
+                sl[hh] = sl[hh] * corr + ps;
+                sm[hh] = mn;
+                sc[hh] = corr;
+            }
+        }
+        __syncthreads();
+        // O = O * corr + P V: A = P's row (16 pr +) 8 rb + j + 4 hi, cells 4 st ..; B (.row) = the latent row 4 st + j,
+        // dims cbase + 16 g + 8 cb + 4 hi ..
+        {
+            const float k0 = sc[pr * 16 + ra], k1 = sc[pr * 16 + ra + 2];
+#pragma unroll
+            for (int g = 0; g < 8; ++g)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[g][i] *= ((i >> 1) & 1) ? k1 : k0;
+#pragma unroll
+            for (int st = 0; st < T2_C / 4; ++st) {
+                const uint2 a = *(const uint2*) (sp16 + (pr * 16 + 8 * rb + j + 4 * hi) * T2_CP + 4 * st);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const uint2 b = *(const uint2*) (srow + (4 * st + j) * T2_LD + cbase + 16 * g + 8 * cb + 4 * hi);
+                    v7_mma884rr(o[g], a.x, a.y, b.x, b.y);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // the slot's partial: the context as summed (unnormalised), then each head's max and sum - part's rows layout
+    // (row * kV7NC + slot) * n_head + head, as glm_fast's mla_split_mma_kernel writes it
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int hl = pr * 16 + ra + 2 * x;
+        float* orow = part + (((size_t) tk * kV7NC + blockIdx.x) * n_head + h0 + hl) * (KV + 2) + cbase;
+#pragma unroll
+        for (int g = 0; g < 8; ++g)
+#pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                if (((i >> 1) & 1) != x) continue;
+                orow[16 * g + 8 * cb + (i & 4) + (L & 2)] = o[g][i];
+                orow[16 * g + 8 * cb + (i & 4) + (L & 2) + 1] = o[g][i + 1];
+            }
+    }
+    if (tid < T2_H) {
+        float* ph = part + (((size_t) tk * kV7NC + blockIdx.x) * n_head + h0 + tid) * (KV + 2);
+        ph[KV] = sm[tid];
+        ph[KV + 1] = sl[tid];
+    }
+#endif
+}
+
+// the rows' merge (mla_dec_combine_kernel with the row axis): a block per (head, 128 columns, row), this row's
+// slots' weights once into shared memory, then one coalesced pass over them; ctx = sum w O / sum w l
+__global__ void __launch_bounds__(128) mla_dec_combine_rows_v70(const float* __restrict__ part, MlaV7Rows rt, int n_head,
+                                                                float* __restrict__ ctx, int64_t ctx_stride) {
+    constexpr int KV = 512;
+    __shared__ float s_w[64];
+    __shared__ float s_L;
+    const int h = blockIdx.x, tk = blockIdx.z, tid = threadIdx.x;
+    const int n_split = (rt.n_sel[tk] + v7_rblk(rt.n_sel[tk]) - 1) / v7_rblk(rt.n_sel[tk]);
+    const size_t st = (size_t) n_head * (KV + 2);
+    const float* ph = part + (size_t) tk * kV7NC * st + (size_t) h * (KV + 2);
+    if (tid < 32) {
+        float M = -INFINITY;
+        for (int b = tid; b < n_split; b += 32) M = fmaxf(M, ph[b * st + KV]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+        float Lsum = 0.0f;
+        for (int b = tid; b < n_split; b += 32) {
+            const float mb = ph[b * st + KV];
+            const float w = mb == -INFINITY ? 0.0f : expf(mb - M);
+            s_w[b] = w;
+            Lsum += w * ph[b * st + KV + 1];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) Lsum += __shfl_xor_sync(0xffffffffu, Lsum, o);
+        if (tid == 0) s_L = Lsum;
+    }
+    __syncthreads();
+    const float invL = s_L > 0.0f ? 1.0f / s_L : 0.0f;
+    const int c = blockIdx.y * 128 + tid;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int b = 0; b < n_split; ++b) acc += s_w[b] * ph[b * st + c];
+    ctx[(size_t) tk * ctx_stride + (size_t) KV * h + c] = acc * invL;
+}
+
 // The same tensor-core attention with the context O in the wmma accumulator registers (four 16-wide column tiles a
 // warp) instead of shared memory: 58368 bytes a block, so Turing (64 KB) runs it - by @dummerjindabin (#10).  The
 // per-chunk rescale multiplies the fragments' elements by their rows, which assumes the sm_75+ accumulator layout
 // (lane l holds rows l/4 and l/4 + 8); Volta's differs (a V100 measured rel L2 0.8-7.9 against the F32 kernel), so
-// mla_attn picks it only where the shared-memory kernel does not fit, or with STRATA_GLM_PREFILL_ATTN=tcreg.
+// mla_attn picks it only where the shared-memory kernel does not fit, or with MAYA_GLM_PREFILL_ATTN=tcreg.
 constexpr size_t kTcRegSmem = (size_t) TC_HG * 512 * 2 + (size_t) TC_CH * 512 * 2 +
                               (size_t) 4 * TC_HG * TC_CH * 4 + (size_t) TC_HG * TC_CH * 2;
 __global__ void __launch_bounds__(256) mla_attn_tc_reg_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
@@ -1390,9 +1930,176 @@ __global__ void __launch_bounds__(256) mla_attn_mma_kernel(const float* __restri
         }
     }
 }
+
+// 64-head prefetched mma.sync prompt attention (sm_80+, 94,464 B dyn smem <= 99 KB sm_86/89/120):
+// 1 block owns all 64 heads (512 threads = 16 warps, tiles of 16 cells with register prefetching of the next 16
+// cells), cutting scattered latent DRAM gathers and INT8 dequants in half vs the 32-head kernel.
+constexpr int M64_H = 64, M64_C = 16, M64_KV = 512, M64_LD = M64_KV + 8;
+constexpr size_t kM64Smem = ((size_t) (M64_H + M64_C) * M64_LD + (size_t) M64_H * (M64_C + 8)) * sizeof(__half) +
+                            (size_t) 2 * M64_H * M64_C * sizeof(float);
+__global__ void __launch_bounds__(512, 1) mla_attn_mma64_kernel(const float* __restrict__ q_abs,
+                                                                const uint16_t* __restrict__ lat,
+                                                                const int* __restrict__ cells_all,
+                                                                const int* __restrict__ n_sel_arr, int n_sel_max,
+                                                                int n_head, float scale, float* __restrict__ ctx,
+                                                                bool q8) {
+    extern __shared__ __align__(16) unsigned char m64_sm[];
+    __half* sQ = (__half*) m64_sm;
+    __half* sL = sQ + M64_H * M64_LD;
+    __half* sP = sL + M64_C * M64_LD;
+    float* sS = (float*) (sP + M64_H * (M64_C + 8));
+    __shared__ float s_m[M64_H], s_l[M64_H], s_sc[M64_H], s_qs[M64_H];
+    __shared__ int s_cell[M64_C];
+
+    const int t = blockIdx.x, h0 = blockIdx.y * M64_H, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+
+    for (int rr = 0; rr < M64_H / 16; ++rr) {
+        const int r = warp * (M64_H / 16) + rr;
+        const float* qr = q_abs + ((size_t) t * n_head + h0 + r) * M64_KV;
+        float mx = 0.f;
+        for (int c = lane; c < M64_KV; c += 32) mx = fmaxf(mx, fabsf(qr[c]));
+        mx = warp_max(mx);
+        int ex = 0;
+        if (mx > 0.f) {
+            frexpf(mx, &ex);
+            ex = max(-60, min(60, 14 - ex));
+        }
+        const float f = ldexpf(1.0f, ex);
+        for (int c = 2 * lane; c < M64_KV; c += 64)
+            *(__half2*) (sQ + r * M64_LD + c) = __floats2half2_rn(qr[c] * f, qr[c + 1] * f);
+        if (lane == 0) s_qs[r] = ldexpf(1.0f, -ex);
+    }
+    if (tid < M64_H) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+
+    float acc[2][8][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 8; ++b)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.0f;
+
+    const int r_a = tid >> 6, c8_a = tid & 63;
+    const int r_b = (tid + 512) >> 6, c8_b = (tid + 512) & 63;
+    uint4 pre0 = make_uint4(0u, 0u, 0u, 0u), pre1 = make_uint4(0u, 0u, 0u, 0u);
+    auto fetch = [&](int base) {
+        const int cell_a = base + r_a < ns ? cl[base + r_a] : -1;
+        const int cell_b = base + r_b < ns ? cl[base + r_b] : -1;
+        pre0 = cell_a < 0 ? make_uint4(0u, 0u, 0u, 0u)
+               : q8 ? lat8_h8(lat8_rec(lat, M64_KV, cell_a), M64_KV, c8_a)
+                    : ((const uint4*) (lat + (size_t) M64_KV * cell_a))[c8_a];
+        pre1 = cell_b < 0 ? make_uint4(0u, 0u, 0u, 0u)
+               : q8 ? lat8_h8(lat8_rec(lat, M64_KV, cell_b), M64_KV, c8_b)
+                    : ((const uint4*) (lat + (size_t) M64_KV * cell_b))[c8_b];
+    };
+    if (ns > 0) fetch(0);
+
+    const int g = lane >> 2, q2 = (lane & 3) * 2;
+    const int kp = warp >> 3, w8 = warp & 7;
+    const int s_mt = w8 >> 1, s_nt = w8 & 1;
+    const int wg = warp >> 3, cw = warp & 7;
+
+    for (int s0 = 0; s0 < ns; s0 += M64_C) {
+        __syncthreads();
+        if (tid < M64_C) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
+        *(uint4*) (sL + r_a * M64_LD + 8 * c8_a) = pre0;
+        *(uint4*) (sL + r_b * M64_LD + 8 * c8_b) = pre1;
+        __syncthreads();
+        if (s0 + M64_C < ns) fetch(s0 + M64_C);
+
+        {
+            float sacc[4] = {0.f, 0.f, 0.f, 0.f};
+            const int ks0 = kp * 16;
+#pragma unroll 4
+            for (int ks = 0; ks < 16; ++ks) {
+                uint32_t a0, a1, a2, a3, b0, b1;
+                mt_ldsm_x4(a0, a1, a2, a3, sQ + (s_mt * 16 + (lane & 15)) * M64_LD + (ks0 + ks) * 16 + (lane >> 4) * 8);
+                mt_ldsm_x2(b0, b1, sL + (s_nt * 8 + (lane & 7)) * M64_LD + (ks0 + ks) * 16 + ((lane >> 3) & 1) * 8);
+                mt_mma(sacc, a0, a1, a2, a3, b0, b1);
+            }
+            const int r0 = s_mt * 16 + g, c0 = s_nt * 8 + q2;
+            float* sSk = sS + kp * M64_H * M64_C;
+            sSk[r0 * M64_C + c0] = sacc[0];
+            sSk[r0 * M64_C + c0 + 1] = sacc[1];
+            sSk[(r0 + 8) * M64_C + c0] = sacc[2];
+            sSk[(r0 + 8) * M64_C + c0 + 1] = sacc[3];
+        }
+        __syncthreads();
+
+        {
+            const int r = tid >> 3, j0 = (tid & 7) * 2;
+            const float fa = scale * s_qs[r];
+            const float v0 = s_cell[j0] >= 0 ? (sS[r * M64_C + j0] + sS[(M64_H + r) * M64_C + j0]) * fa : -INFINITY;
+            const float v1 = s_cell[j0 + 1] >= 0 ? (sS[r * M64_C + j0 + 1] + sS[(M64_H + r) * M64_C + j0 + 1]) * fa : -INFINITY;
+            float mx = fmaxf(v0, v1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = s_m[r], m_new = fmaxf(m_old, mx);
+            const float e0 = v0 == -INFINITY ? 0.f : __expf(v0 - m_new);
+            const float e1 = v1 == -INFINITY ? 0.f : __expf(v1 - m_new);
+            float sum = e0 + e1;
+            *(__half2*) (sP + r * (M64_C + 8) + j0) = __floats2half2_rn(e0, e1);
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();
+            if ((tid & 7) == 0) {
+                const float sc = m_old == -INFINITY ? 0.f : __expf(m_old - m_new);
+                s_sc[r] = sc;
+                s_l[r] = s_l[r] * sc + sum;
+                s_m[r] = m_new;
+            }
+        }
+        __syncthreads();
+
+        const int hbase = wg * 32;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const float sa = s_sc[hbase + mt * 16 + g], sb = s_sc[hbase + mt * 16 + g + 8];
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                acc[mt][nt][0] *= sa;
+                acc[mt][nt][1] *= sa;
+                acc[mt][nt][2] *= sb;
+                acc[mt][nt][3] *= sb;
+            }
+        }
+        uint32_t pa[2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+            mt_ldsm_x4(pa[mt][0], pa[mt][1], pa[mt][2], pa[mt][3],
+                       sP + (hbase + mt * 16 + (lane & 15)) * (M64_C + 8) + (lane >> 4) * 8);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            uint32_t b0, b1;
+            mt_ldsm_x2_t(b0, b1, sL + (lane & 15) * M64_LD + cw * 64 + nt * 8);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) mt_mma(acc[mt][nt], pa[mt][0], pa[mt][1], pa[mt][2], pa[mt][3], b0, b1);
+        }
+    }
+    __syncthreads();
+    const int hbase = wg * 32;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int ra = hbase + mt * 16 + g, rb = ra + 8;
+        const float ia = s_l[ra] > 0.f ? 1.f / s_l[ra] : 0.f, ib = s_l[rb] > 0.f ? 1.f / s_l[rb] : 0.f;
+        float* oa = ctx + ((size_t) t * n_head + h0 + ra) * M64_KV;
+        float* ob = ctx + ((size_t) t * n_head + h0 + rb) * M64_KV;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c = cw * 64 + nt * 8 + q2;
+            *(float2*) (oa + c) = make_float2(acc[mt][nt][0] * ia, acc[mt][nt][1] * ia);
+            *(float2*) (ob + c) = make_float2(acc[mt][nt][2] * ib, acc[mt][nt][3] * ib);
+        }
+    }
+}
 #endif
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // mla_attn_tc_kernel on RDNA3 WMMA (rocWMMA).  RDNA allows 64 KiB of LDS a workgroup, the CUDA kernel takes 91,
 // so Q (FP16, from the q_abs product) stays in registers - each warp holds its 64-wide K slice of the 16 heads as four
 // A fragments - and the cells go in chunks of 16: O 32 KiB (F32) + L 16 KiB + score partials 8 KiB + P 0.5 KiB.
@@ -1405,7 +2112,7 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
                                                             const int* __restrict__ cells_all,
                                                             const int* __restrict__ n_sel_arr, int n_sel_max,
                                                             int n_head, float scale, float* __restrict__ ctx, bool q8) {
-#if !STRATA_ROCWMMA
+#if !MAYA_ROCWMMA
     __builtin_trap();   // (a device pass without rocWMMA: never launched there)
 #else
     namespace wm = rocwmma;
@@ -1544,15 +2251,17 @@ __device__ __forceinline__ int mla2_wmma_row(int i, int hi) {
 // through WMMA with FP32 accumulation, retaining substantially more precision
 // than a single FP16 attention product. FP16 latents are loaded directly;
 // INT8 records are expanded to the same FP16 tile, shared by QK and PV.
+// Padded sl[16][520] eliminates 16-way LDS bank conflicts; pre[4] prefetches
+// the next 16 cells across QK+softmax+PV (0-ULP identical to unpadded).
 __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
         const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
         int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
-    __shared__ __align__(16) _Float16 sl[16][512];
+    constexpr int SL_LD = 520;
+    __shared__ __align__(16) _Float16 sl[16][SL_LD];
     __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
     __shared__ float scores[8][16][16], qi[8][16];
     __shared__ float sm[16], denom[16], rescale[16];
-    __shared__ int cells[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int t = blockIdx.x, h0 = blockIdx.y * 16, ns = n_sel_arr[t];
     const int* cl = cells_all + (size_t)t * n_sel_max;
@@ -1575,17 +2284,27 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         }
     mla2_f8 acc[4] = {};
     if (tid < 16) { sm[tid] = -INFINITY; denom[tid] = 0; }
+    uint4 pre[4];
+    const auto issue = [&](int c0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            const int cell = c0 + r < ns ? cl[c0 + r] : -1;
+            pre[k] = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, c8)
+                     : *(const uint4*)(lat + (size_t)cell * 512 + c8 * 8);
+        }
+    };
+    if (ns > 0) issue(0);
     for (int s0 = 0; s0 < ns; s0 += 16) {
         __syncthreads();
-        if (tid < 16) cells[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
-        __syncthreads();
-        for (int i = tid; i < 16 * 512 / 8; i += 256) {
-            const int r = i / 64, col = (i % 64) * 8, cell = cells[r];
-            *(uint4*)(&sl[r][col]) = cell < 0 ? make_uint4(0, 0, 0, 0)
-                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
-                     : *(const uint4*)(lat + (size_t)cell * 512 + col);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            *(uint4*)(&sl[r][c8 * 8]) = pre[k];
         }
         __syncthreads();
+        if (s0 + 16 < ns) issue(s0 + 16);
         mla2_f8 dot = {};
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -1603,7 +2322,8 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         float v = 0;
 #pragma unroll
         for (int w = 0; w < 8; ++w) v += scores[w][r][col];
-        v = cells[col] < 0 ? -INFINITY : v * scale;
+        const bool valid = s0 + col < ns && cl[s0 + col] >= 0;
+        v = valid ? v * scale : -INFINITY;
         float m = v;
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -1644,7 +2364,265 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         }
 }
 
-// Per device, the wave32 WMMA path: 0 not probed yet, 1 gfx12, 2 other gfx11 (gfx1100/1101/1102/1150),
+// 32 heads per block (2x fewer INT8 latent dequants/loads and shared PV loads),
+// per-wave-quarter exponent-scaled FP16 Q + FP16 P with FP32 accumulation and online softmax.
+__global__ void __launch_bounds__(256) mla_attn_wmma2_32h_kernel(
+        const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+    constexpr int SL_LD = 520;
+    __shared__ __align__(16) _Float16 sl[16][SL_LD];
+    __shared__ __align__(16) _Float16 p_sm[2][16][16];
+    __shared__ float scores[8][16][16], qi[2][8][16];
+    __shared__ float sm[2][16], denom[2][16], rescale[2][16];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int t = blockIdx.x, h0 = blockIdx.y * 32, ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t)t * n_sel_max;
+
+    mla2_h16 q0[4], q1[4];
+    for (int hg = 0; hg < 2; ++hg) {
+        const float* qr = q_abs + ((size_t)t * n_head + h0 + hg * 16 + l16) * 512 + wave * 64;
+        float mx = 0;
+#pragma unroll
+        for (int k = 0; k < 64; ++k) mx = fmaxf(mx, fabsf(qr[k]));
+        int ex = 0;
+        if (mx > 0) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+        const float f = ldexpf(1.0f, ex);
+        if (hi == 0) qi[hg][wave][l16] = ldexpf(1.0f, -ex);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const _Float16 hv = (_Float16)(qr[16 * k + j] * f);
+                if (hg == 0) q0[k][j] = hv; else q1[k][j] = hv;
+            }
+    }
+    mla2_f8 acc0[4] = {}, acc1[4] = {};
+    if (tid < 32) { sm[tid >> 4][tid & 15] = -INFINITY; denom[tid >> 4][tid & 15] = 0; }
+    uint4 pre[4];
+    const auto issue = [&](int c0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            const int cell = c0 + r < ns ? cl[c0 + r] : -1;
+            pre[k] = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, c8)
+                     : *(const uint4*)(lat + (size_t)cell * 512 + c8 * 8);
+        }
+    };
+    if (ns > 0) issue(0);
+    for (int s0 = 0; s0 < ns; s0 += 16) {
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            *(uint4*)(&sl[r][c8 * 8]) = pre[k];
+        }
+        __syncthreads();
+        if (s0 + 16 < ns) issue(s0 + 16);
+        mla2_f8 dot0 = {}, dot1 = {};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const mla2_h16 b = *(const mla2_h16*)(&sl[l16][wave * 64 + 16 * k]);
+            dot0 = mla2_wmma(q0[k], b, dot0);
+            dot1 = mla2_wmma(q1[k], b, dot1);
+        }
+        const int r = tid >> 4, col = tid & 15;
+        const bool valid = s0 + col < ns && cl[s0 + col] >= 0;
+#pragma unroll
+        for (int hg = 0; hg < 2; ++hg) {
+            const mla2_f8& dot = hg == 0 ? dot0 : dot1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = mla2_wmma_row(i, hi);
+                scores[wave][row][l16] = dot[i] * qi[hg][wave][row];
+            }
+            __syncthreads();
+            float v = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) v += scores[w][r][col];
+            v = valid ? v * scale : -INFINITY;
+            float m = v;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float old_m = sm[hg][r], new_m = fmaxf(old_m, m);
+            const float p = v == -INFINITY ? 0 : expf(v - new_m);
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            p_sm[hg][r][col] = (_Float16)p;
+            if (col == 0) {
+                const float sc = old_m == -INFINITY ? 0 : expf(old_m - new_m);
+                rescale[hg][r] = sc; denom[hg][r] = denom[hg][r] * sc + sum; sm[hg][r] = new_m;
+            }
+            __syncthreads();
+        }
+        const mla2_h16 a0 = *(const mla2_h16*)p_sm[0][l16];
+        const mla2_h16 a1 = *(const mla2_h16*)p_sm[1][l16];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = mla2_wmma_row(i, hi);
+                acc0[nt][i] *= rescale[0][rr];
+                acc1[nt][i] *= rescale[1][rr];
+            }
+            mla2_h16 b;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) b[k] = sl[k][wave * 64 + nt * 16 + l16];
+            acc0[nt] = mla2_wmma(a0, b, acc0[nt]);
+            acc1[nt] = mla2_wmma(a1, b, acc1[nt]);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            asm volatile("" :: "v"(acc0[nt][i]));
+            asm volatile("" :: "v"(acc1[nt][i]));
+            const int r = mla2_wmma_row(i, hi);
+            const float inv0 = denom[0][r] > 0 ? 1 / denom[0][r] : 0;
+            const float inv1 = denom[1][r] > 0 ? 1 / denom[1][r] : 0;
+            ctx[((size_t)t * n_head + h0 + r) * 512 + wave * 64 + nt * 16 + l16] = acc0[nt][i] * inv0;
+            ctx[((size_t)t * n_head + h0 + 16 + r) * 512 + wave * 64 + nt * 16 + l16] = acc1[nt][i] * inv1;
+        }
+}
+
+// The wmma2 attention on CDNA matrix cores (gfx942 / gfx950, wave64 MFMA 16x16x16 f16): one token, 16 heads,
+// 16 selected cells per step, four waves.  Each wave takes a 128-wide quarter of QK's K = 512 (partial scores summed
+// in LDS) and owns 128 output columns (eight 16-column tiles).  Same arithmetic as mla_attn_wmma2_kernel: the F32
+// query (scaled by a power of two per wave quarter and head) and the softmax probabilities are split into FP16
+// high + residual, both products accumulate in F32, the online softmax is F32.
+// MFMA 16x16x16 f16 operand layout (lane l, item i < 4): A[row = l % 16][k = 4 (l / 16) + i],
+// B[k = 4 (l / 16) + i][col = l % 16], D[row = 4 (l / 16) + i][col = l % 16].
+// The latent tile rows are padded by 4 halves so the PV B reads (4 rows apart per lane group) hit distinct banks.
+constexpr int MF_LD = 512 + 4;
+using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
+using mf_f4 = float __attribute__((ext_vector_type(4)));
+__global__ void __launch_bounds__(256) mla_attn_mfma_kernel(
+        const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+#if defined(__gfx942__) || defined(__gfx950__)
+    __shared__ __align__(16) _Float16 sl[16 * MF_LD];
+    __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
+    __shared__ float scores[4][16][16], qi[4][16], qmx[4][4][16];
+    __shared__ float sm[16], denom[16], rescale[16];
+    __shared__ int cells[16];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, l16 = lane & 15, g = lane >> 4;
+    const int t = blockIdx.x, h0 = blockIdx.y * 16, ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    // this lane's query values: head h0 + l16, columns wave * 128 + 16 kk + 4 g + i
+    const float* qr = q_abs + ((size_t) t * n_head + h0 + l16) * 512 + wave * 128 + 4 * g;
+    float qv[8][4];
+    float mx = 0;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float4 v = *(const float4*) (qr + 16 * kk);
+        qv[kk][0] = v.x; qv[kk][1] = v.y; qv[kk][2] = v.z; qv[kk][3] = v.w;
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    qmx[wave][g][l16] = mx;
+    if (tid < 16) { sm[tid] = -INFINITY; denom[tid] = 0; }
+    __syncthreads();
+    mx = fmaxf(fmaxf(qmx[wave][0][l16], qmx[wave][1][l16]), fmaxf(qmx[wave][2][l16], qmx[wave][3][l16]));
+    int ex = 0;
+    if (mx > 0) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+    const float f = ldexpf(1.0f, ex);
+    if (g == 0) qi[wave][l16] = ldexpf(1.0f, -ex);
+    mf_h4 qh[8], ql[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = qv[kk][i] * f;
+            qh[kk][i] = (_Float16) v;
+            ql[kk][i] = (_Float16) (v - (float) qh[kk][i]);
+        }
+    mf_f4 acc[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) acc[nt] = mf_f4{0, 0, 0, 0};
+    for (int s0 = 0; s0 < ns; s0 += 16) {
+        __syncthreads();
+        if (tid < 16) cells[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, col = (i & 63) * 8, cell = cells[r];
+            const uint4 v = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
+                     : *(const uint4*) (lat + (size_t) cell * 512 + col);
+            uint2* d = (uint2*) (&sl[r * MF_LD + col]);   // row stride 1032 bytes: 8-byte aligned only
+            d[0] = make_uint2(v.x, v.y);
+            d[1] = make_uint2(v.z, v.w);
+        }
+        __syncthreads();
+        mf_f4 dot = {0, 0, 0, 0};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const mf_h4 b = *(const mf_h4*) (&sl[l16 * MF_LD + wave * 128 + 16 * kk + 4 * g]);
+            dot = __builtin_amdgcn_mfma_f32_16x16x16f16(qh[kk], b, dot, 0, 0, 0);
+            dot = __builtin_amdgcn_mfma_f32_16x16x16f16(ql[kk], b, dot, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = 4 * g + i;
+            scores[wave][row][l16] = dot[i] * qi[wave][row];
+        }
+        __syncthreads();
+        {
+            const int r = tid >> 4, col = tid & 15;
+            float v = scores[0][r][col] + scores[1][r][col] + scores[2][r][col] + scores[3][r][col];
+            v = cells[col] < 0 ? -INFINITY : v * scale;
+            float m = v;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 16));
+            const float old_m = sm[r], new_m = fmaxf(old_m, m);
+            const float p = v == -INFINITY ? 0 : expf(v - new_m);
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 16);
+            ph[r][col] = (_Float16) p;
+            pl[r][col] = (_Float16) (p - (float) ph[r][col]);
+            // every lane of the row group has read sm[r] above (the shuffles are a wave-wide exchange)
+            if (col == 0) {
+                const float sc = old_m == -INFINITY ? 0 : expf(old_m - new_m);
+                rescale[r] = sc; denom[r] = denom[r] * sc + sum; sm[r] = new_m;
+            }
+        }
+        __syncthreads();
+        const mf_h4 a_hi = *(const mf_h4*) (&ph[l16][4 * g]), a_lo = *(const mf_h4*) (&pl[l16][4 * g]);
+        float rs[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rs[i] = rescale[4 * g + i];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[nt][i] *= rs[i];
+            const int c = wave * 128 + nt * 16 + l16;
+            mf_h4 b;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) b[i] = sl[(4 * g + i) * MF_LD + c];
+            acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(a_hi, b, acc[nt], 0, 0, 0);
+            acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(a_lo, b, acc[nt], 0, 0, 0);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = 4 * g + i;
+        const float inv = denom[r] > 0 ? 1 / denom[r] : 0;
+        float* o = ctx + ((size_t) t * n_head + h0 + r) * 512 + wave * 128 + l16;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) o[nt * 16] = acc[nt][i] * inv;
+    }
+#else
+    __builtin_trap();   // (only gfx942/gfx950 launch it: mla_wmma2_arch() == 5)
+#endif
+}
+
+// Per device, the wave32 WMMA path (5: the wave64 MFMA twin on gfx942/gfx950): 0 not probed yet, 1 gfx12, 2 other gfx11 (gfx1100/1101/1102/1150),
 // 4 gfx1151 (Strix Halo), 3 anything else (unsupported).
 // Default wmma2 on gfx12 and gfx1151; other gfx11 stay on f16q.
 int mla_wmma2_arch() {
@@ -1664,6 +2642,8 @@ int mla_wmma2_arch() {
             else if (std::strncmp(arch, "gfx1100", 7) == 0 || std::strncmp(arch, "gfx1101", 7) == 0 ||
                      std::strncmp(arch, "gfx1102", 7) == 0 || std::strncmp(arch, "gfx1150", 7) == 0)
                 c = 2;
+            else if (std::strncmp(arch, "gfx950", 6) == 0 || std::strncmp(arch, "gfx942", 6) == 0)
+                c = 5;
         }
         cache[dev].store(c, std::memory_order_relaxed);
     }
@@ -1672,17 +2652,19 @@ int mla_wmma2_arch() {
 #endif
 
 // ---------------------------------------------------------------- the NextN block's caches over a prompt
+// NV values a thread: 16 (n_embd <= 4096, glm5-next) or 32 (up to kMaxEmbd 8192); the same sums for n_embd <= 4096
 // h[t] = rms(mean_s R[t][s]) * w (the final hidden state the draft block reads; head_prep's arithmetic)
+template<int NV>
 __global__ void __launch_bounds__(256) head_rows_kernel(const float* __restrict__ R, const float* __restrict__ w,
                                                         float eps, int E, float* __restrict__ h) {
     __shared__ float sred[32];
     const int t = blockIdx.x, tid = threadIdx.x;
     const float* Rt = R + (size_t) t * 4 * E;
-    float v[16];
+    float v[NV];
     float ss = 0.0f;
     const int per = E / (int) blockDim.x;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         float acc = 0.0f;
@@ -1694,24 +2676,25 @@ __global__ void __launch_bounds__(256) head_rows_kernel(const float* __restrict_
     ss = block_sum(ss, sred);
     const float inv = rsqrtf(ss / (float) E + eps);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         h[(size_t) t * E + e] = v[i] * inv * w[e];
     }
 }
 // out16[t] = [rms(emb[t]) * enorm, rms(h[t]) * hnorm] (FP16, 2E per row)
+template<int NV>
 __global__ void __launch_bounds__(256) mtp_in_rows_kernel(const float* __restrict__ emb, const float* __restrict__ h,
                                                           const float* __restrict__ enorm,
                                                           const float* __restrict__ hnorm, float eps, int E,
                                                           __half* __restrict__ out) {
     __shared__ float sred[32];
     const int t = blockIdx.x, tid = threadIdx.x;
-    float a[16], b[16];
+    float a[NV], b[NV];
     float sa = 0.0f, sb = 0.0f;
     const int per = E / (int) blockDim.x;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         a[i] = emb[(size_t) t * E + e];
@@ -1723,7 +2706,7 @@ __global__ void __launch_bounds__(256) mtp_in_rows_kernel(const float* __restric
     sb = block_sum(sb, sred);
     const float ia = rsqrtf(sa / (float) E + eps), ib = rsqrtf(sb / (float) E + eps);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         out[(size_t) t * 2 * E + e] = __float2half(a[i] * ia * enorm[e]);
@@ -1731,15 +2714,16 @@ __global__ void __launch_bounds__(256) mtp_in_rows_kernel(const float* __restric
     }
 }
 // x[t] = rms(in[t]) * w, F32 and FP16
+template<int NV>
 __global__ void __launch_bounds__(256) rms_rows_kernel(const float* __restrict__ in, const float* __restrict__ w, float eps,
                                                        int E, float* __restrict__ x, __half* __restrict__ x16) {
     __shared__ float sred[32];
     const int t = blockIdx.x, tid = threadIdx.x;
-    float v[16];
+    float v[NV];
     float ss = 0.0f;
     const int per = E / (int) blockDim.x;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         v[i] = in[(size_t) t * E + e];
@@ -1748,7 +2732,7 @@ __global__ void __launch_bounds__(256) rms_rows_kernel(const float* __restrict__
     ss = block_sum(ss, sred);
     const float inv = rsqrtf(ss / (float) E + eps);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NV; ++i) {
         if (i >= per) break;
         const int e = tid + i * (int) blockDim.x;
         const float xv = v[i] * inv * w[e];
@@ -1989,6 +2973,7 @@ void hc_finish(const HcFinishArgs& a, cudaStream_t s) {
     if (a.T <= 0) return;
     if (a.n_embd > 16 * 256 || a.n_embd % 256 != 0) {
         std::fprintf(stderr, "glm_batch hc_finish: n_embd %d unsupported\n", a.n_embd);
+        g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     hc_finish_kernel<<<a.T, 256, 0, s>>>(a);
@@ -2010,7 +2995,10 @@ void kda_conv(const float* const proj[3], const float* const conv_w[3], const fl
         case 5: kda_conv_kernel<5><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
         case 6: kda_conv_kernel<6><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
         case 7: kda_conv_kernel<7><<<grid, 256, 0, s>>>(p, w, conv_state, o, T, d_inner); break;
-        default: std::fprintf(stderr, "glm batch: kda_conv: d_conv %d unsupported (1..8)\n", d_conv); break;
+        default:
+            std::fprintf(stderr, "glm batch: kda_conv: d_conv %d unsupported (1..8)\n", d_conv);
+            g_errors.fetch_add(1, std::memory_order_relaxed);
+            break;
     }
     check("kda_conv");
 }
@@ -2035,13 +3023,22 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
     if (T <= 0) return;
+#if defined(MAYA_USE_HIP)
+    const unsigned nblk = (unsigned) ((T * n_head + 3) / 4);
+    kda_prep_hip_kernel<<<nblk, 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
+#else
     kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                          n_head);
+#endif
     if (kv_split == 8)
         kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
     else
         kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+#if defined(MAYA_USE_HIP)
+    kda_out_hip_kernel<<<nblk, 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, T, (__half*) out16);
+#else
     kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) out16);
+#endif
     check("kda_rec_split");
 }
 
@@ -2059,8 +3056,8 @@ void dsa_pool(const float* ik_cache, const float* ig_cache, const float* ape, fl
     check("dsa_pool");
 }
 
-#if !defined(STRATA_USE_HIP)
-// The tiled kernel's scores on the FP16 tensor cores (the default on CUDA; STRATA_GLM_DSA_SCORE=2 as well): the same tile - 4 tokens' 128 (token,
+#if !defined(MAYA_USE_HIP)
+// The tiled kernel's scores on the FP16 tensor cores (the default on CUDA; MAYA_GLM_DSA_SCORE=2 as well): the same tile - 4 tokens' 128 (token,
 // head) query rows against 64 pools, the whole 128-long k in shared memory as FP16 - eight warps of 16 rows x 64 pools
 // (four m16n16k16 accumulators), FP32 sums; the epilogue as the tiled one's (relu(dot) * w over the 32 heads, FP32).
 constexpr int TC_LDA = 128 + 8, TC_LDC = 64 + 4;
@@ -2133,15 +3130,15 @@ __global__ void __launch_bounds__(256) dsa_score_tc_kernel(const float* __restri
 void dsa_score(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int p0, int kpool,
                int T, int max_vis, float* score, int score_ld, cudaStream_t s) {
     if (T <= 0 || max_vis <= 0) return;
-    // STRATA_GLM_DSA_SCORE=0: the warp-per-pool kernel (the tiled one needs idx_heads 32 and key_dim 128)
+    // MAYA_GLM_DSA_SCORE=0: the warp-per-pool kernel (the tiled one needs idx_heads 32 and key_dim 128)
     static const bool tiled = [] {
-        const char* v = getenv("STRATA_GLM_DSA_SCORE");
+        const char* v = getenv("MAYA_GLM_DSA_SCORE");
         return v == nullptr || std::atoi(v) != 0;
     }();
-#if !defined(STRATA_USE_HIP)
-    // (the default on CUDA; STRATA_GLM_DSA_SCORE=1: the FP32 tiled kernel, 0: the warp kernel) - 27K prompt dsa_index
+#if !defined(MAYA_USE_HIP)
+    // (the default on CUDA; MAYA_GLM_DSA_SCORE=1: the FP32 tiled kernel, 0: the warp kernel) - 27K prompt dsa_index
     // 826 / 826 -> 495 / 495 ms, prompt 36.9 / 37.0 -> 36.6 / 36.6 s, the needle answered
-    static const bool tc = getenv("STRATA_GLM_DSA_SCORE") == nullptr || std::atoi(getenv("STRATA_GLM_DSA_SCORE")) == 2;
+    static const bool tc = getenv("MAYA_GLM_DSA_SCORE") == nullptr || std::atoi(getenv("MAYA_GLM_DSA_SCORE")) == 2;
     if (tc && idx_heads == 32 && key_dim == 128) {
         // per device (a split's cards each need the shared-memory opt-in; Pascal has no tensor cores): 0 not looked
         // at yet, 1 the tensor-core kernel, -1 the FP32 tiled one
@@ -2185,30 +3182,164 @@ void dsa_select(const float* score, int score_ld, int p0, int kpool, int top_poo
     check("dsa_select");
 }
 
+#if !defined(MAYA_USE_HIP)
+#include "glm_prompt_dsa_engine.cuh"   // dsa_indexer
+#else
+bool dsa_indexer(const float*, const float*, const float*, int, int, int, int, int, int, float*, int, int, int, int,
+                 int*, int*, cudaStream_t) {
+    return false;
+}
+#endif
+
+bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int kv_lora,
+                    float scale, float* ctx, float* part, int part_cap, cudaStream_t s, bool lat_q8) {
+#if defined(MAYA_USE_HIP)
+    (void) q_abs, (void) lat, (void) cells, (void) n_sel, (void) n_head, (void) kv_lora, (void) scale, (void) ctx;
+    (void) part, (void) part_cap, (void) s, (void) lat_q8;
+    return false;   // (Volta only)
+#else
+    // Volta (sm_70 / sm_72) only, and the v70 kernel's shapes; MAYA_GLM_MLA_V70=0: the F32 split kernel (A/B)
+    static const bool want = [] {
+        const char* v = getenv("MAYA_GLM_MLA_V70");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!want || kv_lora != 512 || n_head % T2_H != 0 || n_sel <= 0 || part == nullptr) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 16) return false;
+    static int ok[16] = {};
+    static int sms[16] = {};
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+        ok[dev] = major == 7 && minor < 5 &&
+                          cudaFuncSetAttribute(mla_attn_v70_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               (int) kV7Smem) == cudaSuccess
+                      ? 1
+                      : -1;
+        cudaGetLastError();
+        if (ok[dev] == 1) std::fprintf(stderr, "glm_batch: CUDA%d decode attention: the split one-pass kernel (mma.m8n8k4)\n", dev);
+    }
+    if (ok[dev] != 1) return false;
+    // splits of whole 32-cell tiles, about one block a multiprocessor over the head groups (MAYA_GLM_MLA_V70_SPLITS:
+    // the splits a head group wants), at most 64 (the combine's weights) and the partial buffer's capacity
+    static const int want_splits = [] {
+        const char* v = getenv("MAYA_GLM_MLA_V70_SPLITS");
+        return v ? std::max(1, std::atoi(v)) : 0;
+    }();
+    const int groups = n_head / T2_H;
+    const int target = std::min(64, std::min(part_cap, want_splits > 0 ? want_splits : std::max(1, sms[dev] / groups)));
+    const int tiles = (n_sel + T2_C - 1) / T2_C;
+    const int cblk = T2_C * ((tiles + target - 1) / target);
+    const int n_split = (n_sel + cblk - 1) / cblk;
+    mla_attn_v70_kernel<true><<<dim3((unsigned) n_split, (unsigned) groups), 256, kV7Smem, s>>>(
+        q_abs, lat, cells, nullptr, n_sel, n_head, scale, ctx, lat_q8, cblk, part);
+    mla_dec_combine_kernel<<<dim3((unsigned) n_head, (unsigned) (kv_lora / 128)), 128, 0, s>>>(part, n_split, n_head, ctx);
+    return true;
+#endif
+}
+
+// whether the rows' v70 attention runs on this device (Volta sm_70/sm_72, the kernel's shared memory); the device
+// check once, shared by mla_rows_v70_ok and mla_attend_rows_v70 (as mla_decode_v70's ok[16])
+#if !defined(MAYA_USE_HIP)
+static bool v70_rows_ready(int dev) {
+    static int ok[16] = {};
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        ok[dev] = major == 7 && minor < 5 &&
+                          cudaFuncSetAttribute(mla_attn_rows_v70_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               (int) kV7Smem) == cudaSuccess
+                      ? 1
+                      : -1;
+        cudaGetLastError();
+        if (ok[dev] == 1)
+            std::fprintf(stderr, "glm_batch: CUDA%d the rows' attention: the split one-pass kernel (mma.m8n8k4)\n", dev);
+    }
+    return ok[dev] == 1;
+}
+#endif
+
+// glmf's mla_rows_ok's Volta tier: this device runs mla_attend_rows_v70 (sm_70, kv_lora 512, the opt-outs as
+// mla_decode_v70's: MAYA_GLM_MLA_V70=0 keeps the rows per-row)
+bool mla_rows_v70_ok(int kv_lora) {
+#if defined(MAYA_USE_HIP)
+    (void) kv_lora;
+    return false;   // (Volta only)
+#else
+    static const bool want = [] {
+        const char* v = getenv("MAYA_GLM_MLA_V70");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!want || kv_lora != 512) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 16) return false;
+    return v70_rows_ready(dev);
+#endif
+}
+
+// the batched rows' attention on Volta (glmf::mla_attend_rows's second tier, as mla_split_attend's): up to kV7RTok
+// rows a launch, each its own latents and cells, at most kV7NC splits a row into the caller's part
+// (mla_rows_part_floats a token) and the merge into ctx.  The arithmetic is mla_decode_v70's per tile; a row's
+// splits are its own 16 slots (mla_decode_v70 targets the SM count), so its sums match mla()'s only to rounding
+bool mla_attend_rows_v70(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
+                         const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
+                         float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
+#if defined(MAYA_USE_HIP)
+    (void) q_abs, (void) q_stride, (void) lat, (void) cells, (void) n_sel, (void) T, (void) n_head, (void) qk_nope;
+    (void) kv_lora, (void) ctx, (void) ctx_stride, (void) part, (void) part_tokens, (void) s, (void) lat_q8;
+    return false;   // (Volta only)
+#else
+    if (T < 1 || n_head % T2_H != 0 || part == nullptr || part_tokens < 1 || !mla_rows_v70_ok(kv_lora)) return false;
+    const int G = std::max(1, std::min(part_tokens, kV7RTok));
+    const float scale = 1.0f / std::sqrt((float) qk_nope);   // (mla_split_attend's v70 tier's scale)
+    for (int t0 = 0; t0 < T; t0 += G) {
+        const int nt = std::min(G, T - t0);
+        MlaV7Rows rt{};
+        for (int i = 0; i < nt; ++i) {
+            rt.n_sel[i] = n_sel[t0 + i];
+            rt.lat[i] = lat[t0 + i];
+            rt.cells[i] = cells[t0 + i];
+        }
+        mla_attn_rows_v70_kernel<<<dim3((unsigned) kV7NC, (unsigned) (n_head / T2_H), (unsigned) nt), 256, kV7Smem, s>>>(
+            q_abs + (size_t) t0 * q_stride, q_stride, rt, n_head, scale, part, lat_q8);
+        mla_dec_combine_rows_v70<<<dim3((unsigned) n_head, (unsigned) (kv_lora / 128), (unsigned) nt), 128, 0, s>>>(
+            part, rt, n_head, ctx + (size_t) t0 * ctx_stride, ctx_stride);
+    }
+    return true;
+#endif
+}
+
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % MB_HG != 0) {
         std::fprintf(stderr, "glm_batch mla_attn: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
+        g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head / MB_HG));
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     // per device, the prompt attention kernel: 0 not chosen yet, 1 tensor cores with O in shared memory (91 KB: Volta,
-    // and Ampere+ with STRATA_GLM_PREFILL_ATTN=wmma), 2 tensor cores with O in registers (58 KB: Turing, sm_75 - its
+    // and Ampere+ with MAYA_GLM_PREFILL_ATTN=wmma), 2 tensor cores with O in registers (58 KB: Turing, sm_75 - its
     // rescale assumes the sm_75+ fragment layout), 3 mma.sync, 32 heads a block (Ampere and newer), -1 the F32 kernel
     static int tc_ok[16] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) dev = 0;
-    // STRATA_GLM_PREFILL_ATTN=f32: the F32 kernel; =tcreg: the register kernel on sm_75+ (A/B, e.g. on Ampere); =wmma:
+    // MAYA_GLM_PREFILL_ATTN=f32: the F32 kernel; =tcreg: the register kernel on sm_75+ (A/B, e.g. on Ampere); =wmma:
     // the 91 KB kernel on Ampere+ instead of the mma.sync one;
-    // STRATA_GLM_PREFILL_ATTN_CHECK=1 (debug): the chosen tensor-core kernel and the F32 one, compared
-    static const char* attn_mode = getenv("STRATA_GLM_PREFILL_ATTN");
+    // MAYA_GLM_PREFILL_ATTN_CHECK=1 (debug): the chosen tensor-core kernel and the F32 one, compared
+    static const char* attn_mode = getenv("MAYA_GLM_PREFILL_ATTN");
     static const bool f32_only = attn_mode != nullptr && std::strcmp(attn_mode, "f32") == 0;
     static const bool want_reg = attn_mode != nullptr && std::strcmp(attn_mode, "tcreg") == 0;
     static const bool want_wmma = attn_mode != nullptr && std::strcmp(attn_mode, "wmma") == 0;
-    static const bool check_tc = getenv("STRATA_GLM_PREFILL_ATTN_CHECK") != nullptr;
+    static const bool want_mma64 = attn_mode != nullptr && std::strcmp(attn_mode, "mma64") == 0;
+    static const bool check_tc = getenv("MAYA_GLM_PREFILL_ATTN_CHECK") != nullptr;
     if (tc_ok[dev] == 0) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -2221,7 +3352,10 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             return ok;
         };
         tc_ok[dev] = -1;
-        if (major >= 8 && !want_reg && !want_wmma && n_head % MT_H == 0 &&
+        if (major >= 8 && want_mma64 && n_head % M64_H == 0 &&
+            fits((const void*) mla_attn_mma64_kernel, kM64Smem))
+            tc_ok[dev] = 4;
+        else if (major >= 8 && !want_reg && !want_wmma && n_head % MT_H == 0 &&
             fits((const void*) mla_attn_mma_kernel, kMtSmem))
             tc_ok[dev] = 3;
         else if (major >= 7 && !(want_reg && reg_layout) && fits((const void*) mla_attn_tc_kernel, kTcSmem))
@@ -2231,11 +3365,12 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         std::fprintf(stderr, "glm_batch: CUDA%d prompt attention on the %s\n", dev,
                      f32_only || tc_ok[dev] < 0 ? "F32 cores"
                      : tc_ok[dev] == 2          ? "tensor cores (context in registers)"
+                     : tc_ok[dev] == 4          ? "tensor cores (mma.sync, 64 heads a block)"
                      : tc_ok[dev] == 3          ? "tensor cores (mma.sync, 32 heads a block)"
                                                 : "tensor cores");
     }
     if (tc_ok[dev] > 0 && !f32_only) {
-        // Volta: the two-pass kernel, 32 heads a block, unless STRATA_GLM_PREFILL_ATTN=tc (the 16-head one).  V100,
+        // Volta: the two-pass kernel, 32 heads a block, unless MAYA_GLM_PREFILL_ATTN=tc (the 16-head one).  V100,
         // Maya-S24, 27K prompts: dsa_attn 22.5 / 23.2 -> 12.2 / 12.5 s, the prompt's GPU time 78.5 / 82.1 -> 70.5 /
         // 72.3 s; rel L2 against the F32 kernel 4.4-5.2e-5 (the 16-head one's)
         static const bool want_tc2 = attn_mode == nullptr || std::strcmp(attn_mode, "tc") != 0;
@@ -2247,8 +3382,30 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
                                                (int) kT2Smem) == cudaSuccess ? 1 : -1;
             cudaGetLastError();
         }
-        if (tc_ok[dev] == 1 && want_tc2 && tc2_ok[dev] == 1 && n_head % T2_H == 0)
+        // the one-pass kernel (mla_attn_v70_kernel) by default on Volta (sm_70 / sm_72); MAYA_GLM_PREFILL_ATTN=tc2:
+        // the two-pass one.  Maya-S24, one V100: dsa_attn of a 27K prompt 6.87 -> 4.09 s, prompts 2K / 8K / 27K +4 / +9 /
+        // +9 %; KL against tc2 0.0119 where the exact F32 kernel's is 0.0124; needles 6 / 6 at 40K and 100K (128K context)
+        static const bool want_v70 = attn_mode == nullptr || std::strcmp(attn_mode, "v70") == 0;
+        static int v70_ok[16] = {};
+        if (v70_ok[dev] == 0) {
+            int major = 0, minor = 0;
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            v70_ok[dev] = want_v70 && major == 7 && minor < 5 &&
+                          cudaFuncSetAttribute(mla_attn_v70_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               (int) kV7Smem) == cudaSuccess ? 1 : -1;
+            cudaGetLastError();
+            if (v70_ok[dev] == 1)
+                std::fprintf(stderr, "glm_batch: CUDA%d prompt attention: the one-pass kernel (mma.m8n8k4)\n", dev);
+        }
+        if (tc_ok[dev] == 1 && v70_ok[dev] == 1 && n_head % T2_H == 0)
+            mla_attn_v70_kernel<false><<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kV7Smem, s>>>(
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        else if (tc_ok[dev] == 1 && want_tc2 && tc2_ok[dev] == 1 && n_head % T2_H == 0)
             mla_attn_tc2_kernel<<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kT2Smem, s>>>(
+                q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        else if (tc_ok[dev] == 4)
+            mla_attn_mma64_kernel<<<dim3((unsigned) T, (unsigned) (n_head / M64_H)), 512, kM64Smem, s>>>(
                 q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
         else if (tc_ok[dev] == 3)
             mla_attn_mma_kernel<<<dim3((unsigned) T, (unsigned) (n_head / MT_H)), 256, kMtSmem, s>>>(
@@ -2292,12 +3449,13 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
     check("mla_attn");
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % HW_HG != 0) {
         std::fprintf(stderr, "glm_batch mla_attn_f16q: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
+        g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     // kHwSmem is below the 64 KiB a workgroup may take without opting in
@@ -2308,37 +3466,66 @@ void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, c
 }
 
 bool mla_wmma2_supported() { const int a = mla_wmma2_arch(); return a == 1 || a == 2 || a == 4; }
-bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a == 4; }
+bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a == 2 || a == 4; }
+bool mla_mfma_supported() { return mla_wmma2_arch() == 5; }
 
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                     int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
     if (kv_lora != 512 || n_head % 16 != 0) {
         std::fprintf(stderr, "glm_batch mla_attn_wmma2: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
+        g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head / 16));
-    mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    if (mla_wmma2_arch() == 5)
+        mla_attn_mfma_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else {
+        static const bool use_32h = [] {
+            const char* v = std::getenv("MAYA_GLM_MLA_W2_32H");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (use_32h && lat_q8 && n_head % 32 == 0) {
+            const dim3 grid32((unsigned) T, (unsigned) (n_head / 32));
+            mla_attn_wmma2_32h_kernel<<<grid32, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx,
+                                                             lat_q8);
+        } else {
+            mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        }
+    }
     check("mla_attn_wmma2");
 }
 #endif
 
+// the row norms take n_embd a multiple of 256 up to 32 x 256 = 8192 (kMaxEmbd); anything else is refused and counted
+bool rows_shape_ok(const char* what, int n_embd) {
+    if (n_embd > 0 && n_embd <= 32 * 256 && n_embd % 256 == 0) return true;
+    refused(what, n_embd);
+    return false;
+}
+
 void head_rows(const float* R, const float* w, float eps, int T, int n_embd, float* h, cudaStream_t s) {
     if (T <= 0) return;
-    head_rows_kernel<<<T, 256, 0, s>>>(R, w, eps, n_embd, h);
+    if (!rows_shape_ok("head_rows", n_embd)) return;
+    if (n_embd <= 16 * 256) head_rows_kernel<16><<<T, 256, 0, s>>>(R, w, eps, n_embd, h);
+    else head_rows_kernel<32><<<T, 256, 0, s>>>(R, w, eps, n_embd, h);
     check("head_rows");
 }
 
 void mtp_in_rows(const float* emb, const float* h, const float* enorm, const float* hnorm, float eps, int T, int n_embd,
                  void* out16, cudaStream_t s) {
     if (T <= 0) return;
-    mtp_in_rows_kernel<<<T, 256, 0, s>>>(emb, h, enorm, hnorm, eps, n_embd, (__half*) out16);
+    if (!rows_shape_ok("mtp_in_rows", n_embd)) return;
+    if (n_embd <= 16 * 256) mtp_in_rows_kernel<16><<<T, 256, 0, s>>>(emb, h, enorm, hnorm, eps, n_embd, (__half*) out16);
+    else mtp_in_rows_kernel<32><<<T, 256, 0, s>>>(emb, h, enorm, hnorm, eps, n_embd, (__half*) out16);
     check("mtp_in_rows");
 }
 
 void rms_rows(const float* in, const float* w, float eps, int T, int n_embd, float* x, void* x16, cudaStream_t s) {
     if (T <= 0) return;
-    rms_rows_kernel<<<T, 256, 0, s>>>(in, w, eps, n_embd, x, (__half*) x16);
+    if (!rows_shape_ok("rms_rows", n_embd)) return;
+    if (n_embd <= 16 * 256) rms_rows_kernel<16><<<T, 256, 0, s>>>(in, w, eps, n_embd, x, (__half*) x16);
+    else rms_rows_kernel<32><<<T, 256, 0, s>>>(in, w, eps, n_embd, x, (__half*) x16);
     check("rms_rows");
 }
 
@@ -2405,4 +3592,4 @@ void moe_combine(const float* out, const int* pos, const float* w, const float* 
     check("moe_combine");
 }
 
-}  // namespace strata::kernels::glmb
+}  // namespace maya::kernels::glmb

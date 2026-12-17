@@ -1,4 +1,4 @@
-// src/kernels/cpu/exl3_cpu.cpp - EXL3 routed experts on the CPU (see include/strata/kernels/cpu/exl3_cpu.hpp).
+// src/kernels/cpu/exl3_cpu.cpp - EXL3 routed experts on the CPU (see include/maya/kernels/cpu/exl3_cpu.hpp).
 //
 // The vector kernels follow exllamav3's CPU expert kernel (MIT, turboderp - exllamav3_ext/cpu/moe_mul1.cpp, its
 // AVX-512 BW and AVX2 tiers): a tile row's 16 states come out of the tile's words with cross-lane permutes and a
@@ -7,14 +7,16 @@
 // device's FP16 constant, so the CPU lane computes what the device kernels compute up to the FP16 rounding of each
 // weight.  The AVX-512 and AVX2 tiers do the same FMAs in the same order: they give the same bits (the bands,
 // the split-K pieces, the GEMM's sums and the vectorised transforms alike).
-#include "strata/kernels/cpu/exl3_cpu.hpp"
+#include "maya/kernels/cpu/exl3_cpu.hpp"
 
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/f16_bits.hpp"
+#include "maya/kernels/cpu/expert_layout.hpp"
+#include "maya/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -32,19 +34,25 @@
 
 #if defined(EXL3_X86) && (defined(__GNUC__) || defined(__clang__))
 #define EXL3_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
+#define EXL3_AVX512_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni,fma")))
+#define EXL3_AVX512_VBMI2 __attribute__((target("avx512f,avx512bw,avx512vnni,avx512vbmi2,fma")))
 #define EXL3_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
 #elif defined(_MSC_VER)
 #define EXL3_AVX512
+#define EXL3_AVX512_VNNI
+#define EXL3_AVX512_VBMI2
 #define EXL3_AVX2
 #define EXL3_AVX2_INLINE __forceinline
 #else
 #define EXL3_AVX512
+#define EXL3_AVX512_VNNI
+#define EXL3_AVX512_VBMI2
 #define EXL3_AVX2
 #define EXL3_AVX2_INLINE inline
 #endif
 
-namespace strata::kernels::cpu {
+namespace maya::kernels::cpu {
 namespace {
 
 constexpr uint32_t kMul1 = 0x83DCD12Du;
@@ -135,287 +143,231 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
 
 // ---------------------------------------------------------------- AVX-512
 #if defined(EXL3_X86)
-template <int K2>
-EXL3_AVX512 inline __m512i gather_words(const RowTab<K2>& T, const int32_t (&idx)[16][16], const uint16_t* hi, int r,
-                                        __m512i p0, __m512i p1, __m512i p2, __m512i p3) {
-    const __m512i ix = _mm512_loadu_si512((const void*) idx[r]);
-    __m512i v = _mm512_permutex2var_epi32(p0, ix, p1);
-    if constexpr (4 * K2 > 32) {
-        if (hi[r] != 0) v = _mm512_mask_blend_epi32((__mmask16) hi[r], v, _mm512_permutex2var_epi32(p2, ix, p3));
-    }
-    (void) T;
-    return v;
-}
+constexpr int kGemmK = 256;
 
-template <int K2>
-EXL3_AVX512 void band_avx512(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
-    constexpr int W = 4 * K2;
-    static constexpr RowTab<K2> T = make_rowtab<K2>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    __m512 acc[8];
-    for (int t = 0; t < 8; ++t) acc[t] = _mm512_setzero_ps();
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        // the band's 8 tiles of this slice are contiguous; the next slices' are one row of tiles on
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        const float* xk = xh + ks * 16;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-            __m512 a = acc[t];
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K2>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K2>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512i bs = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
-                a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(bs), _mm512_set1_ps(xk[r]), a);
-            }
-            acc[t] = a;
-        }
-    }
-    for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out + t * 16, acc[t]);
-}
+#define EXL3_T EXL3_AVX512
+#define EXL3_BSUM_CONSTS const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
+#define EXL3_BSUM(v) _mm512_madd_epi16(_mm512_maddubs_epi16((v), ones8), ones16)
+namespace avx512 {
+#include "exl3_cpu_avx512.inc"
+}  // namespace avx512
+#undef EXL3_T
+#undef EXL3_BSUM_CONSTS
+#undef EXL3_BSUM
+#define EXL3_T EXL3_AVX512_VNNI
+#define EXL3_BSUM_CONSTS const __m512i ones8 = _mm512_set1_epi8(1);
+#define EXL3_BSUM(v) _mm512_dpbusd_epi32(_mm512_setzero_si512(), (v), ones8)
+namespace vnni {
+#include "exl3_cpu_avx512.inc"
+}  // namespace vnni
 
-// band_avx512 for N activations at once (xh[i] -> out[i]), as exllamav3's CPU kernel takes up to 4 token rows: each
-// tile row's 16 states are pulled out and byte-summed once, then one FMA per activation - activation i's FMAs are
-// band_avx512's for it alone, in its order, so out[i] is the same bit for bit.  An extra activation costs one FMA of
-// the row's ~12 instructions.  (The tiles' accumulators live in memory, loaded once a tile and slice as there: only
-// the N of the tile in hand take registers.)
-template <int K2, int N>
-EXL3_AVX512 void band_avx512_n(const Exl3Part& m, const float* const* xh, int tc0, int ks0, int ks1,
-                               float* const* out /* N x 128 */) {
-    constexpr int W = 4 * K2;
-    static constexpr RowTab<K2> T = make_rowtab<K2>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    __m512 acc[8][N];
-    for (int t = 0; t < 8; ++t)
-        for (int i = 0; i < N; ++i) acc[t][i] = _mm512_setzero_ps();
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        const float* xk[N];
-        for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-            __m512 a[N];
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) a[i] = acc[t][i];
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K2>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K2>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512 f = _mm512_cvtepi32_ps(
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
-#pragma GCC unroll 8
-                for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
-            }
-#pragma GCC unroll 8
-            for (int i = 0; i < N; ++i) acc[t][i] = a[i];
-        }
-    }
-    for (int i = 0; i < N; ++i)
-        for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out[i] + t * 16, acc[t][i]);
-}
+namespace vnni_k8 {
+// Specialized K2=8 (4 bpw, W=32 words/tile) AVX-512 VNNI + VBMI2 unpack:
+// Each tile's 16 rows share just 4 strided word-residue vectors (w0..w3) + 1 rotated w3, cutting Port-5 permutes
+// from 32 to 5 per tile (6.4x reduction) and replacing RowTab loads with constant VBMI2 funnel shifts (vpshrdvd).
+// Executes FMAs in exact r=0..15 order -> bit-for-bit identical to scalar/AVX-512/VNNI tiers.
+alignas(64) static constexpr int32_t kIx0[16] = {0, 4, 8, 12, 16, 20, 24, 28, 0, 4, 8, 12, 16, 20, 24, 28};
+alignas(64) static constexpr int32_t kIx1[16] = {1, 5, 9, 13, 17, 21, 25, 29, 1, 5, 9, 13, 17, 21, 25, 29};
+alignas(64) static constexpr int32_t kIx2[16] = {2, 6, 10, 14, 18, 22, 26, 30, 2, 6, 10, 14, 18, 22, 26, 30};
+alignas(64) static constexpr int32_t kIx3[16] = {3, 7, 11, 15, 19, 23, 27, 31, 3, 7, 11, 15, 19, 23, 27, 31};
+alignas(64) static constexpr int32_t kIxr[16] = {7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6};
 
-// rows_avx512_n: slices [ks0, ks1) of the tile columns [t0, t1) - a split-K piece, or a run of its columns - for N
-// activations (xh[i] -> acc[i], indexed by column; columns 16 t0 .. 16 t1 overwritten).  The tile rows are read in
-// memory order, where a band's tiles are 1 KB runs a whole tile row apart: 40 threads of a 2-socket Xeon 6152 read a K4
-// expert from DRAM in 0.14 ms in pieces, 0.21 in bands (~90 vs ~60 GB/s), the kernel the same.  A tile's 16 sums per
-// activation live in acc between slices; each row's decode and FMAs are band_avx512's, so acc[i] is the N = 1 call's
-// for xh[i] alone, bit for bit, whatever the columns' run.  The prefetch runs 16 tiles ahead in the job's own order
-// (into the next slice past the run's end, not the next job's columns)
-template <int K2, int N>
-EXL3_AVX512 void rows_avx512_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
-                               float* const* acc) {
-    constexpr int W = 4 * K2;
-    static constexpr RowTab<K2> T = make_rowtab<K2>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
+template <int N>
+EXL3_AVX512_VBMI2 void rows_avx512_k8(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
+                                      float* const* acc) {
     const int ld = m.n / 16;
-    const size_t row_words = (size_t) ld * W;
+    const size_t row_words = (size_t) ld * 32;
     const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
+    const __m512i ones = _mm512_set1_epi8(1);
     const __m512i low16 = _mm512_set1_epi32(0xffff);
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i sr0 = _mm512_setr_epi32(28, 28, 28, 28, 28, 28, 28, 28, 12, 12, 12, 12, 12, 12, 12, 12);
+    const __m512i sr1 = _mm512_setr_epi32(24, 24, 24, 24, 24, 24, 24, 24, 8, 8, 8, 8, 8, 8, 8, 8);
+    const __m512i sr2 = _mm512_setr_epi32(20, 20, 20, 20, 20, 20, 20, 20, 4, 4, 4, 4, 4, 4, 4, 4);
     for (int i = 0; i < N; ++i)
         for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
     const int span = t1 - t0;
     const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+    alignas(64) float xk[16][N];
+#define EXL3_K8_STEP1(st, r) do { \
+        const __m512 _f = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32((st), mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) a[_i] = _mm512_fmadd_ps(_f, _mm512_set1_ps(_xr[_i]), a[_i]); \
+    } while (0)
+#define EXL3_K8_STEP2(sA, sB, r) do { \
+        const __m512 _fA = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32((sA), mult), ones)); \
+        const __m512 _fB = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32((sB), mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) { \
+            const __m512 _xv = _mm512_set1_ps(_xr[_i]); \
+            aA[_i] = _mm512_fmadd_ps(_fA, _xv, aA[_i]); \
+            aB[_i] = _mm512_fmadd_ps(_fB, _xv, aB[_i]); \
+        } \
+    } while (0)
     for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        float xk[N][16];
-        for (int i = 0; i < N; ++i)
-            for (int r = 0; r < 16; ++r) xk[i][r] = xh[i][ks * 16 + r];
-        for (int t = t0; t < t1; ++t) {
-            const uint32_t* w = row + (size_t) t * W;
-            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
-            for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
+        for (int r = 0; r < 16; ++r)
+            for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
+        const float* xkp = &xk[0][0];
+#if defined(__GNUC__) || defined(__clang__)
+        if constexpr (N >= 2) {
+            asm volatile("" : "+r"(xkp) : : "memory");
+        }
+#endif
+        int t = t0;
+        if constexpr (N == 1 || N == 2) {
+            for (; t + 1 < t1; t += 2) {
+                const uint32_t* wA = row + (size_t) t * 32;
+                const uint32_t* wB = wA + 32;
+                const uint32_t* pf = t + 16 < t1 || span == ld ? wA + 16 * 32
+                                                               : row + row_words + (size_t) (t + 16 - span) * 32;
+                _mm_prefetch((const char*) pf, _MM_HINT_T0);
+                _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
+                _mm_prefetch((const char*) pf + 128, _MM_HINT_T0);
+                _mm_prefetch((const char*) pf + 192, _MM_HINT_T0);
+                __m512 aA[N], aB[N];
+                for (int i = 0; i < N; ++i) {
+                    aA[i] = _mm512_loadu_ps(acc[i] + t * 16);
+                    aB[i] = _mm512_loadu_ps(acc[i] + (t + 1) * 16);
+                }
+                const __m512i pA0 = _mm512_loadu_si512(wA), pA1 = _mm512_loadu_si512(wA + 16);
+                const __m512i pB0 = _mm512_loadu_si512(wB), pB1 = _mm512_loadu_si512(wB + 16);
+                const __m512i ix0 = _mm512_load_si512(kIx0);
+                const __m512i ix1 = _mm512_load_si512(kIx1);
+                const __m512i ix2 = _mm512_load_si512(kIx2);
+                const __m512i ix3 = _mm512_load_si512(kIx3);
+                const __m512i ixr = _mm512_load_si512(kIxr);
+                const __m512i A0 = _mm512_permutex2var_epi32(pA0, ix0, pA1);
+                const __m512i B0 = _mm512_permutex2var_epi32(pB0, ix0, pB1);
+                const __m512i A1 = _mm512_permutex2var_epi32(pA0, ix1, pA1);
+                const __m512i B1 = _mm512_permutex2var_epi32(pB0, ix1, pB1);
+                const __m512i A2 = _mm512_permutex2var_epi32(pA0, ix2, pA1);
+                const __m512i B2 = _mm512_permutex2var_epi32(pB0, ix2, pB1);
+                const __m512i A3 = _mm512_permutex2var_epi32(pA0, ix3, pA1);
+                const __m512i B3 = _mm512_permutex2var_epi32(pB0, ix3, pB1);
+                const __m512i Aa0 = _mm512_mask_blend_epi32(0x00FFu, A0, _mm512_permutexvar_epi32(ixr, A3));
+                const __m512i Ba0 = _mm512_mask_blend_epi32(0x00FFu, B0, _mm512_permutexvar_epi32(ixr, B3));
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr0), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr0), low16), 0);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr1), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr1), low16), 1);
+                {
+                    const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
+                    const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr0), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr0), low16), 2);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr1), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr1), low16), 3);
+                }
+                {
+                    const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
+                    const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr0), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr0), low16), 4);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr1), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr1), low16), 5);
+                }
+                {
+                    const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
+                    const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr0), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr0), low16), 6);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr1), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr1), low16), 7);
+                }
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A0, Aa0, sr2), low16),
+                              _mm512_and_si512(_mm512_shrdv_epi32(B0, Ba0, sr2), low16), 8);
+                EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A0, 0x00FFu, A0, 16), low16),
+                              _mm512_and_si512(_mm512_mask_srli_epi32(B0, 0x00FFu, B0, 16), low16), 9);
+                {
+                    const __m512i Aa1 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
+                    const __m512i Ba1 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A1, Aa1, sr2), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B1, Ba1, sr2), low16), 10);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A1, 0x00FFu, A1, 16), low16),
+                                  _mm512_and_si512(_mm512_mask_srli_epi32(B1, 0x00FFu, B1, 16), low16), 11);
+                }
+                {
+                    const __m512i Aa2 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
+                    const __m512i Ba2 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A2, Aa2, sr2), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B2, Ba2, sr2), low16), 12);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A2, 0x00FFu, A2, 16), low16),
+                                  _mm512_and_si512(_mm512_mask_srli_epi32(B2, 0x00FFu, B2, 16), low16), 13);
+                }
+                {
+                    const __m512i Aa3 = _mm512_mask_blend_epi32(0x00FFu, A3, A2);
+                    const __m512i Ba3 = _mm512_mask_blend_epi32(0x00FFu, B3, B2);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_shrdv_epi32(A3, Aa3, sr2), low16),
+                                  _mm512_and_si512(_mm512_shrdv_epi32(B3, Ba3, sr2), low16), 14);
+                    EXL3_K8_STEP2(_mm512_and_si512(_mm512_mask_srli_epi32(A3, 0x00FFu, A3, 16), low16),
+                                  _mm512_and_si512(_mm512_mask_srli_epi32(B3, 0x00FFu, B3, 16), low16), 15);
+                }
+                for (int i = 0; i < N; ++i) {
+                    _mm512_storeu_ps(acc[i] + t * 16, aA[i]);
+                    _mm512_storeu_ps(acc[i] + (t + 1) * 16, aB[i]);
+                }
+            }
+        }
+        for (; t < t1; ++t) {
+            const uint32_t* w = row + (size_t) t * 32;
+            const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * 32
+                                                           : row + row_words + (size_t) (t + 16 - span) * 32;
+            _mm_prefetch((const char*) pf, _MM_HINT_T0);
+            _mm_prefetch((const char*) pf + 64, _MM_HINT_T0);
+            const __m512i p0 = _mm512_loadu_si512(w), p1 = _mm512_loadu_si512(w + 16);
+            const __m512i w0 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx0), p1);
+            const __m512i w1 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx1), p1);
+            const __m512i w2 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx2), p1);
+            const __m512i w3 = _mm512_permutex2var_epi32(p0, _mm512_load_si512(kIx3), p1);
+            const __m512i wa0 = _mm512_mask_blend_epi32(0x00FFu, w0, _mm512_permutexvar_epi32(_mm512_load_si512(kIxr), w3));
             __m512 a[N];
 #pragma GCC unroll 8
             for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K2>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K2>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512 f = _mm512_cvtepi32_ps(
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16));
-#pragma GCC unroll 8
-                for (int i = 0; i < N; ++i) a[i] = _mm512_fmadd_ps(f, _mm512_set1_ps(xk[i][r]), a[i]);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr0), low16), 0);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr1), low16), 1);
+            {
+                const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr0), low16), 2);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr1), low16), 3);
+            }
+            {
+                const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr0), low16), 4);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr1), low16), 5);
+            }
+            {
+                const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr0), low16), 6);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr1), low16), 7);
+            }
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w0, wa0, sr2), low16), 8);
+            EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w0, 0x00FFu, w0, 16), low16), 9);
+            {
+                const __m512i wa1 = _mm512_mask_blend_epi32(0x00FFu, w1, w0);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w1, wa1, sr2), low16), 10);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w1, 0x00FFu, w1, 16), low16), 11);
+            }
+            {
+                const __m512i wa2 = _mm512_mask_blend_epi32(0x00FFu, w2, w1);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w2, wa2, sr2), low16), 12);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w2, 0x00FFu, w2, 16), low16), 13);
+            }
+            {
+                const __m512i wa3 = _mm512_mask_blend_epi32(0x00FFu, w3, w2);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_shrdv_epi32(w3, wa3, sr2), low16), 14);
+                EXL3_K8_STEP1(_mm512_and_si512(_mm512_mask_srli_epi32(w3, 0x00FFu, w3, 16), low16), 15);
             }
 #pragma GCC unroll 8
             for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
         }
     }
+#undef EXL3_K8_STEP1
+#undef EXL3_K8_STEP2
 }
-
-// band_gemm: a band's byte-sum products for many activations - each chunk of kGemmK inputs decoded ONCE into F32
-// (wc, in L2), then multiplied as a GEMM: tiles of TB activations x 64 columns, the sums in registers, two FMAs a
-// load.  The prompt path's CPU rows, where an expert serves tens to hundreds of tokens: one decode (~6 instructions a
-// 16-weight row) for all of them instead of one per kExl3CpuMaxN.
-constexpr int kGemmK = 256;
-
-template <int K2>
-EXL3_AVX512 void decode_chunk(const Exl3Part& m, int tc0, int ks0, int ks1, float* wc /* (ks1 - ks0) 16 x 128 */) {
-    constexpr int W = 4 * K2;
-    static constexpr RowTab<K2> T = make_rowtab<K2>();
-    constexpr auto ld_mask = [](int n) -> __mmask16 {
-        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
-    };
-    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
-    const size_t row_words = (size_t) (m.n / 16) * W;
-    const __m512i mult = _mm512_set1_epi32((int) kMul1);
-    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
-    const __m512i low16 = _mm512_set1_epi32(0xffff);
-    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
-    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
-        const char* pf = (const char*) (row + 4 * row_words);
-        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
-        float* wr = wc + (size_t) (ks - ks0) * 16 * 128;
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t* w = row + t * W;
-            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
-            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
-            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
-            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
-#pragma GCC unroll 16
-            for (int r = 0; r < 16; ++r) {
-                const __m512i wa = gather_words<K2>(T, T.i0, T.hi0, r, p0, p1, p2, p3);
-                const __m512i wb = gather_words<K2>(T, T.i1, T.hi1, r, p0, p1, p2, p3);
-                const __m512i st = _mm512_and_si512(
-                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_loadu_si512((const void*) T.sr[r])),
-                                    _mm512_sllv_epi32(wa, _mm512_loadu_si512((const void*) T.sl[r]))),
-                    low16);
-                const __m512i bs =
-                    _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
-                _mm512_store_ps(wr + r * 128 + t * 16, _mm512_cvtepi32_ps(bs));
-            }
-        }
-    }
-}
-
-// acc[t][0..128) += sum_{k < kr} x[t][k] wc[k][..] for TB activations
-template <int TB>
-EXL3_AVX512 void gemm_tile(const float* wc, int kr, const float* const* x, float* const* acc) {
-    for (int cb = 0; cb < 128; cb += 64) {
-        __m512 a[TB][4];
-        for (int t = 0; t < TB; ++t)
-            for (int j = 0; j < 4; ++j) a[t][j] = _mm512_loadu_ps(acc[t] + cb + j * 16);
-        const float* w = wc + cb;
-        for (int k = 0; k < kr; ++k, w += 128) {
-            const __m512 w0 = _mm512_load_ps(w), w1 = _mm512_load_ps(w + 16), w2 = _mm512_load_ps(w + 32),
-                         w3 = _mm512_load_ps(w + 48);
-#pragma GCC unroll 8
-            for (int t = 0; t < TB; ++t) {
-                const __m512 xv = _mm512_set1_ps(x[t][k]);
-                a[t][0] = _mm512_fmadd_ps(xv, w0, a[t][0]);
-                a[t][1] = _mm512_fmadd_ps(xv, w1, a[t][1]);
-                a[t][2] = _mm512_fmadd_ps(xv, w2, a[t][2]);
-                a[t][3] = _mm512_fmadd_ps(xv, w3, a[t][3]);
-            }
-        }
-        for (int t = 0; t < TB; ++t)
-            for (int j = 0; j < 4; ++j) _mm512_storeu_ps(acc[t] + cb + j * 16, a[t][j]);
-    }
-}
-
-// nb bands from tile column tc0 (acc[t]: the activation's 128 nb outputs from there): each chunk of the inputs is
-// taken for every band in turn, so the activations' chunk (n x kGemmK floats) comes from L2 for the nb bands - an
-// expert's rows are its own tokens, and with a job a band they came from DRAM again for every band (~16x the
-// expert's weights in bytes)
-template <int K2>
-EXL3_AVX512 void band_gemm_avx512(const Exl3Part& m, const float* const* xh, int n, int tc0, int nb,
-                                  float* const* acc, float* wc) {
-    constexpr int KS = kGemmK / 16;
-    constexpr int TB = 6;   // 24 sums + 4 weights + the activation: 29 of the 32 registers
-    for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
-    for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
-        const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
-        for (int bb = 0; bb < nb; ++bb) {
-            decode_chunk<K2>(m, tc0 + 8 * bb, ks0, ks1, wc);
-            for (int t = 0; t < n; ++t) ab[(size_t) t] = acc[t] + bb * 128;
-            float* const* ap = ab.data();
-            int t = 0;
-            for (; t + TB <= n; t += TB) {
-                const float* xp[TB];
-                for (int i = 0; i < TB; ++i) xp[i] = xh[t + i] + ks0 * 16;
-                gemm_tile<TB>(wc, kr, xp, ap + t);
-            }
-            if (t < n) {   // the last 1..TB-1 activations in one pass too
-                const float* xp[TB];
-                for (int i = 0; i < n - t; ++i) xp[i] = xh[t + i] + ks0 * 16;
-                switch (n - t) {
-                    case 1: gemm_tile<1>(wc, kr, xp, ap + t); break;
-                    case 2: gemm_tile<2>(wc, kr, xp, ap + t); break;
-                    case 3: gemm_tile<3>(wc, kr, xp, ap + t); break;
-                    case 4: gemm_tile<4>(wc, kr, xp, ap + t); break;
-                    default: gemm_tile<5>(wc, kr, xp, ap + t); break;
-                }
-            }
-        }
-    }
-}
+}  // namespace vnni_k8
+#undef EXL3_T
+#undef EXL3_BSUM_CONSTS
+#undef EXL3_BSUM
 
 // had128 in 8 registers: every butterfly takes the operands the scalar loop takes (a lane's partner by a permute; the
 // lower lane a + b, the upper b's lane t - r = a - b), so the result is had128's bit for bit
@@ -638,14 +590,41 @@ EXL3_AVX2_INLINE Avx2Consts avx2_consts() {
     return {_mm256_set1_epi32((int) kMul1), _mm256_set1_epi8(1), _mm256_set1_epi16(1), _mm256_set1_epi32(0xffff)};
 }
 
-// row R's half H: its 8 states, and their codebook byte sums as F32
-template <int K, int R, int H>
-EXL3_AVX2_INLINE __m256 avx2_sums(const __m256i (&C)[K], const Avx2Consts& k) {
+// MAYA_EXL3_AVX2_SHUF (the kernels' S = true): a window whose right shift is a whole number of bytes taken by byte
+// moves.  Haswell and Broadwell run every vector shift on port 0 alone - beside vpmulld (2 uops), vpmaddubsw and
+// vpmaddwd, the port this loop is bound by there - and vpshufb / vpblendw on port 5.  (b >> 8) & 0xffff and b >> 16
+// are one vpshufb (bytes 1-2 or 2-3 of each lane to bytes 0-1, zeros above); ((b >> 24) | (a << 8)) & 0xffff is one
+// vpblendw (a's low 16 bits, b's high 16) and one vpshufb (byte 3, then byte 0).  The same 16-bit states.
+template <int Q>   // (b >> 8 Q) & 0xffff, Q = 1 or 2
+EXL3_AVX2_INLINE __m256i avx2_bytes(__m256i b) {
+    static_assert(Q == 1 || Q == 2, "a 16-bit window inside the lane");
+    constexpr char z = (char) 0x80;
+    __m256i mk = _mm256_setr_epi8(Q, Q + 1, z, z, Q + 4, Q + 5, z, z, Q + 8, Q + 9, z, z, Q + 12, Q + 13, z, z, Q, Q + 1,
+                                  z, z, Q + 4, Q + 5, z, z, Q + 8, Q + 9, z, z, Q + 12, Q + 13, z, z);
+#if defined(__clang__)
+    __asm__("" : "+x"(mk));   // (clang turns the Q = 2 shuffle back into vpsrld; GCC 13 and MSVC keep vpshufb)
+#endif
+    return _mm256_shuffle_epi8(b, mk);
+}
+EXL3_AVX2_INLINE __m256i avx2_bytes3(__m256i a, __m256i b) {   // ((b >> 24) | (a << 8)) & 0xffff
+    constexpr char z = (char) 0x80;
+    return _mm256_shuffle_epi8(_mm256_blend_epi16(a, b, 0xAA),
+                               _mm256_setr_epi8(3, 0, z, z, 7, 4, z, z, 11, 8, z, z, 15, 12, z, z, 3, 0, z, z, 7, 4, z, z,
+                                                11, 8, z, z, 15, 12, z, z));
+}
+
+// row R's half H: its 8 states (16 bits in each 32-bit lane); S: MAYA_EXL3_AVX2_SHUF's byte moves
+template <int K, int R, int H, bool S = false>
+EXL3_AVX2_INLINE __m256i avx2_states(const __m256i (&C)[K], const Avx2Consts& k) {
     constexpr const Avx2Tab<K>& T = kAvx2Tab<K>;
     constexpr int sh = T.sh[R][H];
     const __m256i b = avx2_gather<K, R, H, 1>(C);
     __m256i st;
-    if constexpr (T.one[R][H] && sh == 16) {
+    if constexpr (S && T.one[R][H] && (sh == 8 || sh == 16)) {
+        st = avx2_bytes<sh / 8>(b);
+    } else if constexpr (S && !T.one[R][H] && sh == 24) {
+        st = avx2_bytes3(avx2_gather<K, R, H, 0>(C), b);
+    } else if constexpr (T.one[R][H] && sh == 16) {
         st = _mm256_srli_epi32(b, 16);
     } else if constexpr (T.one[R][H]) {
         st = _mm256_and_si256(_mm256_srli_epi32(b, sh), k.low16);
@@ -653,19 +632,53 @@ EXL3_AVX2_INLINE __m256 avx2_sums(const __m256i (&C)[K], const Avx2Consts& k) {
         const __m256i a = avx2_gather<K, R, H, 0>(C);
         st = _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi32(b, sh), _mm256_slli_epi32(a, 32 - sh)), k.low16);
     }
+    return st;
+}
+
+// 8 states' codebook byte sums as F32: the 32-bit product's bytes added by vpmaddubsw and vpmaddwd against ones
+EXL3_AVX2_INLINE __m256 avx2_bsum(__m256i st, const Avx2Consts& k) {
     return _mm256_cvtepi32_ps(
         _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, k.mult), k.ones8), k.ones16));
 }
 
+// exl3_cpu_set_w16: a tile row's two halves' byte sums at once in 16-bit lanes.  The states are under 2^16, so
+// vpackusdw puts both halves in one register exactly (in each 128-bit lane half 0's four, then half 1's four), and
+// st * kMul1 mod 2^32 = lo + 2^16 hi with lo = st * 0xD12D mod 2^16 (vpmullw) and hi = (st * 0xD12D >> 16) + st *
+// 0x83DC mod 2^16 (vpmulhuw, vpmullw, vpaddw) - the product's bytes, two in each.  vpmaddubsw against ones adds each
+// pair (at most 510: no saturation) and vpaddw the two (at most 1020): avx2_bsum's integers.  vpunpck{l,h}wd against
+// zero undo the pack (half 0, then half 1, the columns in order) and the F32 conversion is exact, so the same floats.
+// 5 multiply uops for 16 weights against avx2_bsum's 8 (a vpmulld is two): on Haswell / Broadwell every one is port 0's
+EXL3_AVX2_INLINE void avx2_bsum2(__m256i st0, __m256i st1, const Avx2Consts& k, __m256& f0, __m256& f1) {
+    const __m256i mlo = _mm256_set1_epi16((short) (kMul1 & 0xffffu)), mhi = _mm256_set1_epi16((short) (kMul1 >> 16));
+    const __m256i s = _mm256_packus_epi32(st0, st1);
+    const __m256i lo = _mm256_mullo_epi16(s, mlo);
+    const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(s, mlo), _mm256_mullo_epi16(s, mhi));
+    const __m256i b = _mm256_add_epi16(_mm256_maddubs_epi16(lo, k.ones8), _mm256_maddubs_epi16(hi, k.ones8));
+    const __m256i z = _mm256_setzero_si256();
+    f0 = _mm256_cvtepi32_ps(_mm256_unpacklo_epi16(b, z));
+    f1 = _mm256_cvtepi32_ps(_mm256_unpackhi_epi16(b, z));
+}
+
+// row R's half H: its 8 states, and their codebook byte sums as F32
+template <int K, int R, int H, bool S = false>
+EXL3_AVX2_INLINE __m256 avx2_sums(const __m256i (&C)[K], const Avx2Consts& k) {
+    return avx2_bsum(avx2_states<K, R, H, S>(C, k), k);
+}
+
 // A tile as the row kernels below read it: load() once a tile, then sums<R, H>() - row R's half H as 8 F32 byte sums,
-// the columns in order.  An integer K: the K class registers above.
-template <int K>
+// the columns in order - or sums2<R>() both halves through avx2_bsum2.  An integer K: the K class registers above.
+// S: MAYA_EXL3_AVX2_SHUF's byte moves.
+template <int K, bool S = false>
 struct Avx2TileInt {
     static_assert(kAvx2Tab<K>.ok, "EXL3 tile layout: a half row's words must share a residue class and a shift");
     __m256i C[K];
     EXL3_AVX2_INLINE void load(const uint32_t* w) { avx2_classes<K>(w, C); }
     template <int R, int H>
-    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const { return avx2_sums<K, R, H>(C, k); }
+    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const { return avx2_sums<K, R, H, S>(C, k); }
+    template <int R>
+    EXL3_AVX2_INLINE void sums2(const Avx2Consts& k, __m256& f0, __m256& f1) const {
+        avx2_bsum2(avx2_states<K, R, 0, S>(C, k), avx2_states<K, R, 1, S>(C, k), k, f0, f1);
+    }
 };
 
 // A half-integer K (K2 = 2 KA + 1 odd: exllamav3 1.6's 1.5 / 2.5 / 3.5).  The integer path's invariant - a half row's
@@ -772,23 +785,59 @@ EXL3_AVX2_INLINE void half_pairs(const uint32_t* w, __m256i (&P)[K2]) {
     }
 }
 
-// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane
-template <int K2, int G>
+// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane.
+// On K2 = 3, 5, 7, even and odd columns always differ by exactly 16 bits (sr = s or s + 16 with 0 <= s < 16).
+// When S is enabled (MAYA_EXL3_AVX2_SHUF=1), fold the 16-bit halfword difference on port 5 first and finish with
+// immediate shifts (vpsrld/vpslld, 1 P0 uop each) instead of per-lane variable shifts (vpsrlvd/vpsllvd, 3 P0 uops each)
+// — and zero shifts when s == 0 (g = 7) or s == 8 (g = 3, pure byte shuffles on port 5).
+template <int K2, int G, bool S = false>
 EXL3_AVX2_INLINE __m256i half_span(const __m256i (&P)[K2]) {
     constexpr const HalfTab<K2>& T = kHalfTab<K2>;
     const __m256i a = _mm256_permutevar8x32_epi32(P[T.pa[G]], _mm256_loadu_si256((const __m256i*) T.ia[G]));
     const __m256i b = _mm256_permutevar8x32_epi32(P[T.pb[G]], _mm256_loadu_si256((const __m256i*) T.ib[G]));
+    if constexpr (S) {
+        constexpr int sr0 = T.sr[G][0], sr1 = T.sr[G][1];
+        constexpr bool alt16 = ((sr0 ^ sr1) == 16) && (T.sr[G][2] == sr0) && (T.sr[G][3] == sr1) &&
+                               (T.sr[G][4] == sr0) && (T.sr[G][5] == sr1) && (T.sr[G][6] == sr0) && (T.sr[G][7] == sr1);
+        if constexpr (alt16) {
+            constexpr int s = sr0 & 15;
+            constexpr int ge_mask = (sr0 >= 16) ? 0x55 : 0xAA;   // 32-bit lane mask where sr == s + 16
+            const __m256i sw16 = _mm256_setr_epi8(
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+            const __m256i b_sw = _mm256_shuffle_epi8(b, sw16);
+            const __m256i a_sw = _mm256_shuffle_epi8(a, sw16);
+            const __m256i t = _mm256_blend_epi16(b_sw, a_sw, 0xAA);   // [b_hi, a_lo]
+            const __m256i lo = _mm256_blend_epi32(b, t, ge_mask);
+            if constexpr (s == 0) {
+                return lo;
+            } else if constexpr (s == 8) {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                constexpr char z = (char) 0x80;
+                const __m256i sh_lo = _mm256_setr_epi8(
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z,
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z);
+                const __m256i sh_hi = _mm256_setr_epi8(
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12,
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12);
+                return _mm256_or_si256(_mm256_shuffle_epi8(lo, sh_lo), _mm256_shuffle_epi8(hi, sh_hi));
+            } else {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                return _mm256_or_si256(_mm256_srli_epi32(lo, s), _mm256_slli_epi32(hi, 32 - s));
+            }
+        }
+    }
     return _mm256_or_si256(_mm256_srlv_epi32(b, _mm256_loadu_si256((const __m256i*) T.sr[G])),
                            _mm256_sllv_epi32(a, _mm256_loadu_si256((const __m256i*) T.sl[G])));
 }
 
-template <int K2>
+template <int K2, bool S = false>
 struct Avx2TileHalf {
     static_assert(kHalfTab<K2>.ok, "EXL3 half-integer tile layout: a span's words must lie in one pair register");
     __m256i X[8];   // group g = 2 l + h
     template <int... G>
     EXL3_AVX2_INLINE void spans(const __m256i (&P)[K2], std::integer_sequence<int, G...>) {
-        ((X[G] = half_span<K2, G>(P)), ...);
+        ((X[G] = half_span<K2, G, S>(P)), ...);
     }
     EXL3_AVX2_INLINE void load(const uint32_t* w) {
         __m256i P[K2];
@@ -796,41 +845,71 @@ struct Avx2TileHalf {
         spans(P, std::make_integer_sequence<int, 8>{});
     }
     template <int R, int H>
-    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const {
+    EXL3_AVX2_INLINE __m256i states(const Avx2Consts& k) const {
         constexpr int G = 2 * ((R & 7) >> 1) + H, JJ = (R & 1) + 2 * (R >> 3);
         constexpr int sh = kHalfTab<K2>.dsh[JJ];
         __m256i st;
         if constexpr (sh == 0) st = _mm256_and_si256(X[G], k.low16);
+        else if constexpr (S && (sh == 8 || sh == 16)) st = avx2_bytes<sh / 8>(X[G]);   // (K 2.5's window 0: 8)
         else st = _mm256_and_si256(_mm256_srli_epi32(X[G], sh), k.low16);
-        return _mm256_cvtepi32_ps(
-            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, k.mult), k.ones8), k.ones16));
+        return st;
+    }
+    template <int R, int H>
+    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const { return avx2_bsum(states<R, H>(k), k); }
+    template <int R>
+    EXL3_AVX2_INLINE void sums2(const Avx2Consts& k, __m256& f0, __m256& f1) const {
+        avx2_bsum2(states<R, 0>(k), states<R, 1>(k), k, f0, f1);
     }
 };
 
-template <int K2, bool Half = (K2 & 1) != 0>
+template <int K2, bool S = false, bool Half = (K2 & 1) != 0>
 struct Avx2TileSel {
-    using type = Avx2TileInt<K2 / 2>;
+    using type = Avx2TileInt<K2 / 2, S>;
 };
-template <int K2>
-struct Avx2TileSel<K2, true> {
-    using type = Avx2TileHalf<K2>;
+template <int K2, bool S>
+struct Avx2TileSel<K2, S, true> {
+    using type = Avx2TileHalf<K2, S>;
 };
-template <int K2>
-using Avx2Tile = typename Avx2TileSel<K2>::type;
+template <int K2, bool S = false>
+using Avx2Tile = typename Avx2TileSel<K2, S>::type;
 
-template <class Tile, int R>
+// whether S changes anything at this bitrate: a window shift of 8 or 16 bits inside a word, or 24 across two (K 1..8
+// and 2.5 have some; 1.5 and 3.5 none, so their S kernels would be copies)
+template <int K2>
+constexpr bool avx2_shuf_any() {
+    if constexpr ((K2 & 1) != 0) {
+        return true;   // half_span immediate-shift / port-5 fold on K2 = 3, 5, 7
+    } else {
+        constexpr const Avx2Tab<K2 / 2>& T = kAvx2Tab<K2 / 2>;
+        for (int r = 0; r < 16; ++r)
+            for (int h = 0; h < 2; ++h)
+                if (T.one[r][h] ? T.sh[r][h] == 8 || T.sh[r][h] == 16 : T.sh[r][h] == 24) return true;
+    }
+    return false;
+}
+
+// W16 (exl3_cpu_set_w16): every kernel below with a tile row's two halves summed together by avx2_bsum2 - the same
+// sums, then the same FMAs in the same order, so the same bits; false is the kernels as they were
+template <class Tile, int R, bool W16 = false>
 EXL3_AVX2_INLINE void avx2_rows(const Tile& T, const float* xk, __m256& lo, __m256& hi, const Avx2Consts& k) {
     if constexpr (R < 16) {
         const __m256 xv = _mm256_broadcast_ss(xk + R);
-        lo = _mm256_fmadd_ps(T.template sums<R, 0>(k), xv, lo);
-        hi = _mm256_fmadd_ps(T.template sums<R, 1>(k), xv, hi);
-        avx2_rows<Tile, R + 1>(T, xk, lo, hi, k);
+        if constexpr (W16) {
+            __m256 f0, f1;
+            T.template sums2<R>(k, f0, f1);
+            lo = _mm256_fmadd_ps(f0, xv, lo);
+            hi = _mm256_fmadd_ps(f1, xv, hi);
+        } else {
+            lo = _mm256_fmadd_ps(T.template sums<R, 0>(k), xv, lo);
+            hi = _mm256_fmadd_ps(T.template sums<R, 1>(k), xv, hi);
+        }
+        avx2_rows<Tile, R + 1, W16>(T, xk, lo, hi, k);
     }
 }
 
-template <int K2>
+template <int K2, bool W16 = false, bool S = false>
 EXL3_AVX2 void band_avx2(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
-    using Tile = Avx2Tile<K2>;
+    using Tile = Avx2Tile<K2, S>;
     constexpr int W = 4 * K2;
     const int ld = m.n / 16;
     const size_t row_words = (size_t) ld * W;
@@ -847,7 +926,7 @@ EXL3_AVX2 void band_avx2(const Exl3Part& m, const float* xh, int tc0, int ks0, i
             Tile T;
             T.load(row + t * W);
             __m256 lo = acc[t][0], hi = acc[t][1];
-            avx2_rows<Tile, 0>(T, xk, lo, hi, k);
+            avx2_rows<Tile, 0, W16>(T, xk, lo, hi, k);
             acc[t][0] = lo;
             acc[t][1] = hi;
         }
@@ -882,19 +961,28 @@ EXL3_AVX2_INLINE void avx2_fma_n2(__m256 f0, __m256 f1, const float* const (&xk)
       hi[I] = _mm256_fmadd_ps(f1, _mm256_broadcast_ss(xk[I] + r), hi[I])),
      ...);
 }
-template <class Tile, int N, int R>
+template <class Tile, int N, int R, bool W16 = false>
 EXL3_AVX2_INLINE void avx2_rows_n2(const Tile& T, const float* const (&xk)[N], __m256 (&lo)[N], __m256 (&hi)[N],
                                    const Avx2Consts& k) {
     if constexpr (R < 16) {
-        avx2_fma_n2<N>(T.template sums<R, 0>(k), T.template sums<R, 1>(k), xk, R, lo, hi,
-                       std::make_integer_sequence<int, N>{});
-        avx2_rows_n2<Tile, N, R + 1>(T, xk, lo, hi, k);
+        if constexpr (W16) {
+            __m256 f0, f1;
+            T.template sums2<R>(k, f0, f1);
+            avx2_fma_n2<N>(f0, f1, xk, R, lo, hi, std::make_integer_sequence<int, N>{});
+        } else {
+            avx2_fma_n2<N>(T.template sums<R, 0>(k), T.template sums<R, 1>(k), xk, R, lo, hi,
+                           std::make_integer_sequence<int, N>{});
+        }
+        avx2_rows_n2<Tile, N, R + 1, W16>(T, xk, lo, hi, k);
     }
 }
-template <int K2, int N>
+// W16 (exl3_cpu_set_w16) only with 1-3 activations: with more, the per-half passes below have no registers to keep a
+// tile row's second half, and holding it on the stack measured slower than the 32-bit path - so they keep that path
+template <int K2, int N, bool W16 = false, bool S = false>
 EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, int ks0, int ks1,
                            float* const* out /* N x 128 */) {
-    using Tile = Avx2Tile<K2>;
+    static_assert(!W16 || N <= 3, "W16 with 1-3 activations only");
+    using Tile = Avx2Tile<K2, S>;
     constexpr int W = 4 * K2;
     const int ld = m.n / 16;
     const size_t row_words = (size_t) ld * W;
@@ -915,7 +1003,7 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
             if constexpr (N <= 3) {
                 __m256 lo[N], hi[N];
                 for (int i = 0; i < N; ++i) lo[i] = acc[t][0][i], hi[i] = acc[t][1][i];
-                avx2_rows_n2<Tile, N, 0>(T, xk, lo, hi, k);
+                avx2_rows_n2<Tile, N, 0, W16>(T, xk, lo, hi, k);
                 for (int i = 0; i < N; ++i) acc[t][0][i] = lo[i], acc[t][1][i] = hi[i];
             } else {
                 __m256 a[N];
@@ -937,10 +1025,11 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
 // #188's split-K piece (rows_avx512_n) on the AVX2 tier: slices [ks0, ks1) of EVERY column for N activations, the
 // tile rows in memory order, a tile's sums in acc between slices; each row's decode and FMAs are band_avx2's, so acc[i]
 // is the band kernel's for its columns and xh[i] alone, bit for bit (and rows_avx512_n's)
-template <int K2, int N>
+template <int K2, int N, bool W16 = false, bool S = false>
 EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
                            float* const* acc) {
-    using Tile = Avx2Tile<K2>;
+    static_assert(!W16 || N <= 3, "W16 with 1-3 activations only (band_avx2_n)");
+    using Tile = Avx2Tile<K2, S>;
     constexpr int W = 4 * K2;
     const int ld = m.n / 16;
     const size_t row_words = (size_t) ld * W;
@@ -960,14 +1049,14 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
             T.load(w);
             if constexpr (N == 1) {
                 __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
-                avx2_rows<Tile, 0>(T, xk[0], lo, hi, k);
+                avx2_rows<Tile, 0, W16>(T, xk[0], lo, hi, k);
                 _mm256_storeu_ps(acc[0] + t * 16, lo);
                 _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
             } else if constexpr (N <= 3) {
                 __m256 lo[N], hi[N];
                 for (int i = 0; i < N; ++i)
                     lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                avx2_rows_n2<Tile, N, 0>(T, xk, lo, hi, k);
+                avx2_rows_n2<Tile, N, 0, W16>(T, xk, lo, hi, k);
                 for (int i = 0; i < N; ++i)
                     _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
             } else {
@@ -985,17 +1074,24 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
 // #188's band GEMM (decode_chunk + gemm_tile) on the AVX2 tier: a chunk of a band's byte sums decoded once into F32,
 // then TB activations x 32 columns a pass, the sums in registers (12 of the 16 with TB 3) - each column's FMAs in the
 // band kernel's order (k ascending; x w + a as band_avx2's s x + a), so the same bits as gemm_tile on AVX-512
-template <class Tile, int R>
+template <class Tile, int R, bool W16 = false>
 EXL3_AVX2_INLINE void avx2_decode_rows(const Tile& T, float* wr, int t, const Avx2Consts& k) {
     if constexpr (R < 16) {
-        _mm256_store_ps(wr + R * 128 + t * 16, T.template sums<R, 0>(k));
-        _mm256_store_ps(wr + R * 128 + t * 16 + 8, T.template sums<R, 1>(k));
-        avx2_decode_rows<Tile, R + 1>(T, wr, t, k);
+        if constexpr (W16) {
+            __m256 f0, f1;
+            T.template sums2<R>(k, f0, f1);
+            _mm256_store_ps(wr + R * 128 + t * 16, f0);
+            _mm256_store_ps(wr + R * 128 + t * 16 + 8, f1);
+        } else {
+            _mm256_store_ps(wr + R * 128 + t * 16, T.template sums<R, 0>(k));
+            _mm256_store_ps(wr + R * 128 + t * 16 + 8, T.template sums<R, 1>(k));
+        }
+        avx2_decode_rows<Tile, R + 1, W16>(T, wr, t, k);
     }
 }
-template <int K2>
+template <int K2, bool W16 = false, bool S = false>
 EXL3_AVX2 void decode_chunk_avx2(const Exl3Part& m, int tc0, int ks0, int ks1, float* wc /* (ks1 - ks0) 16 x 128 */) {
-    using Tile = Avx2Tile<K2>;
+    using Tile = Avx2Tile<K2, S>;
     constexpr int W = 4 * K2;
     const size_t row_words = (size_t) (m.n / 16) * W;
     const Avx2Consts k = avx2_consts();
@@ -1007,7 +1103,7 @@ EXL3_AVX2 void decode_chunk_avx2(const Exl3Part& m, int tc0, int ks0, int ks1, f
         for (int t = 0; t < 8; ++t) {
             Tile T;
             T.load(row + t * W);
-            avx2_decode_rows<Tile, 0>(T, wr, t, k);
+            avx2_decode_rows<Tile, 0, W16>(T, wr, t, k);
         }
     }
 }
@@ -1034,7 +1130,7 @@ EXL3_AVX2 void gemm_tile_avx2(const float* wc, int kr, const float* const* x, fl
             for (int j = 0; j < 4; ++j) _mm256_storeu_ps(acc[t] + cb + j * 8, a[t][j]);
     }
 }
-template <int K2>
+template <int K2, bool W16 = false, bool S = false>
 EXL3_AVX2 void band_gemm_avx2(const Exl3Part& m, const float* const* xh, int n, int tc0, int nb, float* const* acc,
                               float* wc) {
     constexpr int KS = kGemmK / 16;
@@ -1044,7 +1140,7 @@ EXL3_AVX2 void band_gemm_avx2(const Exl3Part& m, const float* const* xh, int n, 
     for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
         const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
         for (int bb = 0; bb < nb; ++bb) {
-            decode_chunk_avx2<K2>(m, tc0 + 8 * bb, ks0, ks1, wc);
+            decode_chunk_avx2<K2, W16, S>(m, tc0 + 8 * bb, ks0, ks1, wc);
             for (int t = 0; t < n; ++t) ab[(size_t) t] = acc[t] + bb * 128;
             float* const* ap = ab.data();
             int t = 0;
@@ -1119,7 +1215,88 @@ EXL3_AVX2 void band_out_avx2(const float* acc, float ki, float kz, const uint16_
     }
 }
 
-// AVX-512 F and BW with FMA, the OS saving the state (STRATA_FORCE_AVX2 is the tier choice's, below)
+// the AVX2 kernels for n activations (1..kExl3CpuMaxN), S0 as MAYA_EXL3_AVX2_SHUF: the switch's path (S0 true) and
+// its start check (both); S0 at a bitrate S changes nothing takes the default kernels
+template <int K2, bool S0, bool S = S0 && avx2_shuf_any<K2>()>
+void band_avx2_any(const Exl3Part& m, const float* const* xh, int n, int tc0, int ks0, int ks1, float* const* acc) {
+    switch (n) {
+        case 1: band_avx2<K2, false, S>(m, xh[0], tc0, ks0, ks1, acc[0]); return;
+        case 2: band_avx2_n<K2, 2, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        case 3: band_avx2_n<K2, 3, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        case 4: band_avx2_n<K2, 4, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        case 5: band_avx2_n<K2, 5, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        case 6: band_avx2_n<K2, 6, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        case 7: band_avx2_n<K2, 7, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+        default: band_avx2_n<K2, 8, false, S>(m, xh, tc0, ks0, ks1, acc); return;
+    }
+}
+template <int K2, bool S0, bool S = S0 && avx2_shuf_any<K2>()>
+void rows_avx2_any(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                   float* const* acc) {
+    switch (n) {
+        case 1: rows_avx2_n<K2, 1, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 2: rows_avx2_n<K2, 2, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 3: rows_avx2_n<K2, 3, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 4: rows_avx2_n<K2, 4, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 5: rows_avx2_n<K2, 5, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 6: rows_avx2_n<K2, 6, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 7: rows_avx2_n<K2, 7, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+        default: rows_avx2_n<K2, 8, false, S>(m, xh, ks0, ks1, t0, t1, acc); return;
+    }
+}
+// MAYA_EXL3_AVX2_SHUF's start check for one bitrate: random tile words (8 slices x 128 columns), 1..8 activations,
+// the band, the split-K rows and the band GEMM with the byte moves against the shifts - the outputs that differ
+// (memcmp; each side's buffer poisoned with its own NaN first, so a side that skips one differs too) and compared
+template <int K2>
+void avx2_shuf_check(size_t& differ, size_t& compared) {
+    if constexpr (!avx2_shuf_any<K2>()) return;
+    constexpr int k = 128, n = 128, NM = kExl3CpuMaxN;
+    uint64_t r = 0x9E3779B97F4A7C15ull + (uint64_t) K2;
+    auto rnd = [&r] {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        return (uint32_t) (r >> 32);
+    };
+    std::vector<uint32_t> tr((size_t) (k / 16) * (n / 16) * 4 * K2);
+    for (uint32_t& w : tr) w = rnd();
+    Exl3Part m;   // (suh / svh: these kernels read neither)
+    m.trellis = tr.data();
+    m.k = k;
+    m.n = n;
+    m.k2 = K2;
+    std::vector<float> x((size_t) NM * k), out((size_t) 2 * NM * n), wcb((size_t) kGemmK * 128 + 16);
+    for (float& v : x) v = (float) ((int) (rnd() % 4001) - 2000) / 997.0f;
+    float* wc = wcb.data();
+    while (((uintptr_t) wc & 63) != 0) ++wc;
+    const float* xp[NM];
+    float* op[2][NM];
+    for (int i = 0; i < NM; ++i) {
+        xp[i] = x.data() + (size_t) i * k;
+        for (int s = 0; s < 2; ++s) op[s][i] = out.data() + ((size_t) s * NM + i) * n;
+    }
+    for (int nn = 1; nn <= NM; ++nn)
+        for (int path = 0; path < 3; ++path) {
+            for (int s = 0; s < 2; ++s) {
+                const uint32_t poison = 0x7fc0dead + (uint32_t) s;
+                for (int i = 0; i < NM * n; ++i) std::memcpy(op[s][0] + i, &poison, 4);
+            }
+            if (path == 0) {
+                band_avx2_any<K2, false>(m, xp, nn, 0, 0, k / 16, op[0]);
+                band_avx2_any<K2, true>(m, xp, nn, 0, 0, k / 16, op[1]);
+            } else if (path == 1) {
+                rows_avx2_any<K2, false>(m, xp, nn, 0, k / 16, 0, n / 16, op[0]);
+                rows_avx2_any<K2, true>(m, xp, nn, 0, k / 16, 0, n / 16, op[1]);
+            } else {
+                band_gemm_avx2<K2, false>(m, xp, nn, 0, n / 128, op[0], wc);
+                band_gemm_avx2<K2, false, avx2_shuf_any<K2>()>(m, xp, nn, 0, n / 128, op[1], wc);
+            }
+            for (int i = 0; i < nn * n; ++i) differ += std::memcmp(op[0][0] + i, op[1][0] + i, 4) != 0;
+            compared += (size_t) nn * n;
+        }
+}
+
+// AVX-512 F and BW with FMA, the OS saving the state (MAYA_FORCE_AVX2 is the tier choice's, below)
 bool cpu_avx512_exl3() {
     unsigned r[4] = {0, 0, 0, 0};
     auto cpuid = [&](unsigned leaf, unsigned sub) {
@@ -1146,6 +1323,48 @@ bool cpu_avx512_exl3() {
     cpuid(7, 0);
     return ((r[1] >> 16) & 1u) && ((r[1] >> 30) & 1u);   // AVX-512F, AVX-512BW
 }
+// AVX-512 VNNI (on top of cpu_avx512_exl3: Ice Lake and later Xeons, Zen 4 and later; not Skylake-SP)
+bool cpu_avx512_vnni() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, 7, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+    return ((r[2] >> 11) & 1u) != 0;
+}
+// AVX-512 VBMI2 (CPUID leaf 7 subleaf 0, ECX bit 6: vpshrdvd funnel shift)
+bool cpu_avx512_vbmi2() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, 7, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+    return ((r[2] >> 6) & 1u) != 0;
+}
+std::atomic<int> g_vbmi2_k8{-1};
+int vbmi2_k8_env() {
+    const char* v = std::getenv("MAYA_EXL3_NO_VBMI2");
+    if (v != nullptr && v[0] == '1') return 0;
+    return cpu_avx512_vbmi2() ? 1 : 0;
+}
+bool use_vbmi2_k8() {
+    static const bool has_vbmi2 = cpu_avx512_vbmi2();   // (once: this runs for every K2=8 piece)
+    if (!has_vbmi2) return false;
+    int v = g_vbmi2_k8.load(std::memory_order_relaxed);
+    if (v < 0) {
+        static const int env = vbmi2_k8_env();
+        int unread = -1;
+        g_vbmi2_k8.compare_exchange_strong(unread, env, std::memory_order_relaxed);
+        v = g_vbmi2_k8.load(std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 // F16C (the AVX2 tier's FP16 scale conversions; every AVX2 CPU has it, asked anyway)
 bool cpu_f16c() {
     unsigned r[4] = {0, 0, 0, 0};
@@ -1160,14 +1379,22 @@ bool cpu_f16c() {
 }
 #endif
 
-// the tiers this CPU runs (bit t: tier t - 0 scalar, 1 AVX2 + FMA + F16C, 2 AVX-512 F/BW), and the one the lane takes:
-// the widest, but AVX2 on an AVX-512 CPU with STRATA_FORCE_AVX2=1 (to compare the two vector tiers)
+// the AVX2 tier with exl3_cpu_set_w16 on, as the dispatch below and exl3_cpu_band_acc_on take it (never
+// exl3_cpu_tier()'s: that stays 1), and the switch
+constexpr int kTierW16 = 4;
+std::atomic<bool> g_w16{false};
+
+// the tiers this CPU runs (bit t: tier t - 0 scalar, 1 AVX2 + FMA + F16C, 2 AVX-512 F/BW, 3 AVX-512 VNNI, 4 tier 1
+// with the 16-bit lanes), and the one the lane takes: the widest, but AVX2 on an AVX-512 CPU with MAYA_FORCE_AVX2=1
+// (to compare the vector tiers)
 int tier_mask() {
     static const int mask = [] {
         int t = 1;
 #if defined(EXL3_X86)
         if (cpu_avx2_ok() && cpu_f16c()) t |= 2;
         if (cpu_avx512_exl3()) t |= 4;
+        if ((t & 4) && cpu_avx512_vnni()) t |= 8;
+        if (t & 2) t |= 1 << kTierW16;
 #endif
         return t;
     }();
@@ -1175,26 +1402,32 @@ int tier_mask() {
 }
 int detect_tier() {
     const int t = tier_mask();
-    const char* f = std::getenv("STRATA_FORCE_AVX2");
-    if ((t & 4) && !(f != nullptr && f[0] == '1')) return 2;
+    const char* f = std::getenv("MAYA_FORCE_AVX2");
+    if ((t & 4) && !(f != nullptr && f[0] == '1')) return (t & 8) ? 3 : 2;
     return (t & 2) ? 1 : 0;
 }
 
-// A half-integer K (odd K2) runs the AVX2 kernels on an AVX-512 CPU too (tier 2 implies AVX2): the AVX-512 instances
-// of a half K could not be run where they were written (a Zen 3), and the two tiers give the same bits anyway.
-template <int K2>
-constexpr bool avx512_takes() {
-    return (K2 & 1) == 0;
-}
+bool avx2_shuf();   // MAYA_EXL3_AVX2_SHUF (below)
 
 template <int K2>
 void band_on(int tier, const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* acc) {
 #if defined(EXL3_X86)
-    if constexpr (avx512_takes<K2>()) {
-        if (tier == 2) {
-            band_avx512<K2>(m, xh, tc0, ks0, ks1, acc);
-            return;
-        }
+    if (tier == 3) {
+        vnni::band_avx512<K2>(m, xh, tc0, ks0, ks1, acc);
+        return;
+    }
+    if (tier == 2) {
+        avx512::band_avx512<K2>(m, xh, tc0, ks0, ks1, acc);
+        return;
+    }
+    if (tier == kTierW16) {
+        if (avx2_shuf() && avx2_shuf_any<K2>()) band_avx2<K2, true, true>(m, xh, tc0, ks0, ks1, acc);
+        else band_avx2<K2, true>(m, xh, tc0, ks0, ks1, acc);
+        return;
+    }
+    if (tier == 1 && avx2_shuf()) {
+        band_avx2_any<K2, true>(m, &xh, 1, tc0, ks0, ks1, &acc);
+        return;
     }
     if (tier >= 1) {
         band_avx2<K2>(m, xh, tc0, ks0, ks1, acc);
@@ -1209,18 +1442,42 @@ template <int K2>
 void band_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int tc0, int ks0, int ks1,
                float* const* acc) {
 #if defined(EXL3_X86)
-    if constexpr (avx512_takes<K2>()) {
-        if (tier == 2 && n > 1) {
-            switch (n) {
-                case 2: band_avx512_n<K2, 2>(m, xh, tc0, ks0, ks1, acc); return;
-                case 3: band_avx512_n<K2, 3>(m, xh, tc0, ks0, ks1, acc); return;
-                case 4: band_avx512_n<K2, 4>(m, xh, tc0, ks0, ks1, acc); return;
-                case 5: band_avx512_n<K2, 5>(m, xh, tc0, ks0, ks1, acc); return;
-                case 6: band_avx512_n<K2, 6>(m, xh, tc0, ks0, ks1, acc); return;
-                case 7: band_avx512_n<K2, 7>(m, xh, tc0, ks0, ks1, acc); return;
-                default: band_avx512_n<K2, 8>(m, xh, tc0, ks0, ks1, acc); return;
-            }
+    if (tier == 3 && n > 1) {
+        switch (n) {
+            case 2: vnni::band_avx512_n<K2, 2>(m, xh, tc0, ks0, ks1, acc); return;
+            case 3: vnni::band_avx512_n<K2, 3>(m, xh, tc0, ks0, ks1, acc); return;
+            case 4: vnni::band_avx512_n<K2, 4>(m, xh, tc0, ks0, ks1, acc); return;
+            case 5: vnni::band_avx512_n<K2, 5>(m, xh, tc0, ks0, ks1, acc); return;
+            case 6: vnni::band_avx512_n<K2, 6>(m, xh, tc0, ks0, ks1, acc); return;
+            case 7: vnni::band_avx512_n<K2, 7>(m, xh, tc0, ks0, ks1, acc); return;
+            default: vnni::band_avx512_n<K2, 8>(m, xh, tc0, ks0, ks1, acc); return;
         }
+    }
+    if (tier == 2 && n > 1) {
+        switch (n) {
+            case 2: avx512::band_avx512_n<K2, 2>(m, xh, tc0, ks0, ks1, acc); return;
+            case 3: avx512::band_avx512_n<K2, 3>(m, xh, tc0, ks0, ks1, acc); return;
+            case 4: avx512::band_avx512_n<K2, 4>(m, xh, tc0, ks0, ks1, acc); return;
+            case 5: avx512::band_avx512_n<K2, 5>(m, xh, tc0, ks0, ks1, acc); return;
+            case 6: avx512::band_avx512_n<K2, 6>(m, xh, tc0, ks0, ks1, acc); return;
+            case 7: avx512::band_avx512_n<K2, 7>(m, xh, tc0, ks0, ks1, acc); return;
+            default: avx512::band_avx512_n<K2, 8>(m, xh, tc0, ks0, ks1, acc); return;
+        }
+    }
+    if (tier == kTierW16 && (n == 2 || n == 3)) {   // (4 or more: the 32-bit kernels below, as band_avx2_n says)
+        const bool sh = avx2_shuf() && avx2_shuf_any<K2>();
+        if (sh) {
+            if (n == 2) band_avx2_n<K2, 2, true, true>(m, xh, tc0, ks0, ks1, acc);
+            else band_avx2_n<K2, 3, true, true>(m, xh, tc0, ks0, ks1, acc);
+        } else {
+            if (n == 2) band_avx2_n<K2, 2, true>(m, xh, tc0, ks0, ks1, acc);
+            else band_avx2_n<K2, 3, true>(m, xh, tc0, ks0, ks1, acc);
+        }
+        return;
+    }
+    if ((tier == 1 || tier == kTierW16) && n > 1 && avx2_shuf()) {
+        band_avx2_any<K2, true>(m, xh, n, tc0, ks0, ks1, acc);
+        return;
     }
     if (tier >= 1 && n > 1) {
         switch (n) {
@@ -1243,19 +1500,61 @@ template <int K2>
 void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
                float* const* acc) {
 #if defined(EXL3_X86)
-    if constexpr (avx512_takes<K2>()) {
-        if (tier == 2) {
-            switch (n) {
-                case 1: rows_avx512_n<K2, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 2: rows_avx512_n<K2, 2>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 3: rows_avx512_n<K2, 3>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 4: rows_avx512_n<K2, 4>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 5: rows_avx512_n<K2, 5>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 6: rows_avx512_n<K2, 6>(m, xh, ks0, ks1, t0, t1, acc); return;
-                case 7: rows_avx512_n<K2, 7>(m, xh, ks0, ks1, t0, t1, acc); return;
-                default: rows_avx512_n<K2, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
+    if (tier == 3) {
+        if constexpr (K2 == 8) {
+            if (use_vbmi2_k8()) {
+                switch (n) {
+                    case 1: vnni_k8::rows_avx512_k8<1>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 2: vnni_k8::rows_avx512_k8<2>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 3: vnni_k8::rows_avx512_k8<3>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 4: vnni_k8::rows_avx512_k8<4>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 5: vnni_k8::rows_avx512_k8<5>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 6: vnni_k8::rows_avx512_k8<6>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    case 7: vnni_k8::rows_avx512_k8<7>(m, xh, ks0, ks1, t0, t1, acc); return;
+                    default: vnni_k8::rows_avx512_k8<8>(m, xh, ks0, ks1, t0, t1, acc); return;
+                }
             }
         }
+        switch (n) {
+            case 1: vnni::rows_avx512_n<K2, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 2: vnni::rows_avx512_n<K2, 2>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 3: vnni::rows_avx512_n<K2, 3>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 4: vnni::rows_avx512_n<K2, 4>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 5: vnni::rows_avx512_n<K2, 5>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 6: vnni::rows_avx512_n<K2, 6>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 7: vnni::rows_avx512_n<K2, 7>(m, xh, ks0, ks1, t0, t1, acc); return;
+            default: vnni::rows_avx512_n<K2, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
+        }
+    }
+    if (tier == 2) {
+        switch (n) {
+            case 1: avx512::rows_avx512_n<K2, 1>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 2: avx512::rows_avx512_n<K2, 2>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 3: avx512::rows_avx512_n<K2, 3>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 4: avx512::rows_avx512_n<K2, 4>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 5: avx512::rows_avx512_n<K2, 5>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 6: avx512::rows_avx512_n<K2, 6>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 7: avx512::rows_avx512_n<K2, 7>(m, xh, ks0, ks1, t0, t1, acc); return;
+            default: avx512::rows_avx512_n<K2, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
+        }
+    }
+    if (tier == kTierW16 && n <= 3) {   // (4 or more: the 32-bit kernels below, as band_avx2_n says)
+        if (avx2_shuf() && avx2_shuf_any<K2>()) {
+            switch (n) {
+                case 1: rows_avx2_n<K2, 1, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 2: rows_avx2_n<K2, 2, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                default: rows_avx2_n<K2, 3, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+            }
+        }
+        switch (n) {
+            case 1: rows_avx2_n<K2, 1, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+            case 2: rows_avx2_n<K2, 2, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+            default: rows_avx2_n<K2, 3, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+        }
+    }
+    if ((tier == 1 || tier == kTierW16) && avx2_shuf()) {
+        rows_avx2_any<K2, true>(m, xh, n, ks0, ks1, t0, t1, acc);
+        return;
     }
     if (tier >= 1) {
         switch (n) {
@@ -1276,6 +1575,39 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
 
 // every bitrate the lane takes (exl3_cpu_k2_ok): K 1..8 and the half-integer 1.5 / 2.5 / 3.5
 #define EXL3_LANE_K2(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
+
+// MAYA_EXL3_AVX2_SHUF: -1 until the first AVX2 call reads it (avx2_shuf), then 0 or 1; exl3_cpu_set_avx2_shuf sets it
+std::atomic<int> g_avx2_shuf{-1};
+// the variable, read once: 1 (its first character) on a CPU with the AVX2 tier turns the byte moves on if every
+// bitrate's start check finds no output differing (else they stay off); one line on stderr whenever it is set
+int avx2_shuf_env() {
+    const char* v = std::getenv("MAYA_EXL3_AVX2_SHUF");
+    if (v == nullptr || v[0] != '1') return 0;
+#if defined(EXL3_X86)
+    if ((tier_mask() & 2) != 0) {
+        size_t differ = 0, compared = 0;
+#define EXL3_CASE(K2) avx2_shuf_check<K2>(differ, compared);
+        EXL3_LANE_K2(EXL3_CASE)
+#undef EXL3_CASE
+        std::fprintf(stderr, "EXL3 CPU lane: MAYA_EXL3_AVX2_SHUF=1, the AVX2 tier's byte-aligned windows by byte "
+                             "shuffles: start check %zu of %zu outputs differ - %s%s\n", differ, compared,
+                     differ == 0 ? "on" : "left off", detect_tier() == 1 ? "" : " (the lane runs another tier)");
+        return differ == 0 ? 1 : 0;
+    }
+#endif
+    std::fprintf(stderr, "EXL3 CPU lane: MAYA_EXL3_AVX2_SHUF=1 has no effect here (no AVX2 tier)\n");
+    return 0;
+}
+bool avx2_shuf() {
+    int v = g_avx2_shuf.load(std::memory_order_relaxed);
+    if (v < 0) {
+        static const int env = avx2_shuf_env();
+        int unread = -1;
+        g_avx2_shuf.compare_exchange_strong(unread, env, std::memory_order_relaxed);
+        v = g_avx2_shuf.load(std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
     const int tc0 = c0 / 16;
@@ -1304,6 +1636,12 @@ void band_acc_n_tier(int tier, const Exl3Part& m, const float* const* xh, int n,
     }
 }
 
+// the tier the lane's calls take: exl3_cpu_tier(), the AVX2 tier as kTierW16 while exl3_cpu_set_w16 is on
+int lane_tier() {
+    const int t = exl3_cpu_tier();
+    return t == 1 && g_w16.load(std::memory_order_relaxed) ? kTierW16 : t;
+}
+
 }  // namespace
 
 int exl3_cpu_tier() {
@@ -1311,11 +1649,23 @@ int exl3_cpu_tier() {
     return tier;
 }
 
+bool exl3_cpu_avx2_shuf() { return avx2_shuf(); }
+
+void exl3_cpu_set_avx2_shuf(bool on) { g_avx2_shuf.store(on ? 1 : 0, std::memory_order_relaxed); }
+
+bool exl3_cpu_has_vbmi2() { return cpu_avx512_vbmi2(); }
+
+bool exl3_cpu_vbmi2_k8() { return use_vbmi2_k8(); }
+
+void exl3_cpu_set_vbmi2_k8(bool on) { g_vbmi2_k8.store(on ? 1 : 0, std::memory_order_relaxed); }
+
 bool exl3_cpu_vector() { return exl3_cpu_tier() > 0; }
+
+bool exl3_cpu_available() { return true; }
 
 float exl3_cpu_prepare_block(const uint16_t* suh, const float* x, float* xh) {
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2) return prepare_block_avx512(suh, x, xh);
+    if (exl3_cpu_tier() >= 2) return prepare_block_avx512(suh, x, xh);
     if (exl3_cpu_tier() == 1) return prepare_block_avx2(suh, x, xh);
 #endif
     for (int i = 0; i < 128; ++i) xh[i] = x[i] * f32_from_f16(suh[i]);
@@ -1332,25 +1682,29 @@ float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh) {
 }
 
 void exl3_cpu_band_acc(const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
-    band_acc_tier(exl3_cpu_tier(), m, xh, c0, ks0, ks1, acc);
+    band_acc_tier(lane_tier(), m, xh, c0, ks0, ks1, acc);
 }
 
 void exl3_cpu_band_acc_n(const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                          float* const* acc) {
-    band_acc_n_tier(exl3_cpu_tier(), m, xh, n, c0, ks0, ks1, acc);
+    band_acc_n_tier(lane_tier(), m, xh, n, c0, ks0, ks1, acc);
 }
 
 bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, int n, int c0, int ks0, int ks1,
                           float* const* acc) {
-    if (tier < 0 || tier > 2 || ((tier_mask() >> tier) & 1) == 0 || n < 1) return false;
+    if (tier < 0 || tier > kTierW16 || ((tier_mask() >> tier) & 1) == 0 || n < 1) return false;
     if (n == 1) band_acc_tier(tier, m, xh[0], c0, ks0, ks1, acc[0]);
     else band_acc_n_tier(tier, m, xh, n, c0, ks0, ks1, acc);
     return true;
 }
 
+void exl3_cpu_set_w16(bool on) { g_w16.store(on, std::memory_order_relaxed); }
+
+bool exl3_cpu_w16() { return lane_tier() == kTierW16; }
+
 void exl3_cpu_rows_acc_cols_n(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int c0, int c1,
                               float* const* acc) {
-    const int tier = exl3_cpu_tier();
+    const int tier = lane_tier();
     const int t0 = c0 / 16, t1 = c1 / 16;
     for (int i0 = 0; i0 < n; i0 += kExl3CpuMaxN) {
         const int c = std::min(kExl3CpuMaxN, n - i0);
@@ -1374,15 +1728,39 @@ size_t exl3_cpu_gemm_scratch() { return (size_t) kGemmK * 128; }
 void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0, int nb, float* const* acc,
                         float* wc) {
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2 && (m.k2 & 1) == 0) {
+    if (exl3_cpu_tier() == 3) {
         switch (m.k2) {
-#define EXL3_CASE(K2) case K2: band_gemm_avx512<K2>(m, xh, n, c0 / 16, nb, acc, wc); return;
-            EXL3_CASE(2) EXL3_CASE(4) EXL3_CASE(6) EXL3_CASE(8) EXL3_CASE(10) EXL3_CASE(12) EXL3_CASE(14) EXL3_CASE(16)
+#define EXL3_CASE(K2) case K2: vnni::band_gemm_avx512<K2>(m, xh, n, c0 / 16, nb, acc, wc); return;
+            EXL3_LANE_K2(EXL3_CASE)
 #undef EXL3_CASE
             default: break;
         }
     }
-    if (exl3_cpu_tier() >= 1) {   // a half-integer K on tier 2 too (see avx512_takes)
+    if (exl3_cpu_tier() == 2) {
+        switch (m.k2) {
+#define EXL3_CASE(K2) case K2: avx512::band_gemm_avx512<K2>(m, xh, n, c0 / 16, nb, acc, wc); return;
+            EXL3_LANE_K2(EXL3_CASE)
+#undef EXL3_CASE
+            default: break;
+        }
+    }
+    if (lane_tier() == kTierW16) {
+        switch (m.k2) {
+#define EXL3_CASE(K2) case K2: band_gemm_avx2<K2, true>(m, xh, n, c0 / 16, nb, acc, wc); return;
+            EXL3_LANE_K2(EXL3_CASE)
+#undef EXL3_CASE
+            default: break;
+        }
+    }
+    if (exl3_cpu_tier() == 1 && avx2_shuf()) {
+        switch (m.k2) {
+#define EXL3_CASE(K2) case K2: band_gemm_avx2<K2, false, avx2_shuf_any<K2>()>(m, xh, n, c0 / 16, nb, acc, wc); return;
+            EXL3_LANE_K2(EXL3_CASE)
+#undef EXL3_CASE
+            default: break;
+        }
+    }
+    if (exl3_cpu_tier() >= 1) {
         switch (m.k2) {
 #define EXL3_CASE(K2) case K2: band_gemm_avx2<K2>(m, xh, n, c0 / 16, nb, acc, wc); return;
             EXL3_LANE_K2(EXL3_CASE)
@@ -1403,7 +1781,7 @@ void exl3_cpu_rows_acc(const Exl3Part& m, const float* xh, int ks0, int ks1, flo
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y) {
     const float ki = k_inv(), kz = k_zero() * xsum;
 #if defined(EXL3_X86)
-    if (exl3_cpu_tier() == 2) {
+    if (exl3_cpu_tier() >= 2) {
         band_out_avx512(acc, ki, kz, m.svh + c0, y);
         return;
     }
@@ -1423,4 +1801,4 @@ void exl3_cpu_band(const Exl3Part& m, const float* xh, float xsum, int c0, float
     exl3_cpu_band_out(m, acc, xsum, c0, y);
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace maya::kernels::cpu

@@ -8,12 +8,14 @@
 // memory and the copy), the GPU's time an expert after the wait, and a read from the disk for experts not in RAM.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
-namespace strata::ds4::pcie {
+namespace maya::ds4::pcie {
 
 /// One format class's measured times on this PC (ms): the CPU lane's an expert and a call; the stream lane's an expert
 /// (its read into pinned memory and its copy to the GPU) and a request (the wait for the copies); the GPU's an expert
@@ -77,15 +79,73 @@ inline std::string table(const Costs& k, int max_s, int n_max = 8) {
     return s;
 }
 
-/// Whether the split streams anything for some n <= n_max picks, all of them warm or all cold
-inline bool streams_any(const Costs& k, int max_s, int n_max) {
+/// Whether the split streams anything for some n <= n_max picks, all of them warm or all cold.  cold_possible false:
+/// no pick can be cold (every expert of the class is in VRAM or in the RAM tier: --mmap-experts off, or auto with
+/// all of them copied), so the warm case alone decides - else splitting two disk reads between the lanes, which
+/// always pays, kept the one-GPU path on where nothing ever streamed (#551)
+inline bool streams_any(const Costs& k, int max_s, int n_max, bool cold_possible = true) {
     for (int n = 1; n <= n_max && n <= 8; ++n)
-        if (split(k, n, 0u, max_s) != 0u || split(k, n, (1u << n) - 1u, max_s) != 0u) return true;
+        if (split(k, n, 0u, max_s) != 0u || (cold_possible && split(k, n, (1u << n) - 1u, max_s) != 0u)) return true;
     return false;
 }
 
+/// Whether decode's checks (LaneAB: warm requests, cold ones) still let a class stream: one not measured slower yet -
+/// the cold kind only where a pick can be cold (a kind that never comes is never measured: it kept the lane on, #551)
+inline bool verdicts_allow(int warm, int cold, bool cold_possible) {
+    return warm >= 0 || (cold_possible && cold >= 0);
+}
+
+/// Decode's checks of streaming (LaneAB over one layer's lanes, TokAB over whole steps): one window's gain (1 - the
+/// split's time / the CPU lane's alone) into the verdict - 1: it keeps streaming, -1: off (the times file keeps that),
+/// 0: still measuring.  The first window only warms up.  Streaming is the choice being measured, and a tie keeps it:
+/// only a split measured 3% slower twice in a row turns it off; twice in a row not slower (faster, or within 3%)
+/// keeps it, and so does a check still undecided after 9 windows.  (Ties went the other way - 3% faster or off - and an
+/// RTX 3090 that measured +0.1% had streaming written off, and the next start turned off more than was measured; every
+/// later start kept it: #697)
+/// tie_keeps false: the rule before #697 - 3% faster twice in a row keeps streaming, anything else twice in a row (a
+/// tie included) or undecided after 9 windows turns it off.  A layer split (several GPUs) takes that rule (#956: on
+/// 2x RTX A4000 and 4x RTX 3090 the whole-step check measured ties while a start with the lane off decoded 4-5%
+/// faster - the lane's cost when nothing much streams falls on both of the check's turns, so it reads as a tie); one
+/// GPU keeps #697's
+inline int ab_window(int& wins, int& good, int& bad, double gain, bool tie_keeps = true) {
+    if (++wins == 1) return 0;
+    if (tie_keeps ? gain <= -0.03 : gain < 0.03) {
+        good = 0;
+        if (++bad >= 2) return -1;
+    } else {
+        bad = 0;
+        if (++good >= 2) return 1;
+    }
+    return wins >= 9 ? (tie_keeps ? 1 : -1) : 0;
+}
+
+/// Whether the one-GPU decode path (landings, its recent slots, verify windows streamed) stays on after the lane's
+/// timing (#920).  streams: some layer's split streams for some request, warm or cold; warm: some class streams a pick
+/// count with every pick in RAM (and decode's warm check has not measured it slower); held / cpu_lane: the CPU lane's
+/// experts copied into RAM / all of them.  Where the copies hold at least half of them (cold picks a minority), a split
+/// of disk reads alone does not pay for the recent slots' VRAM - the path needs a warm stream; where most are read in
+/// place, any stream keeps it, as before
+inline bool one_gpu_keep(bool streams, bool warm, long long held, long long cpu_lane) {
+    const bool copies_most = cpu_lane > 0 && 2 * held >= cpu_lane;
+    return streams && (warm || !copies_most);
+}
+
+/// The pre-placement allocation always follows the persisted baseline decision; experimental ZC settings cannot
+/// override it and thereby change expert placement. Forced routing keeps its existing explicit override.
+inline bool baseline_lane_off(const std::string& forced, const std::string& persisted) {
+    return forced.empty() && persisted == "off";
+}
+
+/// ZC-all becomes usable only after the copies and their pinning actually exist. An empty/all-zero slot table, an
+/// explicit forced route, and the hold-for-tests mode are all inert, including for the subordinate no-wait setting.
+inline bool zc_all_usable(bool requested, bool forced, bool hold, bool zc, const std::vector<char>& pinned_slots) {
+    return requested && !forced && !hold && zc &&
+           std::any_of(pinned_slots.begin(), pinned_slots.end(), [](char v) { return v != 0; });
+}
+
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
-/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
+/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file - false
+/// where the file could not be written (a read-only pack: the times are then taken again at the next start).
 inline std::string cal_get(const std::string& file, const std::string& key) {
     std::string out;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
@@ -101,7 +161,7 @@ inline std::string cal_get(const std::string& file, const std::string& key) {
     return out;
 }
 template <class Replace>
-inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
+inline bool cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
     std::string keep;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
         char line[4096];
@@ -115,9 +175,10 @@ inline void cal_put(const std::string& file, const std::string& key, const std::
     const std::string tmp = file + ".tmp";
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         const bool ok = std::fputs(keep.c_str(), f) >= 0;
-        if (std::fclose(f) == 0 && ok && replace(tmp, file)) return;
+        if (std::fclose(f) == 0 && ok && replace(tmp, file)) return true;
         std::remove(tmp.c_str());
     }
+    return false;
 }
 
-}  // namespace strata::ds4::pcie
+}  // namespace maya::ds4::pcie

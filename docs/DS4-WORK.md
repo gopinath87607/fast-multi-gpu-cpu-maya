@@ -470,3 +470,68 @@ the 16 GiB Engram row cache holds 65.1M rows.
 
 The Maya test tree (`tests/`, `serve/test_*.py`, `serve/fake_multi_engine.py`), `docs/SETTINGS.md` and the
 Maya README stay in project-maya; the code they test is synced here.
+
+---
+
+## 12. Dec 2026 sync: EXL3 streaming, auto EMA scheduler, NUMA balance, and AVX-2 `half_span` fold (`fast-multi-gpu-cpu-maya`)
+
+This repository (formerly `Strata-DeepSeek`, now **`fast-multi-gpu-cpu-maya`**) is synced from
+`maya-ds4-1214-rnd` (Project Maya `v1.2.16` + all local DS4/EXL3 optimizations) so everything runs from one
+standalone DeepSeek-V4.1-Flash tree without waiting on upstream PR reviews.
+
+### 12.1 Merged features and upstream PR references
+
+- **`DS4_EXL3_STREAM=1|2`** ([`#1780`](https://github.com/mw00/project-maya/pull/1780)): cooperative EXL3 decode
+  streaming — owning GPU (`1`) and idle peer GPUs (`2`) pull missed EXL3 experts from pinned host RAM in parallel
+  with the CPU lane via a lock-free `PeerPull` ring (`src/ds4/ds4_exl3_stream.cuh`, `kPeerSlots=4` locally with
+  comma-list per-GPU `DS4_EXL3_STREAM_PEER_MAX`).
+- **`DS4_EXL3_STREAM_AUTO=1`** ([`#1780`](https://github.com/mw00/project-maya/pull/1780)): GPU `%globaltimer`
+  `t_beg`/`t_end` EMA feedback updates each card's effective `sm_gbps` / `dma_gbps` dynamically instead of static
+  guesses.
+- **`DS4_PACKED_INTERLEAVE=2`** ([`#1780`](https://github.com/mw00/project-maya/pull/1780)): strict byte-balanced
+  per-layer `MPOL_BIND` across NUMA nodes so ~198 GB packs (`2.9bpw`) stay swap-free (`VmSwap: 0 kB`).
+- **`MAYA_EXL3_AVX2_SHUF=1` `half_span` fold** ([`#1799`](https://github.com/mw00/project-maya/pull/1799)):
+  bit-exact (`1,520,640` outputs, `0` diffs) alternating +16-bit shift fold on port 5 for `K2=3,5,7`
+  (`1.5/2.5/3.5 bpw`) in `src/kernels/cpu/exl3_cpu.cpp`.
+- **`DS4_SPLIT_CYCLIC=1`** ([`#1739`](https://github.com/mw00/project-maya/pull/1739)),
+  **`DS4_EXL3_LEND_AUTO=1`** ([`#1736`](https://github.com/mw00/project-maya/pull/1736)),
+  **`DS4_MBIND_BIND=1`** ([`#1738`](https://github.com/mw00/project-maya/pull/1738)),
+  mixed `mv_any()` split ([`#1766`](https://github.com/mw00/project-maya/pull/1766), shipped in `v1.2.20`),
+  `MAYA_DS4_KV_GROW=1` (port `#1615`), `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS` +
+  `MAYA_DS4_TPS_VRAM_OVERLAP`.
+
+### 12.2 Verified measurements (2× RTX 3060 12 GB + 2× RTX 5060 8 GB, 2× E5-2680 v4 AVX-2, 1M ctx)
+
+- **AVX-2 `half_span` fold (`exl3_cpu_rows_acc_n`, `5120×2304`, `SHUF=0 → 1`):**
+  - `K3`: `N=1 W16=1`: `3.362 → 3.207 ms` (**-4.6%**), `W16=0`: `3.725 → 3.534 ms` (**-5.1%**), `N=4`: `4.885 → 4.682 ms` (**-4.2%**).
+  - `K5`: `N=1 W16=1`: `3.509 → 3.289 ms` (**-6.3%**), `W16=0`: `3.820 → 3.453 ms` (**-9.6%**), `N=4`: `5.106 → 4.889 ms` (**-4.3%**).
+  - Live `1.60bpw` `cpu ms/unit`: `0.412–0.434 ms → 0.391–0.407 ms`.
+- **`1.60bpw` (`avg 6.81 MB/expert`, `--reserve-mib 300`, `DRAFT_VRAM=64`, `dspark-conf=0.60`, `PEER_MAX=2`):**
+  - Baseline `d50_v64`: `code 26.48`, `prose 22.08`, `21.2K 865.0 / 23.40`, `vis 33.58` → `24.71 tok/s` overall.
+  - **`AUTO=1, OVH=0.0, d60_v64`**: `code 31.04`, `prose 23.48`, `21.2K 897.8 / 26.91`, `vis 28.86` → **`27.50 tok/s`** (**+11.3%**), peer waits **3× lower** (`0.080–0.176 ms/job`), `365–379 MiB` free VRAM.
+- **`2.9bpw` (`avg 12.87 MB/expert`, `--reserve-mib 450`, `PACKED_INTERLEAVE=2`, `dspark-conf=0.60`, `PEER_MAX=1`):**
+  - `AUTO=0, d50`: `code 18.69`, `prose 17.11`, `21.2K 697.7 / 16.86`, `vis 19.79` → `18.01 tok/s`, peer waits `0.306–1.074 ms/job`.
+  - **`AUTO=1, OVH=0.0, d60`**: `code 20.7`, `prose 18.49`, `21.2K 700.0 / 17.31`, `vis 19.64` → **`19.58 tok/s`** (**+8.7%**), peer waits **6–8× lower** (`0.046–0.140 ms/job`), `T=4` `-30%` (`236.0 → 165.0 ms`), `T=5` `-15%` (`222.6 → 189.4 ms`), `VmSwap: 0 kB`, `333–340 MiB` free VRAM.
+
+### 12.3 Measured dead ends (skipped / reverted)
+
+- **L2 `bsum` LUT (128 KB):** 3.7–5× slower than SIMD (`10.00` vs `2.66 ms`).
+- **`bsum2_shuf`:** slower (`3.48–3.72` vs `3.22 ns/16w`).
+- **`N=4` L1 `wb[16][16]` tile buffer:** breaks even.
+- **38 SMT threads (`MAYA_DS4_CPU_LANE=smt`) vs 28 physical cores on `2.9bpw`:** slower (`cpu 0.434–0.438` vs `0.427–0.434 ms/unit`, `T=2/3/6: 118.6/156.7/298.7` vs `112.1/149.6/271.2 ms`).
+- **`2.9bpw` `PEER_MAX=2,1,1,2` / `3,2,2,3` (with `AUTO=0`):** worse than `PEER_MAX=1` (`21.2K` fell to `13.28 tok/s` at `3,2,2,3`).
+- **`NH=2` cross-NUMA rewrite:** cross-QPI penalty is only `0.4–3.5%` (CPU trellis is compute-bound at `14–28.9 GB/s`).
+- **`1.60bpw` `DRAFT_VRAM=128`:** hit `985–991 tok/s` PF, but slower decode and `CUDA0` fell to `295 MiB` free.
+
+### 12.4 Next high-leverage roadmap (from live `2.9bpw` telemetry)
+
+Live `2.9bpw` run (`20.2–20.6 tok/s` over 5,200 generated tokens):
+- `owner=9326, peer=11514` (`19%` GPU, `81%` CPU), `cpu 0.406 ms/unit`.
+- `CUDA0` (x16): `sm=6.44, dma=4.80 GB/s`; `CUDA1` (x8): `sm=4.81, dma=3.93 GB/s`; `CUDA2` (x8): `sm=4.44, dma=3.17 GB/s`; `CUDA3` (x16): `sm=6.38, dma=3.73 GB/s`.
+- `drafter experts: 71280 picks, 13090 of them on the CPU lane` (**18.4%** CPU misses in DSpark!).
+
+Biggest wins left:
+1. **Unrolled streaming SM loads (`ld.global.nc.cs.v4.u32`, 4×–8× in-flight) or CE DMA (`cudaMemcpyAsync`)** in `src/ds4/ds4_exl3_stream.cuh` — currently both `fetch_win_kernel` and `peer_pull_ring_kernel` run a 1×-unrolled `d4[j] = s4[j]` loop, leaving PCIe Gen3 x16 at `3.7–4.8 GB/s` (~35% of the ~12 GB/s ceiling) and x8 at `3.2–3.9 GB/s`.
+2. **Raise DSpark drafter residency (`DS4_DRAFT_VRAM`)** to eliminate the 18.4% CPU-lane drafter misses on `2.9bpw`.
+3. **Lossless expert compression** — test entropy / `zstd` / `lz4` compression ratios on `1.60bpw` and `2.9bpw` blobs to pack more experts in VRAM and cut PCIe bytes per miss.
+4. **Selective `upstream/main` (`v1.2.21`) ports** (`c3ca271b`, `1e5b51f9`, `cbf1f90f`).

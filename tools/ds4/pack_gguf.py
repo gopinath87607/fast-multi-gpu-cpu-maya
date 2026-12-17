@@ -1,13 +1,6 @@
 """tools/ds4/pack_gguf.py - the engine's pack for a DeepSeek-V4.1 GGUF (unsloth's DeepSeek-V4.1-Flash-1017 UD-Q8_K_XL
-and the like: dense BF16, routed experts MXFP4, Engram tables MXFP8 or Q6_K), beside the model's files (no weights
-copied).
-
-The ISTA-DASLab GSQ-RCO GGUFs pack too: dense Q5_K / Q8_0 / BF16, routed experts IQ1_M / IQ2_XXS / IQ2_XS / IQ3_S, and
-the Engram tables IQ4_NL in a file of their own beside the backbone, named by its deepseek41.engram.file (architecture
-deepseek41-engram); their Engram metadata is the underscore keys (engram_layer_ids, engram_max_ngram_size, engram_n_heads,
-engram_head_dim, engram_pad_token_id), the hash tables are I32 / I64 tensors (engram_token_map / engram_multipliers /
-engram_primes / engram_offsets), and each Engram layer's projections are engram_wkv (Q5_K) with engram_k / engram_q
-(BF16, folded into the gate at load).
+and the like: dense BF16, routed experts MXFP4, Engram tables MXFP8, Q6_K, Q5_K or IQ4_NL), beside the model's files
+(no weights copied).
 
     python tools/ds4/pack_gguf.py --model ~/models/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL
 
@@ -20,18 +13,22 @@ writes <model>/maya-ds4/ in pack.py's format, so the engine reads both:
   engram.bin    the Engram hash tables, from the GGUF's metadata (pack.py's layout; no tokenizers package needed)
   tokenizer/    the server's tokenizer from the GGUF's vocabulary and merges (pre "deepseek3"), and its chat template
 
-A GGUF has no DSpark drafter: drafter_pack.py makes it from DeepSeek's checkpoint into ../dspark/, and the pack takes it
-from there when it is present.  Nor a vision tower: vision_pack.py makes it from DeepSeek's checkpoint into ../vision/
+A model GGUF has no DSpark drafter: drafter_pack.py makes it from DeepSeek's checkpoint into ../dspark/, or
+drafter_from_gguf.py references an existing separate DSpark GGUF there without copying its weight file. The pack takes
+either when it is present. Nor a vision tower: vision_pack.py makes it from DeepSeek's checkpoint into ../vision/
 (--vision: another folder), and the pack takes it and its geometry (vision.<key>, image_token_id) from there when it is
 present; without it the engine reads text only.
 
 A quant that leaves the two Engram tables out (v1.1.16's Maya-S; Maya's quants hold them since) takes them from a set
-of GGUF files that holds them, beside it: --engram, else ../Engram/ (unsloth's MXFP8 shard of them, where setups before
-v1.1.17 put it) when it is whole.
+of GGUF files that holds them, beside it: --engram (a .gguf file or folder), else ../Engram/ (unsloth's MXFP8 shard of
+them, where setups before v1.1.17 put it) when it is whole.  An explicit --engram against a quant that already holds
+Engram embedding tables replaces those tables (and drops shards left empty), e.g. pairing Maya-S's trunk with a smaller
+IQ4_NL Engram GGUF.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -41,15 +38,12 @@ import sys
 
 TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1, 2), 39: ("MXFP4", 32, 17),
          67: ("MXFP8", 32, 33),          # ggml type -> (name, values a block, bytes a block); 67: unsloth's fork
-         43: ("MXFP8", 32, 33),          # llama.cpp's own id (unsloth's GGUFs from 2026-10-19 on)
+         43: ("MXFP8", 32, 33),          # unsloth's GGUFs from 2026-10-19 on (upstream's 43 is F8_E4M3: Gguf._type43)
          # the low-bit expert types (the Maya quants' experts; the engine's ds4_iq kernels)
          10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
          14: ("Q6_K", 256, 210), 16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
          19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
          23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56)}
-# the GSQ-RCO GGUFs' Engram hash tables: integer tensors the pack folds into engram.bin (not mapped as weights)
-HF_ENGRAM_TENSORS = ("engram_token_map.weight", "engram_multipliers.weight", "engram_primes.weight",
-                     "engram_offsets.weight")
 # the Engram set a quant without the tables takes them from by default, beside it (or inside its folder): unsloth's
 # MXFP8 shard of them, where setups before v1.1.17 put it for Maya-S (--engram: any other)
 ENGRAM_SETS = ("Engram",)
@@ -81,6 +75,25 @@ class Gguf:
             pos = f.tell()
             self.data_start = (pos + align - 1) // align * align
         del self.f
+        self._type43(align)
+
+    def _type43(self, align: int):
+        """ggml type 43 means two things: unsloth's MXFP8 (33 bytes a 32 values: its GGUFs' Engram tables, every
+        revision so far) and, in upstream llama.cpp since, F8_E4M3 (one byte a value, no block scales).  The bytes a
+        tensor spans tell them apart: up to the next tensor, or (the last one) the file's end - a file still downloading
+        is never taken for the second (its span is not within an alignment of one byte a value)."""
+        offs = sorted(t[3] for t in self.tensors)
+        for name, typ, dims, off in self.tensors:
+            if typ != 43:
+                continue
+            nel = 1
+            for d in dims:
+                nel *= d
+            later = [o for o in offs if o > off]
+            span = (later[0] if later else self.path.stat().st_size - self.data_start) - off
+            if nel <= span < nel + align and span < nel // 32 * 33:
+                raise SystemExit("%s: %s is in upstream llama.cpp's F8_E4M3 (ggml type 43, one byte a value without "
+                                 "block scales) - the pack reads type 43 as unsloth's MXFP8 only" % (self.path.name, name))
 
     def _str(self):
         n = struct.unpack("<Q", self.f.read(8))[0]
@@ -100,6 +113,27 @@ class Gguf:
                 return list(struct.unpack("<%d%s" % (n, fmt[at]), self.f.read(n * n_b)))
             return [self._val(at) for _ in range(n)]
         raise SystemExit("%s: metadata type %d" % (self.path, t))
+
+
+def verify_existing_gguf(source: pathlib.Path, info: dict) -> None:
+    """Check an existing-GGUF drafter's recorded size and header, never its weight payload."""
+    if info.get("format") != "existing-gguf-byte-ranges":
+        return  # drafter_pack.py's ordinary .bin format has no GGUF header.
+    size, digest = info.get("source_size"), info.get("source_header_sha256")
+    if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(f"{source}: missing or invalid recorded GGUF source size/header hash; regenerate the drafter manifest")
+    try:
+        if source.stat().st_size != size:
+            raise SystemExit(f"{source}: GGUF source size changed; regenerate the drafter manifest")
+        header_bytes = Gguf(source).data_start
+        if header_bytes > size:
+            raise SystemExit(f"{source}: GGUF header extends beyond the file")
+        with source.open("rb") as handle:
+            actual = hashlib.sha256(handle.read(header_bytes)).hexdigest()
+    except (OSError, ValueError, struct.error) as exc:
+        raise SystemExit(f"{source}: cannot verify the GGUF source header: {exc}") from exc
+    if actual != digest:
+        raise SystemExit(f"{source}: GGUF source header hash changed; regenerate the drafter manifest")
 
 
 # GGUF name (blk.N. stripped) -> the checkpoint's name under layers.N. (pack.py / the engine)
@@ -138,10 +172,10 @@ LAYER = {
     "ffn_down_exps.weight": "ffn.experts.w2",             # [n_exp][dim][ff]
     "engram_embd.weight": "engram.embed.weight",
     "engram_kv.weight": "engram.wkv.weight",
-    "engram_wkv.weight": "engram.wkv.weight",             # (the GSQ-RCO GGUFs' name for the same matrix)
-    "engram_k.weight": "engram.k_weight",                # (GSQ-RCO: the gate's k side, folded with q at load)
-    "engram_q.weight": "engram.q_weight",                # (no trailing .weight: the engine looks the name up as it is)
     "engram_gate.weight": "engram.gate.weight",          # q_weight * k_weight, folded by the converter
+    "engram_wkv.weight": "engram.wkv.weight",            # (newer converters: the checkpoint's names,
+    "engram_q.weight": "engram.q_weight",                #  q and k apart - the engine folds them as from the
+    "engram_k.weight": "engram.k_weight",                #  checkpoint)
 }
 GLOBAL = {"token_embd.weight": "embed.weight", "output_norm.weight": "norm.weight", "output.weight": "head.weight"}
 
@@ -172,10 +206,9 @@ def geometry(kv: dict, vocab: int) -> dict:
         "index_n_heads": g("attention.indexer.head_count"),
         "index_head_dim": g("attention.indexer.key_length"),
         "index_topk": g("attention.indexer.top_k"),
-        "candidate_source_layer_id": g("attention.indexer.candidate_source_layer",
-                                       g("attention.candidate_source_layer_id")),
-        "candidate_topk_blocks": g("attention.indexer.candidate_top_k_blocks", g("attention.candidate_topk_blocks")),
-        "candidate_block_size": g("attention.indexer.candidate_block_size", g("attention.candidate_block_size")),
+        "candidate_source_layer_id": g("attention.indexer.candidate_source_layer"),
+        "candidate_topk_blocks": g("attention.indexer.candidate_top_k_blocks"),
+        "candidate_block_size": g("attention.indexer.candidate_block_size"),
         "rope_scaling.original_max_position_embeddings": g("rope.scaling.original_context_length"),
         "rope_scaling.factor": g("rope.scaling.factor"),
         "rope_scaling.beta_fast": g("rope.scaling.yarn_beta_fast"),
@@ -187,9 +220,9 @@ def geometry(kv: dict, vocab: int) -> dict:
         "rope_theta": g("rope.freq_base"),
         "compress_rope_theta": g("attention.compress_rope_freq_base"),
         "compress_ratios": ratios,
-        "kv_source_layer_ids": list(g("attention.kv_source_layers", g("kv_source_layer_ids", []))),
-        "index_source_layer_ids": list(g("attention.indexer.source_layers", g("index_source_layer_ids", []))),
-        "engram_layer_ids": list(g("engram.layers", g("engram.layer_ids", []))),
+        "kv_source_layer_ids": list(g("attention.kv_source_layers", [])),
+        "index_source_layer_ids": list(g("attention.indexer.source_layers", [])),
+        "engram_layer_ids": list(g("engram.layers", [])),
         "max_position_embeddings": g("context_length"),
         "dspark_block_size": g("dspark.block_size", 0),
         "dspark_noise_token_id": g("dspark.noise_token_id", 0),
@@ -202,6 +235,46 @@ def geometry(kv: dict, vocab: int) -> dict:
     if clamp and any(abs(c - clamp[0]) > 1e-6 for c in clamp):
         raise SystemExit("swiglu_clamp_exp differs between layers %s: the engine takes one swiglu_limit" % clamp[:8])
     return out
+
+
+# DeepSeek-V4.1-Flash's own DSpark geometry (its checkpoint's config.json - the drafter drafter_pack.py builds is that
+# checkpoint's), for a GGUF of it that leaves the keys out: ISTA's GSQ-RCO carries only the target layers (#500), and a
+# drafter packed with block size 0 loads, VRAM and all, and never drafts.  The trunk it is for, as the GGUF gives it.
+DSPARK_KEYS = ("dspark_block_size", "dspark_noise_token_id", "dspark_markov_rank", "dspark_n_routed_experts",
+               "dspark_num_experts_per_tok", "dspark_target_layer_ids")
+DSPARK_V41_FLASH = {"dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_markov_rank": 256,
+                    "dspark_n_routed_experts": 128, "dspark_num_experts_per_tok": 3,
+                    "dspark_target_layer_ids": [37, 38, 39]}
+V41_FLASH_TRUNK = {"hidden_size": 5120, "num_hidden_layers": 40, "n_routed_experts": 384}
+
+
+def drafter_experts(info: dict):
+    """The routed experts of the drafter's first block (its .json's tensor names), or None when it names none."""
+    ids = [int(m.group(1)) for m in (re.match(r"mtp\.0\.ffn\.experts\.(\d+)\.", t[0]) for t in info.get("tensors", []))
+           if m]
+    return max(ids) + 1 if ids else None
+
+
+def dspark_fill(geo: dict, info: dict, vocab: int):
+    """The DSpark keys geo (the GGUF's) lacks or has as 0, for the drafter `info` (its .json): from that .json's own
+    "config" (drafter_pack.py writes the checkpoint's when its config.json is beside the shards), else
+    DeepSeek-V4.1-Flash's when the trunk and the drafter are that model's.  (values, where from), or (None, the keys
+    missing) when nothing gives them - the drafter would never draft."""
+    missing = [k for k in DSPARK_KEYS if not geo.get(k)]
+    if not missing:
+        return {}, None
+    own = info.get("config") or {}
+    fill = {k: own[k] for k in missing if own.get(k)}
+    src = "the drafter's .json" if fill else ""
+    rest = [k for k in missing if k not in fill]
+    flash = all(geo.get(k) == v for k, v in V41_FLASH_TRUNK.items()) and vocab > DSPARK_V41_FLASH["dspark_noise_token_id"]
+    if rest and flash and drafter_experts(info) in (None, DSPARK_V41_FLASH["dspark_n_routed_experts"]):
+        fill.update({k: DSPARK_V41_FLASH[k] for k in rest})
+        src += (" and " if src else "") + "DeepSeek-V4.1-Flash's own values"
+        rest = []
+    if rest:
+        return None, rest
+    return fill, src
 
 
 def ple_to_engram(kv: dict):
@@ -228,39 +301,46 @@ def ple_to_engram(kv: dict):
         kv["%s.engram.%s" % (a, k)] = v
 
 
-def tensor_ints(gs: list, name: str):
-    """An integer table the GSQ-RCO GGUFs ship as a tensor (I32 type 26 / I64 type 27) -> its values, in file order."""
+# newer converters' spellings of the metadata -> the ones this pack reads: (theirs, ours)
+NEWER_KEYS = (("kv_source_layer_ids", "attention.kv_source_layers"),
+              ("index_source_layer_ids", "attention.indexer.source_layers"),
+              ("attention.candidate_source_layer_id", "attention.indexer.candidate_source_layer"),
+              ("attention.candidate_topk_blocks", "attention.indexer.candidate_top_k_blocks"),
+              ("attention.candidate_block_size", "attention.indexer.candidate_block_size"),
+              ("dspark_target_layer_ids", "dspark.target_layers"),
+              ("engram.layer_ids", "engram.layers"), ("engram_max_ngram_size", "engram.max_ngram_size"),
+              ("engram_n_heads", "engram.head_count"), ("engram_head_dim", "engram.head_dim"),
+              ("engram_pad_token_id", "engram.pad_token_id"))
+# its Engram hash parameters as tensors (I64 / I32) -> the engram.* lists write_engram takes (each layer's in turn)
+HASH_TENSORS = {"engram_multipliers.weight": "engram.multipliers", "engram_primes.weight": "engram.primes",
+                "engram_offsets.weight": "engram.offsets", "engram_token_map.weight": "engram.token_map"}
+INT_TYPES = {26: ("<i", 4), 27: ("<q", 8)}   # ggml I32 / I64
+
+
+def newer_keys(gs: list, kv: dict):
+    """A GGUF that spells the metadata as NEWER_KEYS's first names, with the Engram hash parameters as tensors: their
+    values under the names the rest of this pack reads (an existing key wins), the tensors read and left out."""
+    a = kv["general.architecture"]
+    for theirs, ours in NEWER_KEYS:
+        if "%s.%s" % (a, theirs) in kv:
+            kv.setdefault("%s.%s" % (a, ours), kv["%s.%s" % (a, theirs)])
     for g in gs:
-        for tname, typ, dims, off in g.tensors:
-            if tname != name:
+        keep = []
+        for name, typ, dims, off in g.tensors:
+            if name not in HASH_TENSORS:
+                keep.append((name, typ, dims, off))
                 continue
-            if typ not in (26, 27):
-                raise SystemExit("%s: %s is ggml type %d, not I32 / I64" % (g.path.name, name, typ))
-            nel = 1
+            if typ not in INT_TYPES:
+                raise SystemExit("%s: %s has ggml type %d (I32 / I64 expected)" % (g.path.name, name, typ))
+            fmt, size = INT_TYPES[typ]
+            n = 1
             for d in dims:
-                nel *= d
+                n *= d
             with g.path.open("rb") as f:
                 f.seek(g.data_start + off)
-                return list(struct.unpack("<%d%s" % (nel, "i" if typ == 26 else "q"),
-                                          f.read(nel * (4 if typ == 26 else 8))))
-    raise SystemExit("%s: not in the GGUF's shards" % name)
-
-
-def hf_engram(kv: dict, gs: list):
-    """the ISTA-DASLab GSQ-RCO GGUFs' Engram: the underscore metadata keys (engram_layer_ids, engram_max_ngram_size,
-    engram_n_heads, engram_head_dim, engram_pad_token_id) and the four hash tables as I32 / I64 tensors ->
-    the engram.* keys this pack reads (the tables flattened layer-major, as write_engram takes them)."""
-    a = kv.get("general.architecture")
-    g = lambda k, d=None: kv.get("%s.%s" % (a, k), d)  # noqa: E731
-    if g("engram.layers") is not None or g("engram.layer_ids") is None:
-        return
-    for k, v in (("layers", list(g("engram.layer_ids"))), ("max_ngram_size", g("engram_max_ngram_size")),
-                 ("head_count", g("engram_n_heads")), ("head_dim", g("engram_head_dim")),
-                 ("pad_token_id", g("engram_pad_token_id"))):
-        kv["%s.engram.%s" % (a, k)] = v
-    for k, t in (("token_map", "engram_token_map.weight"), ("multipliers", "engram_multipliers.weight"),
-                 ("primes", "engram_primes.weight"), ("offsets", "engram_offsets.weight")):
-        kv["%s.engram.%s" % (a, k)] = tensor_ints(gs, t)
+                vals = list(struct.unpack(fmt[0] + "%d" % n + fmt[1], f.read(n * size)))
+            kv.setdefault("%s.%s" % (a, HASH_TENSORS[name]), vals)   # (ggml ne0 innermost: each layer's row in turn)
+        g.tensors = keep
 
 
 def split_ple(g: Gguf, kv: dict):
@@ -299,16 +379,17 @@ def short(g: Gguf):
 
 
 def engram_set(model: pathlib.Path, explicit: str | None):
-    """The Engram tables' GGUF set for a quant that leaves them out: (its folder, its files read), or (None, []).
-    explicit (--engram): that folder, whole; else the first whole one of ENGRAM_SETS beside the quant or in its
-    folder - one not whole yet (its download still running) is passed over."""
+    """The Engram tables' GGUF set: (its file or folder, its files read), or (None, []).
+    explicit (--engram): a single .gguf file or a folder, whole; else the first whole one of ENGRAM_SETS beside the
+    quant or in its folder - one not whole yet (its download still running) is passed over."""
     dirs = ([pathlib.Path(explicit).expanduser().resolve()] if explicit else
             [d for n in ENGRAM_SETS for d in (model / n, model.parent / n)])
     for d in dirs:
-        paths = sorted(d.glob("*.gguf")) if d.is_dir() else []
+        paths = [d] if explicit and d.is_file() else (sorted(d.glob("*.gguf")) if d.is_dir() else [])
         if not paths:
             if explicit:
-                raise SystemExit("%s: no .gguf files (--engram: the folder of the Engram tables' GGUF set)" % d)
+                raise SystemExit("%s: no .gguf files (--engram: a .gguf file or folder of the Engram tables' GGUF set)"
+                                 % d)
             continue
         try:
             egs = [Gguf(p) for p in paths]
@@ -371,34 +452,43 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="the directory of the GGUF's shards")
     ap.add_argument("--out", help="default: <model>/maya-ds4")
     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
-    ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json)")
-    ap.add_argument("--engram", help="the folder of the Engram tables' GGUF set, for a quant that leaves them out "
-                                     "(default: <model>/../Engram, when it is whole)")
+    ap.add_argument("--drafter", help="the DSpark drafter's .json (from drafter_pack.py or drafter_from_gguf.py; "
+                                  "default <model>/../dspark/dspark.json)")
+    ap.add_argument("--engram", help="a .gguf file or folder of the Engram tables' GGUF set: fills missing Engram "
+                                     "tables, or replaces existing engram_embd tables when given explicitly "
+                                     "(default: <model>/../Engram, when lacking and whole)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
+    ap.add_argument("--without", nargs="+", default=[],
+                    help="shards of the split left out on purpose: they hold only its Engram tables, which --engram's "
+                         "set gives instead (orcarouter's shard 2: the setup takes Maya's Q6_K tables for it)")
     a = ap.parse_args()
+    if a.without and not a.engram:
+        raise SystemExit("--without: the Engram tables then come from --engram's set - name it")
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
     shards = [model / n for n in a.shards] if a.shards else sorted(model.glob("*.gguf"))
     if not shards or not all(p.is_file() for p in shards):
         raise SystemExit("%s: no .gguf files" % model if not shards else
                          "%s: not there" % next(p for p in shards if not p.is_file()))
-    gs_in = [Gguf(p) for p in shards]
-    # the quant's backbone shards are the deepseek41 ones; a GSQ-RCO set's shards after the first carry only split.*,
-    # and a separate Engram file beside them has its own architecture (deepseek41-engram) - not a shard
-    gs = [g for g in gs_in if g.kv.get("general.architecture") in (None, "deepseek41")]
-    side = [g for g in gs_in if g not in gs]
+    gs = [Gguf(p) for p in shards]
+    # (a folder of shards beside a separate Engram GGUF: its tables, read below, not a shard)
+    side = [g for g in gs if g.kv.get("general.architecture") == "deepseek41-engram"]
+    gs = [g for g in gs if g not in side]
     kv = next((g.kv for g in gs if "general.architecture" in g.kv), None)
     if kv is None or kv["general.architecture"] not in ("deepseek41",):
         raise SystemExit("%s: not a DeepSeek-V4.1 GGUF (architecture %r)" % (model, kv and kv.get("general.architecture")))
     split = int(kv.get("split.count", 1))
-    if split != len(gs):
+    if a.without and (any(n in [p.name for p in shards] for n in a.without) or
+                      any(not re.search(r"-of-%05d\.gguf$" % split, n) for n in a.without)):
+        raise SystemExit("--without %s: not shards of this %d-shard split left out" % (" ".join(a.without), split))
+    if split != len(gs) + len(a.without):
         counts = sorted({m.group(1) for m in (re.search(r"-of-(\d{5})\.gguf$", p.name) for p in shards) if m})
-        raise SystemExit("%s: %d of the %d shards are here" % (model, len(gs), split) if len(counts) < 2 else
+        raise SystemExit("%s: %d of the %d shards are here" % (model, len(shards), split) if len(counts) < 2 else
                          "%s: the shards of more than one GGUF split (-of-%s): name the model's own with --shards" %
                          (model, ", -of-".join(counts)))
+    newer_keys(gs, kv)
     ple_to_engram(kv)
-    hf_engram(kv, gs)
     for g in gs:
         split_ple(g, kv)
     # the Engram tables may come from a shared set of GGUF files beside the quant (the same tensor names: engram_set) -
@@ -406,60 +496,94 @@ def main() -> int:
     # unsloth's UD-Q8_K_XL shard that holds only the tables, as it is (00008 of 9; before 2026-10-19 shards 00008 and
     # 00009 of 10, a table each), so no shard count is checked - every Engram layer's tables must be found, below.
     # Looked for only when the quant's shards leave some out.
-    # The GSQ-RCO sets name their Engram file's own file (deepseek41.engram.file): it is used as it is, tables only.
     have = {t[0] for g in gs for t in g.tensors}
     arch = kv["general.architecture"]
     layers = kv.get("%s.engram.layers" % arch, [])
-    eg_covers = lambda il, names: (                            # noqa: E731 - a layer's Engram parts in `names`
-        "blk.%d.engram_embd.weight" % il in names and
-        ("blk.%d.engram_kv.weight" % il in names or "blk.%d.engram_wkv.weight" % il in names) and
-        ("blk.%d.engram_gate.weight" % il in names or
-         ("blk.%d.engram_q.weight" % il in names and "blk.%d.engram_k.weight" % il in names)))
-    lacking = not layers or any(not eg_covers(il, have) for il in layers)
-    ef = kv.get("%s.engram.file" % arch)
-    eg_side = ([g for g in side if g.path.name == ef] if ef else []) or \
-              [g for g in side if str(g.kv.get("general.architecture", "")).endswith("-engram")]
-    if not eg_side and ef:   # (named by the backbone but not among --shards: beside it)
-        p = model / ef
-        eg_side = [Gguf(p)] if p.is_file() else []
-    eg_dir, egs = (eg_side[0].path.parent, eg_side) if eg_side else \
-                  (engram_set(model, a.engram) if lacking or a.engram else (None, []))
+    # (each Engram layer: its tables, its kv projection and its gate - folded, or its q and k apart)
+    parts = (("engram_embd",), ("engram_kv", "engram_wkv"), ("engram_gate", "engram_q"))
+    lacking = not layers or any(all("blk.%d.%s.weight" % (il, p) not in have for p in alts)
+                                for il in layers for alts in parts)
+    # the tables in a GGUF of their own beside the shards (the model's engram.file names it)
+    own = kv.get("%s.engram.file" % arch)
+    if lacking and not a.engram and (side or (own and (model / own).is_file())):
+        eg_dir, egs = model, side or [Gguf(model / own)]
+    else:
+        eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
-    if egs:
+    replaced = set()
+    if eg_dir is not None:
         eshards = [g.path for g in egs]
+        eg_has_hash = any(
+            any(x in k for x in (".engram.offsets", ".engram.primes", ".ple.head_offsets", ".ple.head_vocab_sizes"))
+            for g in egs for k in g.kv
+        )
         for g in egs:
             for k, v in g.kv.items():
                 if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input"):
-                    kv.setdefault(k, v)
+                    # (the tables' own hash parameters: a quant's that differ would read other rows - the set's win,
+                    #  e.g. Maya's Q6_K tables under another quant)
+                    if k in kv and kv[k] != v and ".engram." in k:
+                        print("Engram %s: the tables' own (%s) over the quant's" % (k.split(".engram.", 1)[1],
+                                                                                str(v)[:60]))
+                    kv[k] = v if ".engram." in k else kv.get(k, v)
         ple_to_engram(kv)
         for g in egs:
             split_ple(g, kv)
+        have_dims = {t[0]: t[2] for g in gs for t in g.tensors}
         for p, g in zip(eshards, egs):
-            picked = [t for t in g.tensors if re.match(r"blk\.\d+\.engram_", t[0]) and t[0] not in have]
+            # (what the quant's shards hold under another name stays the quant's: a set's folded kv / gate beside
+            #  a quant's own wkv / q / k would be the same tensors twice)
+            alias = {"engram_kv": "engram_wkv", "engram_gate": "engram_q"}
+            picked = []
+            for t in g.tensors:
+                name = t[0]
+                if not re.match(r"blk\.\d+\.engram_", name):
+                    continue
+                if name not in have:
+                    if any(name.endswith(".%s.weight" % x) and name.replace(x, y) in have for x, y in alias.items()):
+                        continue
+                    picked.append(t)
+                elif a.engram and name.endswith(".engram_embd.weight"):
+                    # explicit --engram replaces the quant's own Engram embedding tables after checking shape match
+                    want = have_dims[name]
+                    if len(t[2]) != 2 or t[2][0] != want[0] or (not eg_has_hash and t[2] != want):
+                        raise SystemExit("%s: %s shape %s does not match the quant's %s" % (p.name, name, t[2], want))
+                    if name in replaced:
+                        raise SystemExit("%s: duplicate %s in --engram" % (p.name, name))
+                    picked.append(t)
+                    replaced.add(name)
             if picked:
                 g.tensors = picked
                 eg_from[p] = g
-    all_have = have | {t[0] for g in eg_from.values() for t in g.tensors}
-    for il in layers:
-        e = "blk.%d." % il
-        if not eg_covers(il, all_have):
-            missing = ([e + "engram_embd.weight"] if e + "engram_embd.weight" not in all_have else []) + \
-                      ([] if e + "engram_kv.weight" in all_have or e + "engram_wkv.weight" in all_have
-                       else [e + "engram_kv.weight (or engram_wkv)"]) + \
-                      ([] if e + "engram_gate.weight" in all_have or
-                             (e + "engram_q.weight" in all_have and e + "engram_k.weight" in all_have)
-                       else [e + "engram_gate.weight (or engram_q + engram_k)"])
-            raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
-                             "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % ", ".join(missing))
-    rel = lambda p: os.path.relpath(p, model).replace(os.sep, "/")  # noqa: E731
+        if replaced:
+            for g in gs:
+                g.tensors = [t for t in g.tensors if t[0] not in replaced]
+            gs = [g for g in gs if g.tensors]
+            have -= replaced
+        if a.engram and not eg_from:
+            raise SystemExit("%s: no Engram tensors used (--engram)" % eg_dir)
+    for il in kv.get("%s.engram.layers" % arch, []):
+        for alts in parts:
+            nms = ["blk.%d.%s.weight" % (il, p) for p in alts]
+            if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
+                raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
+                                 "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % nms[0])
+
+    def rel_path(p: pathlib.Path, what: str = "file") -> str:
+        try:
+            r = os.path.relpath(p, model).replace(os.sep, "/")
+        except ValueError:     # (Windows: another drive)
+            raise SystemExit("%s: the %s must be on the model's drive" % (p, what))
+        if " " in r:
+            raise SystemExit("%s: the %s's path relative to the model has a space" % (p, what))
+        return r
+
     gs_all = gs + list(eg_from.values())
-    names = [g.path.name for g in gs] + [rel(p) for p in eg_from]
+    names = [g.path.name for g in gs] + [rel_path(p, "Engram file") for p in eg_from]
 
     tensors, unknown = [], []
     for fi, g in enumerate(gs_all):
         for name, typ, dims, off in g.tensors:
-            if name in HF_ENGRAM_TENSORS:   # (folded into engram.bin, not mapped as weights)
-                continue
             if typ not in TYPES:
                 raise SystemExit("%s: %s has ggml type %d, which the engine does not read" % (g.path.name, name, typ))
             tname, per, bpb = TYPES[typ]
@@ -480,17 +604,16 @@ def main() -> int:
             shape = list(reversed(dims))     # ggml ne0 innermost -> torch order, outermost first
             base = g.data_start + off
             if ck.endswith(".attn.wo_a.slice"):
-                # [o_groups * o_lora][in] -> o_groups entries of [o_lora][in] (group g: rows g * o_lora ..);
-                # the GSQ-RCO GGUFs' [o_groups][o_lora][in] the same bytes in the same order
+                # [o_groups * o_lora][in] -> o_groups entries of [o_lora][in] (group g: rows g * o_lora ..)
                 n = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])
-                if len(shape) == 3 and shape[0] == n:
-                    part, rows = nbytes // n, shape[1:]
-                elif len(shape) == 2 and shape[0] % n == 0:
-                    part, rows = nbytes // n, [shape[0] // n, shape[1]]
-                else:
+                if len(shape) == 3 and shape[0] == n:   # (newer GGUFs: [o_groups][o_lora][in], the same bytes)
+                    shape = [n * shape[1], shape[2]]
+                if len(shape) != 2 or shape[0] % n:
                     raise SystemExit("%s: %s %s does not split in %d groups" % (g.path.name, name, shape, n))
+                part = nbytes // n
                 for i in range(n):
-                    tensors.append(("%s.%d.weight" % (ck, i), tname, fi, base + i * part, part, rows))
+                    tensors.append(("%s.%d.weight" % (ck, i), tname, fi, base + i * part, part,
+                                    [shape[0] // n, shape[1]]))
                 continue
             if ".ffn.experts." in ck:
                 # [n_exp][out][in] -> an entry an expert: layers.N.ffn.experts.E.w1.weight
@@ -511,10 +634,32 @@ def main() -> int:
     if a.drafter and not drafter.is_file():
         raise SystemExit("%s: no drafter there" % drafter)
     drafter_in = drafter.is_file() and drafter.with_suffix(".bin").is_file()
+    vocab = next(t[5][0] for t in tensors if t[0] == "embed.weight")
+    geo = geometry(kv, vocab)
+    dinfo = json.loads(drafter.read_text()) if drafter_in else {}
+    if drafter_in:   # (its geometry: the GGUF's, else filled in - a drafter without it never drafts: left out, said so)
+        verify_existing_gguf(drafter.with_suffix(".bin"), dinfo)
+        fill, src = dspark_fill(geo, dinfo, vocab)
+        if fill is None:
+            print("WARNING: the DSpark drafter %s is left out of the pack: the GGUF has no %s for it (and this is not "
+                  "DeepSeek-V4.1-Flash's trunk, whose own values the pack would take) - with them 0 the engine would "
+                  "load the drafter and never draft.  Drafting stays off; a GGUF with the dspark.* metadata drafts"
+                  % (drafter, ", ".join(src)), file=sys.stderr)
+            drafter_in = False
+        elif fill:
+            geo.update(fill)
+            print("DSpark geometry not in the GGUF, taken from %s: %s" %
+                  (src, ", ".join("%s %s" % (k, fill[k]) for k in DSPARK_KEYS if k in fill)))
     if drafter_in:
-        files.append(rel(drafter.with_suffix(".bin")))
+        try:
+            drafter_file = os.path.relpath(drafter.with_suffix(".bin"), model).replace(os.sep, "/")
+        except ValueError as exc:  # Windows: another drive
+            raise SystemExit(f"{drafter}: the drafter must be on the model's drive") from exc
+        if any(char.isspace() for char in drafter_file):
+            raise SystemExit(f"{drafter}: the drafter path relative to the model cannot contain whitespace")
+        files.append(drafter_file)
         groups = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])
-        for name, dt, off, nb, shape in json.loads(drafter.read_text())["tensors"]:
+        for name, dt, off, nb, shape in dinfo["tensors"]:
             if name.endswith(".attn.wo_a.weight"):   # (one entry a group, as the trunk's)
                 for i in range(groups):
                     tensors.append(("%s.slice.%d.weight" % (name[:-len(".weight")], i), dt, len(files) - 1,
@@ -537,8 +682,6 @@ def main() -> int:
         for name, dt, off, nb, shape in info["tensors"]:
             tensors.append((name, dt, len(files) - 1, off, nb, shape))
         vision = info["config"]
-    vocab = next(t[5][0] for t in tensors if t[0] == "embed.weight")
-    geo = geometry(kv, vocab)
 
     out.mkdir(parents=True, exist_ok=True)
     with (out / "ds4.txt").open("w") as f:
