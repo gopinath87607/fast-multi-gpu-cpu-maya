@@ -41,9 +41,10 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Feature | Env / Flag | Upstream PR | Summary |
 | --- | --- | --- | --- |
 | Cooperative EXL3 decode streaming | `DS4_EXL3_STREAM=1\|2` | [`#1780`](https://github.com/mw00/project-maya/pull/1780) | Idle peer GPUs & owning GPU pull missed EXL3 experts from pinned RAM over PCIe in parallel with the CPU lane (lock-free `PeerPull` ring, `kPeerSlots=4` locally with comma-list per-GPU `PEER_MAX`) |
+| Copy-Engine DMA EXL3 streaming | `DS4_EXL3_STREAM_CE=1` | local opt | Async `cudaMemcpyAsync` H2D + event poller (`WaitClock` monotonic timer guard, `CUDA_MODULE_LOADING=EAGER`), freeing SMs on owner & peer pulls |
 | Measured-time auto scheduler | `DS4_EXL3_STREAM_AUTO=1` | [`#1780`](https://github.com/mw00/project-maya/pull/1780) | Uses GPU `%globaltimer` `t_beg`/`t_end` EMA feedback per card (`sm_gbps` / `dma_gbps`) to balance owner, peer, and CPU shares automatically |
-| Byte-balanced NUMA interleaving | `DS4_PACKED_INTERLEAVE=2` | [`#1780`](https://github.com/mw00/project-maya/pull/1780) | Strict byte-balanced per-layer `MPOL_BIND` across NUMA nodes to avoid Node 0 spill & swap on ~200 GB packs |
-| AVX-2 `half_span` 16-bit fold | `MAYA_EXL3_AVX2_SHUF=1` | [`#1799`](https://github.com/mw00/project-maya/pull/1799) | Bit-exact (`1,520,640` outputs, `0` diffs) port-5 shift fold for `K2=3,5,7` (`1.5/2.5/3.5 bpw`); `-4.6% to -9.6%` microbench, CPU unit `0.412–0.434 → 0.391–0.407 ms` |
+| Byte-balanced NUMA interleaving | `DS4_PACKED_INTERLEAVE=1\|2` | [`#1780`](https://github.com/mw00/project-maya/pull/1780) | `1`: multi-node `MPOL_INTERLEAVE` across dual-socket PCIe/CPU channels; `2`: strict per-layer `MPOL_BIND` across NUMA nodes |
+| AVX-2 `half_span` fold & Broadwell W16 tile | `MAYA_EXL3_AVX2_SHUF=1` | [`#1799`](https://github.com/mw00/project-maya/pull/1799) + local | Bit-exact port-5 fold, `tune=broadwell`, `xp` anti-hoist (-90% stack spills), and `W16`-buffered decode+FMA for `N >= 6` (`-20%` to `-24%` microbench) |
 | Cyclic wrap-back layer split | `DS4_SPLIT_CYCLIC=1` | [`#1739`](https://github.com/mw00/project-maya/pull/1739) | Wraps layers cyclically across GPUs with an 8-slot `Src` ring |
 | Per-GPU recent lending floor | `DS4_EXL3_LEND_AUTO=1` | [`#1736`](https://github.com/mw00/project-maya/pull/1736) | Auto per-GPU recent floor for skewed prefill-balanced EXL3 splits |
 | Strict NUMA `MPOL_BIND` | `DS4_MBIND_BIND=1` | [`#1738`](https://github.com/mw00/project-maya/pull/1738) | Prevents NUMA page-cache spill during expert allocation |
@@ -57,15 +58,17 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Env | Typical Value (`1.60bpw` / `2.9bpw`) | Purpose |
 | --- | --- | --- |
 | `DS4_EXL3_STREAM` | `2` / `2` | `1`: owner pull only; `2`: owner + lock-free peer GPU streaming |
+| `DS4_EXL3_STREAM_CE` | `1` / `0` | `0`: SM pull (preserves lazy VRAM headroom on tight `2.9bpw`); `1`: async Copy Engine DMA (`CUDA_MODULE_LOADING=EAGER` recommended) |
 | `DS4_EXL3_STREAM_AUTO` | `1` / `1` | Dynamically update per-GPU `sm_gbps`/`dma_gbps` via GPU timestamps |
-| `DS4_EXL3_STREAM_PEER_MAX` | `2` / `1` | Max experts per peer GPU per layer window (accepts scalar or comma-list `2,1,1,2`, up to `kPeerSlots=4`) |
-| `DS4_EXL3_STREAM_PEER_OVH_MS` | `0.0` / `0.0` | Fixed per-peer dispatch overhead bias in ms |
-| `DS4_EXL3_STREAM_CPU_MS` | auto / `0.60` | Initial CPU cost hint per expert unit before EMA warms up |
-| `DS4_PACKED_INTERLEAVE` | `1` / `2` | `2`: strict byte-balanced per-layer `MPOL_BIND` across NUMA nodes |
+| `DS4_EXL3_STREAM_PEER_MAX` | `2,2,2,2` / `1` | Max experts per peer GPU per layer window (scalar or comma-list, up to `kPeerSlots=4`) |
+| `DS4_EXL3_STREAM_OWNER_OVH_MS` | `0.25` / `0.25` | Fixed per-owner dispatch overhead bias in ms |
+| `DS4_EXL3_STREAM_PEER_OVH_MS` | `0.10` / `0.10` | Fixed per-peer dispatch overhead bias in ms |
+| `DS4_EXL3_STREAM_CPU_MS` | auto / `0.41` | Initial CPU cost hint per expert unit before EMA warms up |
+| `DS4_PACKED_INTERLEAVE` | `1` / `1` | `1`: interleave layers across NUMA nodes for PCIe bandwidth; `2`: strict per-layer `MPOL_BIND` |
 | `MAYA_EXL3_AVX2_SHUF` | `1` / `1` | Enables bit-exact AVX-2 `half_span` 16-bit fold for odd `K2` |
-| `MAYA_DS4_DRAFT_VRAM` | `64` / default | Drafter VRAM reserve tuning |
+| `MAYA_DS4_DRAFT_VRAM` | `64` / `32` | Drafter VRAM reserve tuning |
 | `thinking_budget` (config) | `0` (default for DeepSeek) | `0` = unlimited thinking (model closes `</think>` itself, matching official DeepSeek) |
-| `--dspark-conf` | `0.60` / `0.60` | DSpark speculative confidence threshold |
+| `--dspark-conf` | `0.45` / `0.60` | DSpark speculative confidence threshold |
 | `--reserve-mib` | `300` / `450` | Free VRAM margin kept on every card (`>= 300 MiB` free) |
 
 ---

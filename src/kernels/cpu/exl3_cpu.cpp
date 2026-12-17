@@ -36,8 +36,13 @@
 #define EXL3_AVX512 __attribute__((target("avx512f,avx512bw,fma")))
 #define EXL3_AVX512_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni,fma")))
 #define EXL3_AVX512_VBMI2 __attribute__((target("avx512f,avx512bw,avx512vnni,avx512vbmi2,fma")))
+#if defined(__GNUC__) && !defined(__clang__)
+#define EXL3_AVX2 __attribute__((target("avx2,fma,f16c,tune=broadwell")))
+#define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c,tune=broadwell"), always_inline)) inline
+#else
 #define EXL3_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define EXL3_AVX2_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
+#endif
 #elif defined(_MSC_VER)
 #define EXL3_AVX512
 #define EXL3_AVX512_VNNI
@@ -1025,6 +1030,21 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
 // #188's split-K piece (rows_avx512_n) on the AVX2 tier: slices [ks0, ks1) of EVERY column for N activations, the
 // tile rows in memory order, a tile's sums in acc between slices; each row's decode and FMAs are band_avx2's, so acc[i]
 // is the band kernel's for its columns and xh[i] alone, bit for bit (and rows_avx512_n's)
+template <class TileHalf, int R = 0>
+EXL3_AVX2_INLINE void avx2_decode_w16_arr(const TileHalf& T, const Avx2Consts& k, __m256 (&f0)[16], __m256 (&f1)[16]) {
+    if constexpr (R < 16) {
+        T.template sums2<R>(k, f0[R], f1[R]);
+        avx2_decode_w16_arr<TileHalf, R + 1>(T, k, f0, f1);
+    }
+}
+template <int N, int R = 0>
+EXL3_AVX2_INLINE void avx2_fma_arr(const __m256 (&f)[16], const float* const (&xp)[N], __m256 (&a)[N]) {
+    if constexpr (R < 16) {
+        avx2_fma_n<N>(f[R], xp, R, a, std::make_integer_sequence<int, N>{});
+        avx2_fma_arr<N, R + 1>(f, xp, a);
+    }
+}
+
 template <int K2, int N, bool W16 = false, bool S = false>
 EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
                            float* const* acc) {
@@ -1042,30 +1062,54 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
         const float* xk[N];
         for (int i = 0; i < N; ++i) xk[i] = xh[i] + ks * 16;
         for (int t = t0; t < t1; ++t) {
+            const float* xp[N];
+            for (int i = 0; i < N; ++i) {
+                xp[i] = xk[i];
+#if defined(__GNUC__)
+                // Prevent GCC GIMPLE-PRE from hoisting 16*N row pointers out of the t loop and spilling to stack
+                asm("" : "+r"(xp[i]));
+#endif
+            }
             const uint32_t* w = row + (size_t) t * W;
             const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
             for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
-            Tile T;
-            T.load(w);
-            if constexpr (N == 1) {
-                __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
-                avx2_rows<Tile, 0, W16>(T, xk[0], lo, hi, k);
-                _mm256_storeu_ps(acc[0] + t * 16, lo);
-                _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
-            } else if constexpr (N <= 3) {
-                __m256 lo[N], hi[N];
-                for (int i = 0; i < N; ++i)
-                    lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                avx2_rows_n2<Tile, N, 0, W16>(T, xk, lo, hi, k);
-                for (int i = 0; i < N; ++i)
-                    _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
-            } else {
+            if constexpr (N >= 6 && S && (K2 & 1) && kHalfTab<K2>.ok) {
+                alignas(32) __m256 f0[16], f1[16];
+                Avx2TileHalf<K2, S> TH;
+                TH.load(w);
+                avx2_decode_w16_arr<Avx2TileHalf<K2, S>, 0>(TH, k, f0, f1);
                 __m256 a[N];
                 for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
-                avx2_rows_n<Tile, N, 0, 0>(T, xk, a, k);
-                for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                avx2_rows_n<Tile, N, 1, 0>(T, xk, a, k);
+                avx2_fma_arr<N, 0>(f0, xp, a);
+                for (int i = 0; i < N; ++i) {
+                    _mm256_storeu_ps(acc[i] + t * 16, a[i]);
+                    a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                }
+                avx2_fma_arr<N, 0>(f1, xp, a);
                 for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
+            } else {
+                Tile T;
+                T.load(w);
+                if constexpr (N == 1) {
+                    __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
+                    avx2_rows<Tile, 0, W16>(T, xp[0], lo, hi, k);
+                    _mm256_storeu_ps(acc[0] + t * 16, lo);
+                    _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
+                } else if constexpr (N <= 3) {
+                    __m256 lo[N], hi[N];
+                    for (int i = 0; i < N; ++i)
+                        lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                    avx2_rows_n2<Tile, N, 0, W16>(T, xp, lo, hi, k);
+                    for (int i = 0; i < N; ++i)
+                        _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
+                } else {
+                    __m256 a[N];
+                    for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
+                    avx2_rows_n<Tile, N, 0, 0>(T, xp, a, k);
+                    for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                    avx2_rows_n<Tile, N, 1, 0>(T, xp, a, k);
+                    for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
+                }
             }
         }
     }

@@ -23,6 +23,7 @@ constexpr unsigned long long kWaitNs = 5000000000ull;
 struct Pull {
     unsigned seq;
     unsigned done;
+    unsigned dma_done;
     unsigned n;
     unsigned copy;   // 1: copy into vram staging slots; 0: write host-mapped ptr in place
     unsigned long long src[kSlots];
@@ -43,6 +44,40 @@ __device__ __forceinline__ unsigned long long clk_ns() {
 #else
     return 0ull;
 #endif
+}
+
+struct WaitClock {
+    unsigned long long prev;
+    unsigned long long elapsed;
+    unsigned long long max_polls;
+    unsigned long long wait_ns;
+
+    __device__ __forceinline__ explicit WaitClock(unsigned long long w_ns)
+        : prev(clk_ns()), elapsed(0ull), max_polls(w_ns / 256ull + 1ull), wait_ns(w_ns) {}
+
+    __device__ __forceinline__ bool expired(unsigned long long it,
+                                            unsigned long long* t_out = nullptr) {
+        const unsigned long long t = clk_ns();
+        if (t_out != nullptr) *t_out = t;
+        // Ignore backward clock steps and single-poll forward jumps (>=500ms per ~1us nap).
+        if (t > prev) {
+            const unsigned long long dt = t - prev;
+            if (dt < 500000000ull) elapsed += dt;
+        }
+        prev = t;
+        return elapsed > wait_ns || it > max_polls;
+    }
+};
+
+__device__ __forceinline__ void record_owner_dbg(unsigned* bad, unsigned seq, unsigned got,
+                                                 unsigned long long elapsed, unsigned long long t,
+                                                 unsigned long long it) {
+    unsigned long long* dbg = (unsigned long long*) (bad + 8);
+    dbg[0] = (unsigned long long) seq;
+    dbg[1] = (unsigned long long) got;
+    dbg[2] = elapsed;
+    dbg[3] = t;
+    dbg[4] = it;
 }
 
 __device__ __forceinline__ void nap() {
@@ -72,15 +107,16 @@ __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, 
     if (tid == 0) {
         s_ok = 1;
         if (blockIdx.x == 0) {
-            const unsigned long long t0 = clk_ns();
-            const unsigned long long max_polls = wait_ns / 256ull + 1ull;
+            WaitClock wc(wait_ns);
             for (unsigned long long it = 0; vp->seq != seq; ++it) {
-                const unsigned long long t = clk_ns();
-                if ((t0 != 0ull || t != 0ull) ? (t - t0 > wait_ns) : (it > max_polls)) {
+                unsigned long long t = 0ull;
+                if (wc.expired(it, &t)) {
                     s_ok = 0;
-                    if (*bad == 0u)
-                        printf("ds4: fetch_win TIMEOUT expect=%u got=%u rslot=%u n=%u df0=%u\n",
-                               seq, vp->seq, seq % (unsigned) ring_n, vp->n, df[0]);
+                    if (*bad == 0u) {
+                        record_owner_dbg(bad, seq, vp->seq, wc.elapsed, t, it);
+                        printf("ds4: fetch_win TIMEOUT expect=%u got=%u n=%u df0=%u elapsed=%llu t=%llu it=%llu\n",
+                               seq, vp->seq, vp->n, df[0], wc.elapsed, t, it);
+                    }
                     *(volatile unsigned*) bad = 1u;
                     __threadfence_system();
                     df[0] = ~seq;
@@ -168,6 +204,7 @@ constexpr int kPeerSlots = 4;  // max streamed experts per peer GPU per layer wi
 
 struct PeerPull {
     unsigned seq;
+    unsigned dma_done;
     unsigned n_ex;
     unsigned bytes;
     unsigned T;
@@ -199,11 +236,9 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
     if (tid == 0) {
         s_ok = 1;
         if (blockIdx.x == 0) {
-            const unsigned long long t0 = clk_ns();
-            const unsigned long long max_polls = wait_ns / 256ull + 1ull;
+            WaitClock wc(wait_ns);
             for (unsigned long long it = 0; vp->seq != seq; ++it) {
-                const unsigned long long t = clk_ns();
-                if ((t0 != 0ull || t != 0ull) ? (t - t0 > wait_ns) : (it > max_polls)) {
+                if (wc.expired(it)) {
                     s_ok = 0;
                     if (*bad == 0u)
                         *(volatile unsigned*) bad = (seq << 16) | (vp->seq & 0xFFFFu) | 0x80000000u;
@@ -293,6 +328,184 @@ __global__ void __launch_bounds__(256) peer_push_ring_kernel(PeerPull* ring, int
             *(volatile unsigned*) hdone = seq;
             __threadfence_system();
         }
+    }
+}
+
+// 1-thread stamp queued on the Copy Engine stream right after cudaMemcpyAsync H2D completes.
+// __threadfence_system() guarantees VRAM writes and dma_done are visible to the compute stream.
+__global__ void __launch_bounds__(32) stamp_done_kernel(unsigned* flag, unsigned seq) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        *(volatile unsigned*) flag = seq;
+        __threadfence_system();
+    }
+}
+
+// CE-DMA owner wait kernel (DS4_EXL3_STREAM_CE=1|3): waits for serve_lane's seq and, if n > 0,
+// waits for stamp_done_kernel on the Copy Engine stream, then writes VRAM slot pointers into wplan.
+__global__ void __launch_bounds__(256) fetch_wait_dma_kernel(Pull* ring, int ring_n, unsigned seq,
+                                                             uint8_t* vram, size_t stride,
+                                                             unsigned long long* wplan, int went,
+                                                             unsigned* bad,
+                                                             unsigned long long wait_ns) {
+    __shared__ unsigned s_n;
+    __shared__ int s_ok;
+    const int tid = threadIdx.x;
+    Pull* p = ring + (seq % (unsigned) ring_n);
+    volatile Pull* vp = (volatile Pull*) p;
+    if (tid == 0) {
+        s_ok = 1;
+        WaitClock wc(wait_ns);
+        for (unsigned long long it = 0; vp->seq != seq; ++it) {
+            unsigned long long t = 0ull;
+            if (wc.expired(it, &t)) {
+                s_ok = 0;
+                if (*bad == 0u) {
+                    record_owner_dbg(bad, seq, vp->seq, wc.elapsed, t, it);
+                    printf("ds4: fetch_wait_dma seq TIMEOUT expect=%u got=%u dma=%u elapsed=%llu t=%llu it=%llu\n",
+                           seq, vp->seq, vp->dma_done, wc.elapsed, t, it);
+                    *(volatile unsigned*) bad = 1u;
+                }
+                break;
+            }
+            nap();
+        }
+        if (s_ok) {
+            __threadfence_system();
+            s_n = vp->n;
+            if (s_n > 0u) {
+                vp->t_beg = clk_ns();
+                WaitClock wcd(wait_ns);
+                for (unsigned long long it = 0; vp->dma_done != seq; ++it) {
+                    if (vp->dma_done == ~seq) {
+                        s_ok = 0;
+                        if (*bad == 0u) *(volatile unsigned*) bad = 2u;
+                        break;
+                    }
+                    unsigned long long t = 0ull;
+                    if (wcd.expired(it, &t)) {
+                        s_ok = 0;
+                        if (*bad == 0u) {
+                            record_owner_dbg(bad, seq, vp->dma_done, wcd.elapsed, t, it);
+                            printf("ds4: fetch_wait_dma dma TIMEOUT expect=%u got_dma=%u elapsed=%llu t=%llu it=%llu\n",
+                                   seq, vp->dma_done, wcd.elapsed, t, it);
+                            *(volatile unsigned*) bad = 3u;
+                        }
+                        break;
+                    }
+                    nap();
+                }
+                if (s_ok) {
+                    __threadfence_system();
+                    vp->t_end = clk_ns();
+                    vp->done = seq;
+                    __threadfence_system();
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (!s_ok || s_n == 0u) return;
+    const unsigned n = s_n <= (unsigned) kSlots ? s_n : (unsigned) kSlots;
+    for (int e = tid; e < went; e += blockDim.x) {
+        const int sl = (int) vp->ent[e];
+        if (sl >= 0 && sl < (int) n && vp->src[sl] != 0ull) {
+            wplan[e] = (unsigned long long) (vram + (size_t) sl * stride);
+        }
+    }
+}
+
+inline void fetch_wait_dma(Pull* ring, int ring_n, unsigned seq, uint8_t* vram, size_t stride,
+                           unsigned long long* wplan, int T, unsigned* bad, cudaStream_t s,
+                           unsigned long long wait_ns = kWaitNs) {
+    graphs::Dyn dyn;
+    raw_launch(fetch_wait_dma_kernel, 1, 256, 0, s, ring, ring_n, seq, vram, stride, wplan, T * 8,
+               bad, wait_ns);
+}
+
+// CE-DMA peer wait kernel (DS4_EXL3_STREAM_CE=1|2): overlaps copying x_host/plan_h/rw_h on SMs
+// with hardware Copy Engine cudaMemcpyAsync pulling the expert blobs into pvram.
+__global__ void __launch_bounds__(256) peer_wait_dma_kernel(PeerPull* ring, int ring_n, unsigned seq,
+                                                            float* x_dev, int D, int max_dim,
+                                                            unsigned long long* plan_dev,
+                                                            float* rw_dev, unsigned* bad,
+                                                            unsigned long long wait_ns) {
+    __shared__ unsigned s_n, s_T;
+    __shared__ const float* s_x;
+    __shared__ int s_ok;
+    const int tid = threadIdx.x;
+    PeerPull* p = ring + (seq % (unsigned) ring_n);
+    volatile PeerPull* vp = (volatile PeerPull*) p;
+    if (tid == 0) {
+        s_ok = 1;
+        WaitClock wc(wait_ns);
+        for (unsigned long long it = 0; vp->seq != seq; ++it) {
+            unsigned long long t = 0ull;
+            if (wc.expired(it, &t)) {
+                s_ok = 0;
+                if (*bad == 0u) {
+                    printf("ds4: peer_wait_dma seq TIMEOUT expect=%u got=%u dma=%u elapsed=%llu t=%llu it=%llu\n",
+                           seq, vp->seq, vp->dma_done, wc.elapsed, t, it);
+                    *(volatile unsigned*) bad = (seq << 16) | (vp->seq & 0xFFFFu) | 0x80000000u;
+                }
+                break;
+            }
+            nap();
+        }
+        if (s_ok) {
+            __threadfence_system();
+            vp->t_beg = clk_ns();
+            s_n = vp->n_ex;
+            s_T = vp->T;
+            s_x = (const float*) vp->x_host;
+        }
+    }
+    __syncthreads();
+    if (!s_ok) return;
+    const size_t ne = (size_t) s_T * 8u;
+    if (s_n == 0u) {
+        for (size_t j = tid; j < ne; j += blockDim.x) plan_dev[j] = 0ull;
+        return;
+    }
+    // Copy x_host, plan_h, rw_h WHILE Copy Engine pulls the large expert blobs in parallel
+    if (s_x != nullptr) {
+        const size_t d4n = (size_t) D >> 2;
+        for (unsigned t = 0; t < s_T; ++t) {
+            const float4* sx = (const float4*) (s_x + (size_t) t * (size_t) max_dim);
+            float4* dx = (float4*) (x_dev + (size_t) t * (size_t) D);
+            for (size_t j = tid; j < d4n; j += blockDim.x) dx[j] = sx[j];
+        }
+    }
+    for (size_t j = tid; j < ne; j += blockDim.x) {
+        plan_dev[j] = vp->plan_h[j];
+        rw_dev[j] = vp->rw_h[j];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        WaitClock wcd(wait_ns);
+        for (unsigned long long it = 0; vp->dma_done != seq; ++it) {
+            if (vp->dma_done == ~seq) {
+                s_ok = 0;
+                if (*bad == 0u) *(volatile unsigned*) bad = 0x40000000u | (seq & 0xFFFFu);
+                break;
+            }
+            unsigned long long t = 0ull;
+            if (wcd.expired(it, &t)) {
+                s_ok = 0;
+                if (*bad == 0u) {
+                    printf("ds4: peer_wait_dma dma TIMEOUT expect=%u got_dma=%u elapsed=%llu t=%llu it=%llu\n",
+                           seq, vp->dma_done, wcd.elapsed, t, it);
+                    *(volatile unsigned*) bad = 0x20000000u | (seq & 0xFFFFu);
+                }
+                break;
+            }
+            nap();
+        }
+        if (s_ok) __threadfence_system();
+    }
+    __syncthreads();
+    if (!s_ok) {
+        for (size_t j = tid; j < ne; j += blockDim.x) plan_dev[j] = 0ull;
     }
 }
 
