@@ -54,7 +54,8 @@ function Banners({m}) {
 const PF = {peak: null, reading: false, n: null};
 function prefillPeak(m) {
   const live = m.live || {}, n = m.totals && m.totals.requests != null ? m.totals.requests : null;
-  if (live.state === "reading") {
+  const readingNow = live.state === "reading" || (!!live.prefilling && live.prompt_total > 0);
+  if (readingNow) {
     if (!PF.reading) { PF.peak = null; PF.n = n; }
     PF.reading = true;
     if (live.prefill_tok_s_mean > 0) PF.peak = Math.max(PF.peak || 0, live.prefill_tok_s_mean);
@@ -70,8 +71,9 @@ function prefillPeak(m) {
 function Throughput({m}) {
   const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
   const gen = live.state === "generating";
+  const readingNow = live.state === "reading" || (!!live.prefilling && live.prompt_total > 0);
   const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
-  const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
+  const speed = many ? (live.tok_s != null ? live.tok_s : (h.tok_s || []).at(-1)) : gen ? live.tok_s : last ? last.decode_tok_s : null;
   // prefill: the engine's rate over the tokens it read (not the reused prefix): the peak of the reading this page saw
   // (prefillPeak), else live while a request runs, else the last request's final rate
   const pk = prefillPeak(m);
@@ -79,7 +81,7 @@ function Throughput({m}) {
     : last ? (last.prefill_tok_s != null ? last.prefill_tok_s
               : last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null)
     : null;
-  const pwhat = live.state === "reading" ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
+  const pwhat = readingNow ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
   //  step time: their total rate is not one answer's pace)
@@ -138,6 +140,8 @@ function RightNow({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
   let label = "Idle", tone = "muted", detail = "waiting for a request", pct = null, ptone = "accent";
+  const readingAlso = live.state === "generating" && live.prompt_total > 0 && live.prompt_read != null;
+  const readPct = readingAlso ? Math.min(100, (100 * live.prompt_read) / live.prompt_total) : null;
   if (S.reload) {
     label = "Reloading"; tone = "info"; ptone = "info"; detail = `a ${ctxfmt(S.reload.to)} context`;
   } else if (live.state === "reading") {
@@ -152,11 +156,34 @@ function RightNow({m}) {
     detail = `last answer: ${fmt(last.output_tokens)} tokens${took(last.duration_s)}`;
   }
   const running = live.state !== "idle";
+  const slots = Array.isArray(live.slots) ? live.slots : [];
   return html`<section class="card card--side" aria-label="Right now">
     <span class="card__title">Right now</span>
     <div class="now"><${Badge} tone=${tone}>${label}<//><span class="now__detail num">${detail}</span></div>
     ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
       aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}
+    ${readingAlso ? html`<div class="now now--sub"><${Badge} tone="info">Reading<//>
+      <span class="now__detail num">${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} (${Math.round(readPct)}%)${live.prefill_tok_s_mean ? ` · ${fmt(live.prefill_tok_s_mean)} tok/s` : ""}</span></div>
+      <div class="bar" data-tone="info" role="progressbar" aria-valuenow=${Math.round(readPct)} aria-valuemin="0" aria-valuemax="100"
+        aria-label="Prompt reading"><span style=${`width:${readPct}%`}></span></div>` : null}
+    ${slots.length > 1 ? html`<div class="slotrows" aria-label="Concurrent slots">
+      ${slots.map((sl) => {
+        const isR = sl.state === "reading";
+        const sp = isR
+          ? (sl.prompt_total > 0 ? Math.min(100, (100 * sl.prompt_read) / sl.prompt_total) : 0)
+          : (sl.max_tokens > 0 ? Math.min(100, (100 * sl.generated) / sl.max_tokens) : 0);
+        const info = isR
+          ? `${fmt(sl.prompt_read)}/${fmt(sl.prompt_total)} (${Math.round(sp)}%)${sl.pp_tok_s > 0 ? ` · ${fmt(sl.pp_tok_s)} tok/s` : ""}`
+          : `${fmt(sl.generated)} tok${sl.tok_s > 0 ? ` · ${fmt(sl.tok_s, 1)} tok/s` : ""}`;
+        return html`<div class="slotrow num" key=${sl.id}>
+          <div class="slotrow__head">
+            <span class=${`slotrow__tag slotrow__tag--${isR ? "info" : "accent"}`}>#${sl.req_id || sl.id} ${isR ? "Read" : "Write"}</span>
+            <span class="slotrow__meta">${info}</span>
+          </div>
+          ${isR || sl.max_tokens > 0 ? html`<div class="bar bar--xs" data-tone=${isR ? "info" : "accent"}><span style=${`width:${Math.max(isR ? 2 : 4, sp)}%`}></span></div>` : null}
+        </div>`;
+      })}
+    </div>` : null}
     <dl class="kv">
       ${running && live.prompt_total ? html`<dt>Prompt read</dt><dd class="num">${fmt(live.prompt_read)} of ${fmt(live.prompt_total)}</dd>`
         : last ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}

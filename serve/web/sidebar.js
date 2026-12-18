@@ -27,8 +27,12 @@ export function status(plain = false) {
     return {tone: "info", text: pct != null ? `Reading · ${pct}%` : "Reading"};
   }
   if (live.state === "generating") {
-    const many = live.active > 1 && !plain ? ` · ${live.active} at once` : "";   // (--parallel: answers written together)
-    return {tone: "accent", text: (live.tok_s && !plain ? `Writing · ${fmt(live.tok_s, 1)} tok/s` : "Writing") + many};
+    const readAlso = live.prompt_total > 0 && live.prompt_read != null;
+    const rpct = readAlso ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
+    const rtxt = readAlso ? (plain ? " + Reading" : ` · Reading ${rpct}%`) : "";
+    const many = live.active > 1 && !plain && !readAlso ? ` · ${live.active} at once`
+      : live.active > 1 && !plain && readAlso ? ` · ${live.active} active` : "";
+    return {tone: "accent", text: (live.tok_s != null && !plain ? `Writing · ${fmt(live.tok_s, 1)} tok/s` : "Writing") + rtxt + many};
   }
   return {tone: "muted", text: ["Idle", plain ? "" : ctx].filter(Boolean).join(" · ")};
 }
