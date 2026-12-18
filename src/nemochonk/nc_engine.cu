@@ -6096,7 +6096,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         }
     };
 
-    const int max_chunk_run = std::min(T, opts_.max_chunk);
+    const int pipe_chunk = (T > opts_.max_chunk) ? opts_.max_chunk
+                         : (n_gpus > 1 && !do_dump && !need_full_logits && T >= 1024)
+                             ? std::min(opts_.max_chunk, std::max(512, (T + n_gpus - 1) / n_gpus))
+                             : opts_.max_chunk;
+    const int max_chunk_run = std::min(T, pipe_chunk);
     const bool use_borrow = (max_chunk_run > impl_->perm_T);
     auto tpp_all0 = (impl_->prof_enabled && T > 1) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (impl_->prof_enabled && T > 1) {
@@ -6403,8 +6407,8 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
     };
 
     // 4-GPU wavefront pipelined prefill when T spans multiple chunks and taps are inactive (now supports MTP too!)
-    if (T > opts_.max_chunk && n_gpus > 1 && !do_dump) {
-        const int nc = (T + opts_.max_chunk - 1) / opts_.max_chunk;
+    if (T > pipe_chunk && n_gpus > 1 && !do_dump) {
+        const int nc = (T + pipe_chunk - 1) / pipe_chunk;
         struct PipeEdge {
             std::mutex mu;
             std::condition_variable cv;
@@ -6439,8 +6443,8 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                     if (aborted.load(std::memory_order_acquire)) return;
                     const int slot = c & 1;
                     const int prev_slot = (c - 1) & 1;
-                    const int off = c * opts_.max_chunk;
-                    const int chunk = std::min(opts_.max_chunk, T - off);
+                    const int off = c * pipe_chunk;
+                    const int chunk = std::min(pipe_chunk, T - off);
                     const int chunk_pos = orig_pos + off;
                     const size_t sbytes = (size_t)chunk * R * H * sizeof(float);
 
@@ -6507,7 +6511,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                             cudaMemcpyAsync(g.h_bridge_out[slot], g.d_streams, sbytes, cudaMemcpyDeviceToHost, g.stream);
                         }
                         cudaEventRecord(g.ev_bridge_ready[slot], g.stream);
-                        if (c == 0) report_prog((gi + 1) * std::min(opts_.max_chunk, T) / n_gpus);
+                        if (c == 0) report_prog((gi + 1) * std::min(pipe_chunk, T) / n_gpus);
                         {
                             std::lock_guard<std::mutex> lk(eout.mu);
                             eout.ready_chunk = c;
