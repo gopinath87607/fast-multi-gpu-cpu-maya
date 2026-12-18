@@ -1,0 +1,188 @@
+// engine/src/nemochonk/nc_spec.hpp - Unified lossless speculative decoding session (Suffix Automaton + DraftPolicy + MTP + Leviathan sampling).
+#pragma once
+
+#include "maya/spec/draft_policy.hpp"
+#include "maya/spec/suffix_drafter.hpp"
+#include "nc_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace strata::nemochonk {
+
+struct NcSpecStepInfo {
+    bool used_spec = false;
+    bool from_lookup = false;
+    int drafted = 0;
+    int accepted = 0;
+};
+
+class NcSpecSession {
+public:
+    NcSpecSession(const NcEngine& eng, const NcEngineOpts& opts)
+        : sfx_(3, 64, std::min<size_t>(1u << 20, (size_t)std::max(4096, opts.max_ctx) + 4096)),
+          policy_(std::max(2, 1 + eng.spec_verify_max())),
+          mode_(opts.spec_mode),
+          mtp_loaded_(eng.placement().mtp_loaded),
+          mtp_depth_(std::clamp(opts.mtp_depth, 1, 5)),
+          max_draft_(std::min(eng.spec_verify_max(), std::max(0, opts.spec_max_draft))) {
+        buf_.resize((size_t)std::max(1, max_draft_));
+        if (mode_ != "auto" && mode_ != "suffix" && mode_ != "mtp" && mode_ != "none") {
+            mode_ = "auto";
+        }
+        if (mode_ == "mtp" && !mtp_loaded_) mode_ = "none";
+    }
+
+    bool active() const { return mode_ != "none" && max_draft_ > 0 && (mode_ != "mtp" || mtp_loaded_); }
+    bool suffix_enabled() const { return mode_ == "auto" || mode_ == "suffix"; }
+    bool mtp_enabled() const { return mtp_loaded_ && (mode_ == "auto" || mode_ == "mtp"); }
+
+    void seed_prompt(const std::vector<int>& prompt_ids, const NcConfig& cfg) {
+        sfx_.reset();
+        // Skip image grid control tokens so visual placeholder repeats don't pollute text suffix slots.
+        std::vector<int32_t> clean;
+        clean.reserve(prompt_ids.size());
+        for (int tok : prompt_ids) {
+            if (cfg.has_vision && (tok == cfg.vis_image_token_id ||
+                                   tok == cfg.vis_image_break_token_id ||
+                                   tok == cfg.vis_image_end_token_id)) {
+                continue;
+            }
+            clean.push_back((int32_t)tok);
+        }
+        if (!clean.empty()) sfx_.append(clean.data(), clean.size());
+    }
+
+    void seed_token(int tok) {
+        if (suffix_enabled()) sfx_.append((int32_t)tok);
+    }
+
+    bool step(NcEngine& eng, int last_token, int max_room,
+              float temp, float top_p, float min_p, int top_k,
+              std::mt19937_64& rng,
+              std::vector<int>& out_tokens,
+              std::string& err,
+              NcSpecStepInfo* info = nullptr) {
+        out_tokens.clear();
+        if (info) *info = NcSpecStepInfo{};
+
+        const int cap_d = std::min(max_draft_, std::min(eng.spec_verify_max(), std::max(0, max_room - 1)));
+        if (!active() || cap_d <= 0) {
+            int nxt = 0;
+            if (!eng.step_plain_token(last_token, temp, top_p, min_p, top_k, rng, nxt, err)) return false;
+            out_tokens.push_back(nxt);
+            seed_token(nxt);
+            return true;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        policy_.set_context((long long)eng.cur_pos());
+
+        const bool use_sfx = suffix_enabled();
+        const bool use_mtp = mtp_enabled();
+        const int lk_k = use_sfx ? sfx_.propose(cap_d, buf_.data()) : 0;
+        const int lk_match = use_sfx ? sfx_.last_match() : 0;
+
+        auto commit_verify = [&](const std::vector<int>& drafts,
+                                 const std::vector<NcProbDist>* dists,
+                                 bool is_lookup,
+                                 double extra_ms) -> bool {
+            int accepted = 0, bonus = 0;
+            if (!eng.verify_drafts(last_token, drafts, dists, temp, top_p, min_p, top_k, rng, accepted, bonus, err)) {
+                return false;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() + extra_ms;
+            policy_.observe(is_lookup, 1 + (int)drafts.size(), accepted, is_lookup ? lk_match : 0, ms);
+            for (int i = 0; i < accepted; ++i) {
+                out_tokens.push_back(drafts[(size_t)i]);
+                seed_token(drafts[(size_t)i]);
+            }
+            out_tokens.push_back(bonus);
+            seed_token(bonus);
+            if (info) {
+                info->used_spec = true;
+                info->from_lookup = is_lookup;
+                info->drafted = (int)drafts.size();
+                info->accepted = accepted;
+            }
+            return true;
+        };
+
+        auto fallback_plain = [&]() -> bool {
+            int nxt = 0;
+            if (!eng.step_plain_token(last_token, temp, top_p, min_p, top_k, rng, nxt, err)) return false;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            policy_.observe(false, 1, 0, 0, ms);
+            out_tokens.push_back(nxt);
+            seed_token(nxt);
+            return true;
+        };
+
+        // Mode 1: Suffix-only (Zero-VRAM lossless speculation when --mtp 0 or --spec suffix)
+        if (!use_mtp) {
+            if (lk_k > 0) {
+                const auto pk = policy_.choose(1, lk_k, lk_match);
+                if (pk.lookup && pk.t >= 2) {
+                    const int d_cnt = std::min(lk_k, pk.t - 1);
+                    std::vector<int> drafts(buf_.begin(), buf_.begin() + d_cnt);
+                    return commit_verify(drafts, nullptr, true, 0.0);
+                }
+            }
+            return fallback_plain();
+        }
+
+        // Mode 2: Trusted Suffix skips running MTP head when long match has high empirical hold rate
+        if (use_sfx && lk_k > 0 && mtp_draft_ms_ > 0.0 && policy_.trust(last_mtp_t_, lk_k, lk_match)) {
+            const auto pk = policy_.choose(last_mtp_t_, lk_k, lk_match);
+            if (pk.lookup && pk.t >= 2) {
+                const int d_cnt = std::min(lk_k, pk.t - 1);
+                std::vector<int> drafts(buf_.begin(), buf_.begin() + d_cnt);
+                return commit_verify(drafts, nullptr, true, mtp_draft_ms_);
+            }
+        }
+
+        // Mode 3: Native MTP drafting (and optional Suffix upgrade when first token agrees)
+        const int want_mtp = std::min(cap_d, mtp_depth_);
+        std::vector<int> mtp_ids;
+        std::vector<NcProbDist> mtp_dists;
+        const auto td0 = std::chrono::steady_clock::now();
+        if (!eng.draft_mtp(last_token, want_mtp, temp, top_p, min_p, top_k, rng, mtp_ids, mtp_dists, err)) {
+            return false;
+        }
+        const double d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        mtp_draft_ms_ = (mtp_draft_ms_ > 0.0) ? (0.9 * mtp_draft_ms_ + 0.1 * d_ms) : d_ms;
+
+        if (mtp_ids.empty()) {
+            return fallback_plain();
+        }
+        last_mtp_t_ = 1 + (int)mtp_ids.size();
+
+        if (use_sfx && lk_k > 0 && buf_[0] == mtp_ids[0]) {
+            const auto pk = policy_.choose(last_mtp_t_, lk_k, lk_match);
+            if (pk.lookup && pk.t > last_mtp_t_) {
+                const int d_cnt = std::min(lk_k, pk.t - 1);
+                std::vector<int> drafts(buf_.begin(), buf_.begin() + d_cnt);
+                return commit_verify(drafts, nullptr, true, 0.0);
+            }
+        }
+
+        return commit_verify(mtp_ids, &mtp_dists, false, 0.0);
+    }
+
+private:
+    maya::spec::SuffixDrafter sfx_;
+    maya::spec::DraftPolicy policy_;
+    std::string mode_;
+    bool mtp_loaded_ = false;
+    int mtp_depth_ = 3;
+    int max_draft_ = 5;
+    int last_mtp_t_ = 1;
+    double mtp_draft_ms_ = 0.0;
+    std::vector<int32_t> buf_;
+};
+
+}  // namespace strata::nemochonk

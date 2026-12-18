@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_engine.hpp"
+#include "nc_spec.hpp"
 #include "nc_tekken.hpp"
 
 #include <algorithm>
@@ -639,6 +640,252 @@ static inline std::string extract_message_text(const JVal& content_val) {
     return {};
 }
 
+struct NcAssistantTokenCache {
+    struct Entry {
+        std::string reasoning;
+        std::string content;
+        uint64_t clock = 0;
+        std::vector<int> tokens;
+    };
+
+    std::mutex mu;
+    uint64_t clock = 0;
+    std::vector<Entry> entries;
+    static constexpr size_t kMaxEntries = 32;
+
+    bool lookup(const std::string& reasoning, const std::string& content, std::vector<int>& out_toks) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.content == content && e.reasoning == reasoning) {
+                e.clock = ++clock;
+                out_toks = e.tokens;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void put(const std::string& reasoning, const std::string& content, const std::vector<int>& toks) {
+        if (toks.empty()) return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.content == content && e.reasoning == reasoning) {
+                e.clock = ++clock;
+                e.tokens = toks;
+                return;
+            }
+        }
+        if (entries.size() >= kMaxEntries) {
+            auto victim = std::min_element(entries.begin(), entries.end(),
+                                           [](const Entry& a, const Entry& b) { return a.clock < b.clock; });
+            if (victim != entries.end()) entries.erase(victim);
+        }
+        entries.push_back({reasoning, content, ++clock, toks});
+    }
+};
+
+struct NcImageCache {
+    struct Entry {
+        std::string url;
+        uint64_t clock = 0;
+        std::vector<int> tokens;
+        uint64_t hash = 0;
+        bool has_encoded = false;
+        NcEncodedImage enc;
+    };
+
+    std::mutex mu;
+    uint64_t clock = 0;
+    std::vector<Entry> entries;
+    static constexpr size_t kMaxEntries = 16;
+
+    bool lookup_tokens(const std::string& url, std::vector<int>& out_toks, uint64_t& out_hash) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.url == url) {
+                e.clock = ++clock;
+                out_toks = e.tokens;
+                out_hash = e.hash;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool lookup_encoded(const std::string& url, NcEncodedImage& out_enc) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.url == url && e.has_encoded) {
+                e.clock = ++clock;
+                out_enc = e.enc;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void put_tokens(const std::string& url, const std::vector<int>& toks, uint64_t hash) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.url == url) {
+                e.clock = ++clock;
+                e.tokens = toks;
+                e.hash = hash;
+                return;
+            }
+        }
+        if (entries.size() >= kMaxEntries) {
+            auto victim = std::min_element(entries.begin(), entries.end(),
+                                           [](const Entry& a, const Entry& b) { return a.clock < b.clock; });
+            if (victim != entries.end()) entries.erase(victim);
+        }
+        Entry e;
+        e.url = url;
+        e.clock = ++clock;
+        e.tokens = toks;
+        e.hash = hash;
+        entries.push_back(std::move(e));
+    }
+
+    void put_encoded(const std::string& url, const NcEncodedImage& enc) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.url == url) {
+                e.clock = ++clock;
+                e.tokens = enc.token_ids;
+                e.hash = enc.content_hash;
+                e.has_encoded = true;
+                e.enc = enc;
+                return;
+            }
+        }
+        if (entries.size() >= kMaxEntries) {
+            auto victim = std::min_element(entries.begin(), entries.end(),
+                                           [](const Entry& a, const Entry& b) { return a.clock < b.clock; });
+            if (victim != entries.end()) entries.erase(victim);
+        }
+        Entry e;
+        e.url = url;
+        e.clock = ++clock;
+        e.tokens = enc.token_ids;
+        e.hash = enc.content_hash;
+        e.has_encoded = true;
+        e.enc = enc;
+        entries.push_back(std::move(e));
+    }
+};
+
+static inline std::string extract_part_image_url(const JVal& part) {
+    const auto* t = part.get("type");
+    const std::string ts = t ? t->as_str() : std::string();
+    if (ts == "image_url" || ts == "input_image") {
+        if (const auto* iu = part.get("image_url")) {
+            if (iu->type == JVal::Str) return iu->s;
+            if (iu->type == JVal::Obj) {
+                if (const auto* u = iu->get("url")) {
+                    if (u->type == JVal::Str) return u->s;
+                }
+            }
+        }
+        if (const auto* u = part.get("url")) {
+            if (u->type == JVal::Str) return u->s;
+        }
+    } else if (ts == "image") {
+        if (const auto* u = part.get("url")) {
+            if (u->type == JVal::Str) return u->s;
+        }
+        if (const auto* src = part.get("source")) {
+            if (src->type == JVal::Obj) {
+                if (const auto* u = src->get("url")) {
+                    if (u->type == JVal::Str) return u->s;
+                }
+                if (const auto* d = src->get("data")) {
+                    if (d->type == JVal::Str && !d->s.empty()) {
+                        return "data:image/png;base64," + d->s;
+                    }
+                }
+            }
+        }
+    }
+    return {};
+}
+
+static inline bool extract_message_parts(const JVal& content_val,
+                                         const NcConfig& cfg,
+                                         bool vision_enabled,
+                                         NcImageCache& img_cache,
+                                         TekkenTokenizer::ChatMessage& out_msg,
+                                         std::vector<std::string>& out_img_urls,
+                                         std::string& err) {
+    if (content_val.type == JVal::Str) {
+        out_msg.content = content_val.s;
+        return true;
+    }
+    if (content_val.type != JVal::Arr) {
+        out_msg.content.clear();
+        return true;
+    }
+
+    bool any_image = false;
+    for (const auto& part : content_val.arr) {
+        if (part.type != JVal::Obj) continue;
+        const auto* t = part.get("type");
+        const std::string ts = t ? t->as_str() : std::string();
+        if (ts == "image_url" || ts == "input_image" || ts == "image") {
+            any_image = true;
+            break;
+        }
+    }
+    if (!any_image) {
+        out_msg.content = extract_message_text(content_val);
+        return true;
+    }
+    if (!vision_enabled) {
+        err = "Multimodal image input passed, but vision encoder is disabled or absent on this model";
+        return false;
+    }
+
+    std::string plain_acc;
+    for (const auto& part : content_val.arr) {
+        if (part.type != JVal::Obj) continue;
+        const auto* t = part.get("type");
+        const std::string ts = t ? t->as_str() : std::string();
+        if (ts == "image_url" || ts == "input_image" || ts == "image") {
+            std::string url = extract_part_image_url(part);
+            if (url.empty()) {
+                err = "Empty or unrecognized image content part";
+                return false;
+            }
+            std::vector<int> img_toks;
+            uint64_t img_hash = 0;
+            if (!img_cache.lookup_tokens(url, img_toks, img_hash)) {
+                if (!NcVisionEncoder::inspect_image_tokens(url, cfg, img_toks, &img_hash, err)) {
+                    return false;
+                }
+                img_cache.put_tokens(url, img_toks, img_hash);
+            }
+            TekkenTokenizer::ContentPart pt;
+            pt.is_image = true;
+            pt.image_tokens = std::move(img_toks);
+            pt.image_hash = img_hash;
+            out_msg.parts.push_back(std::move(pt));
+            out_img_urls.push_back(std::move(url));
+        } else if (ts.empty() || ts == "text" || ts == "input_text") {
+            const auto* txt = part.get("text");
+            if (txt && txt->type == JVal::Str && !txt->s.empty()) {
+                if (!plain_acc.empty()) plain_acc.push_back('\n');
+                plain_acc += txt->s;
+                TekkenTokenizer::ContentPart pt;
+                pt.is_image = false;
+                pt.text = txt->s;
+                out_msg.parts.push_back(std::move(pt));
+            }
+        }
+    }
+    out_msg.content = std::move(plain_acc);
+    return true;
+}
+
 struct HttpReqRecord {
     double time_epoch_s = 0.0;
     int prompt_tokens = 0;
@@ -661,6 +908,7 @@ struct NcServerMetrics {
     int queued = 0;
     int live_prompt_tokens = 0;
     int live_prompt_read = 0;
+    int live_prompt_reused = 0;
     int live_generated = 0;
     int live_max_tokens = 0;
     double live_elapsed_s = 0.0;
@@ -675,6 +923,7 @@ struct NcServerMetrics {
     double start_epoch_s = now_epoch_s();
     uint64_t requests_served = 0;
     uint64_t total_prompt_tokens = 0;
+    uint64_t total_reused_tokens = 0;
     uint64_t total_output_tokens = 0;
     double total_prompt_ms = 0.0;
     double total_decode_ms = 0.0;
@@ -708,6 +957,7 @@ inline int run_openai_http_server(NcEngine& eng,
                                   const NcHttpServerConfig& scfg,
                                   const NcSampleFn& sample_fn) {
     using namespace http_detail;
+    (void)sample_fn;
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -784,6 +1034,8 @@ inline int run_openai_http_server(NcEngine& eng,
     }
 
     std::mutex eng_mu;
+    http_detail::NcImageCache img_cache;
+    http_detail::NcAssistantTokenCache asst_cache;
     std::atomic<uint64_t> req_counter{0};
     NcServerMetrics metrics;
 #ifndef _WIN32
@@ -904,13 +1156,15 @@ inline int run_openai_http_server(NcEngine& eng,
             oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
                 << "\",\"model_label\":\"" << json_escape(model_id)
                 << "\",\"max_context\":" << opts.max_ctx
-                << ",\"images\":false,\"api_key\":false,\"mcp_tools\":false"
+                << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
+                << ",\"api_key\":false,\"mcp_tools\":false"
                 << ",\"version\":\"strata-nemochonk\""
                 << ",\"gpus\":" << pl.num_gpus
                 << ",\"peer_device\":" << opts.peer_device
                 << ",\"peer_direct\":" << opts.peer_direct_signal
                 << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
                 << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"spec_mode\":\"" << json_escape(opts.spec_mode) << "\""
                 << ",\"borrow\":" << (pl.borrow_enabled ? "true" : "false")
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
@@ -932,6 +1186,16 @@ inline int run_openai_http_server(NcEngine& eng,
             const std::string gpu_names_str = nvml.combined_names();
 #endif
             constexpr double GIB_B = 1024.0 * 1024.0 * 1024.0;
+            const bool spec_can = (opts.spec_max_draft > 0 && opts.spec_mode != "none");
+            const bool spec_sfx = spec_can && (opts.spec_mode == "auto" || opts.spec_mode == "suffix");
+            const bool spec_mtp = spec_can && pl.mtp_loaded && (opts.spec_mode == "auto" || opts.spec_mode == "mtp");
+            std::string spec_json = "[";
+            if (spec_mtp) spec_json += "\"MTP\"";
+            if (spec_sfx) {
+                if (spec_mtp) spec_json += ",";
+                spec_json += "\"Suffix\"";
+            }
+            spec_json += "]";
             std::ostringstream oss;
             std::lock_guard<std::mutex> lk(metrics.mu);
             const double now_s = NcServerMetrics::now_epoch_s();
@@ -940,9 +1204,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 << "\",\"model_label\":\"" << json_escape(model_id)
                 << "\",\"backend\":\"cuda\",\"max_context\":" << opts.max_ctx
                 << ",\"trained_context\":" << pl.trained_ctx
-                << ",\"images\":false,\"experts\":" << pl.total_moe_experts
+                << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
+                << ",\"experts\":" << pl.total_moe_experts
                 << ",\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
-                << ",\"speculation\":" << (pl.mtp_loaded ? "[\"MTP\"]" : "[]") << "}"
+                << ",\"speculation\":" << spec_json << "}"
                 << ",\"live\":{\"state\":\"" << metrics.live_state
                 << "\",\"active\":" << metrics.active
                 << ",\"queued\":" << metrics.queued
@@ -950,7 +1215,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"prompt_tokens\":" << metrics.live_prompt_tokens
                 << ",\"prompt_read\":" << (metrics.live_state == "reading" ? std::to_string(metrics.live_prompt_read) : std::string("null"))
                 << ",\"prompt_total\":" << (metrics.live_state == "reading" ? std::to_string(metrics.live_prompt_tokens) : std::string("null"))
-                << ",\"prompt_reused\":" << (metrics.live_state != "idle" ? "0" : "null")
+                << ",\"prompt_reused\":" << (metrics.live_state != "idle" ? std::to_string(metrics.live_prompt_reused) : std::string("null"))
                 << ",\"generated\":" << metrics.live_generated
                 << ",\"max_tokens\":" << metrics.live_max_tokens
                 << ",\"elapsed_s\":" << metrics.live_elapsed_s
@@ -1050,7 +1315,7 @@ inline int run_openai_http_server(NcEngine& eng,
             oss << ",\"totals\":{\"requests\":" << metrics.requests_served
                 << ",\"since\":" << metrics.start_epoch_s
                 << ",\"prompt_tokens\":" << metrics.total_prompt_tokens
-                << ",\"reused\":0"
+                << ",\"reused\":" << metrics.total_reused_tokens
                 << ",\"output_tokens\":" << metrics.total_output_tokens
                 << ",\"prompt_ms\":" << metrics.total_prompt_ms
                 << ",\"decode_ms\":" << metrics.total_decode_ms;
@@ -1149,11 +1414,18 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (const auto* jmsgs = jt.get("messages")) {
                     if (jmsgs->type == JVal::Arr) {
                         std::vector<TekkenTokenizer::ChatMessage> cmsgs;
+                        std::vector<std::string> tok_urls;
+                        std::string tok_err;
                         for (const auto& jm : jmsgs->arr) {
                             if (jm.type != JVal::Obj) continue;
                             TekkenTokenizer::ChatMessage m;
                             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-                            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c);
+                            if (const auto* c = jm.get("content")) {
+                                if (!http_detail::extract_message_parts(*c, eng.config(), pl.vision_loaded,
+                                                                        img_cache, m, tok_urls, tok_err)) {
+                                    m.content = extract_message_text(*c);
+                                }
+                            }
                             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
                             cmsgs.push_back(std::move(m));
                         }
@@ -1215,14 +1487,42 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
 
+        struct ReqImgRef {
+            std::string url;
+            int num_rows = 0;
+        };
+        std::vector<ReqImgRef> req_images;
+        std::vector<std::string> req_img_urls;
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         msgs.reserve(jmsgs->arr.size());
+        std::string part_err;
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c);
+            if (const auto* c = jm.get("content")) {
+                size_t prev_urls = req_img_urls.size();
+                if (!http_detail::extract_message_parts(*c, eng.config(), pl.vision_loaded,
+                                                        img_cache, m, req_img_urls, part_err)) {
+                    send_json_response(cli, 400, "Bad Request",
+                                       "{\"error\":{\"message\":\"" + json_escape(part_err) + "\",\"type\":\"invalid_request_error\"}}");
+                    nc_close_sock(cli);
+                    return;
+                }
+                if (req_img_urls.size() > prev_urls) {
+                    size_t ui = prev_urls;
+                    for (const auto& pt : m.parts) {
+                        if (!pt.is_image) continue;
+                        int nrows = (int)std::count(pt.image_tokens.begin(), pt.image_tokens.end(),
+                                                    eng.config().vis_image_token_id);
+                        req_images.push_back({req_img_urls[ui++], nrows});
+                    }
+                }
+            }
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (m.role == "assistant") {
+                asst_cache.lookup(m.reasoning_content, m.content, m.exact_tokens);
+            }
             msgs.push_back(std::move(m));
         }
 
@@ -1256,7 +1556,8 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
+        std::vector<uint64_t> prompt_hashes;
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request",
                                "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
@@ -1265,6 +1566,23 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         int room = opts.max_ctx - (int)prompt_ids.size();
         int max_tokens = (req_max_tokens > 0) ? std::min(req_max_tokens, room) : room;
+
+        // Decode/preprocess miss images in CPU RAM before holding engine mutex.
+        std::map<std::string, NcVisionImage> pre_imgs;
+        for (const auto& ri : req_images) {
+            NcEncodedImage cached_enc;
+            if (img_cache.lookup_encoded(ri.url, cached_enc)) continue;
+            if (pre_imgs.count(ri.url)) continue;
+            NcVisionImage vimg;
+            std::string img_err;
+            if (!NcVisionEncoder::preprocess_image(ri.url, eng.config(), vimg, img_err)) {
+                send_json_response(cli, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}");
+                nc_close_sock(cli);
+                return;
+            }
+            pre_imgs.emplace(ri.url, std::move(vimg));
+        }
 
         {
             std::lock_guard<std::mutex> lk(metrics.mu);
@@ -1276,13 +1594,18 @@ inline int run_openai_http_server(NcEngine& eng,
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_id);
 
+        const int pp_total = (int)prompt_ids.size();
+        int reused = eng.prepare_kv_prefix(prompt_ids.data(), pp_total, prompt_hashes.data());
+        int rem = pp_total - reused;
+
         {
             std::lock_guard<std::mutex> lk(metrics.mu);
             metrics.queued = std::max(0, metrics.queued - 1);
             metrics.active = 1;
             metrics.live_state = "reading";
-            metrics.live_prompt_tokens = (int)prompt_ids.size();
-            metrics.live_prompt_read = 0;
+            metrics.live_prompt_tokens = pp_total;
+            metrics.live_prompt_read = reused;
+            metrics.live_prompt_reused = reused;
             metrics.live_generated = 0;
             metrics.live_max_tokens = max_tokens;
             metrics.live_elapsed_s = 0.0;
@@ -1292,21 +1615,87 @@ inline int run_openai_http_server(NcEngine& eng,
             metrics.pending_prefill_hist = 0.0;
         }
 
-        eng.reset_state();
-        eng.reset_stats();
-        std::vector<float> logits;
-        int next_id = 0;
+        // Encode only images spanning the non-cached prompt suffix [reused .. pp_total).
         std::string err;
+        std::vector<NcEncodedImage> rem_images_vec;
+        const std::vector<NcEncodedImage>* rem_images_ptr = nullptr;
+        if (!req_images.empty()) {
+            const int img_tok_id = eng.config().vis_image_token_id;
+            const int skip_img_rows = (int)std::count(prompt_ids.begin(), prompt_ids.begin() + reused, img_tok_id);
+            const int rem_img_rows  = (int)std::count(prompt_ids.begin() + reused, prompt_ids.end(), img_tok_id);
+            if (rem_img_rows > 0) {
+                if (req_images.size() == 1 && skip_img_rows == 0) {
+                    NcEncodedImage eimg;
+                    if (!img_cache.lookup_encoded(req_images[0].url, eimg)) {
+                        if (!eng.encode_image(pre_imgs.at(req_images[0].url), eimg, err)) {
+                            {
+                                std::lock_guard<std::mutex> lk(metrics.mu);
+                                metrics.active = 0;
+                                metrics.live_state = "idle";
+                            }
+                            send_json_response(cli, 500, "Internal Server Error",
+                                               "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                            nc_close_sock(cli);
+                            return;
+                        }
+                        img_cache.put_encoded(req_images[0].url, eimg);
+                    }
+                    rem_images_vec.push_back(std::move(eimg));
+                } else {
+                    const int H = eng.config().dim;
+                    NcEncodedImage slice;
+                    slice.grid_w = rem_img_rows;
+                    slice.grid_h = 1;
+                    slice.embeddings_bf16.reserve((size_t)rem_img_rows * (size_t)H);
+                    int row_cursor = 0;
+                    for (const auto& ri : req_images) {
+                        const int r_end = row_cursor + ri.num_rows;
+                        if (r_end > skip_img_rows) {
+                            NcEncodedImage eimg;
+                            if (!img_cache.lookup_encoded(ri.url, eimg)) {
+                                if (!eng.encode_image(pre_imgs.at(ri.url), eimg, err)) {
+                                    {
+                                        std::lock_guard<std::mutex> lk(metrics.mu);
+                                        metrics.active = 0;
+                                        metrics.live_state = "idle";
+                                    }
+                                    send_json_response(cli, 500, "Internal Server Error",
+                                                       "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                                    nc_close_sock(cli);
+                                    return;
+                                }
+                                img_cache.put_encoded(ri.url, eimg);
+                            }
+                            const int take_from = std::max(0, skip_img_rows - row_cursor);
+                            const int n_avail = eimg.num_img_tokens();
+                            if (take_from < n_avail) {
+                                slice.embeddings_bf16.insert(
+                                    slice.embeddings_bf16.end(),
+                                    eimg.embeddings_bf16.begin() + (size_t)take_from * (size_t)H,
+                                    eimg.embeddings_bf16.end());
+                            }
+                        }
+                        row_cursor = r_end;
+                    }
+                    rem_images_vec.push_back(std::move(slice));
+                }
+                rem_images_ptr = &rem_images_vec;
+            }
+        }
+
+        eng.reset_stats();
+        int next_id = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
         auto on_pp_progress = [&](int read_tok, int /*tot_tok*/, double el_ms) {
             double cur_pp = (el_ms > 0.5) ? (1000.0 * (double)read_tok / el_ms) : 0.0;
             std::lock_guard<std::mutex> lk(metrics.mu);
-            metrics.live_prompt_read = read_tok;
+            metrics.live_prompt_read = reused + read_tok;
             metrics.live_elapsed_s = el_ms / 1000.0;
             if (cur_pp > 0.0) metrics.live_prefill_tok_s = cur_pp;
         };
-        if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), temp > 0.0f,
-                                temp > 0.0f ? &logits : nullptr, &next_id, err, on_pp_progress)) {
+        if (!eng.forward_tokens(prompt_ids.data() + reused, rem, false,
+                                nullptr, &next_id, err, on_pp_progress,
+                                rem_images_ptr, prompt_hashes.data() + reused)) {
             {
                 std::lock_guard<std::mutex> lk(metrics.mu);
                 metrics.active = 0;
@@ -1317,13 +1706,28 @@ inline int run_openai_http_server(NcEngine& eng,
             nc_close_sock(cli);
             return;
         }
+        std::mt19937_64 rng(seed);
+        if (temp > 0.0f) {
+            if (!eng.sample_last_logits_gpu(temp, top_p, min_p, top_k, rng, next_id, err)) {
+                {
+                    std::lock_guard<std::mutex> lk(metrics.mu);
+                    metrics.active = 0;
+                    metrics.live_state = "idle";
+                }
+                send_json_response(cli, 500, "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
+                nc_close_sock(cli);
+                return;
+            }
+        }
+        eng.save_kv_checkpoint();
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
-        const double pp_tps_now = (double)prompt_ids.size() / std::max(pp_ms / 1000.0, 1e-9);
+        const double pp_tps_now = (double)rem / std::max(pp_ms / 1000.0, 1e-9);
         {
             std::lock_guard<std::mutex> lk(metrics.mu);
             metrics.live_state = "generating";
-            metrics.live_prompt_read = (int)prompt_ids.size();
+            metrics.live_prompt_read = pp_total;
             metrics.live_prefill_tok_s = pp_tps_now;
             if (!metrics.prefill_sampled_this_req) {
                 metrics.pending_prefill_hist = pp_tps_now;
@@ -1336,8 +1740,6 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
         }
-        std::mt19937_64 rng(seed);
-        if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
 
         bool client_alive = true;
         if (stream) {
@@ -1361,8 +1763,10 @@ inline int run_openai_http_server(NcEngine& eng,
         eng.reset_stats();
         auto t_tg0 = std::chrono::steady_clock::now();
         bool in_think = false;
+        bool hit_stop_seq = false;
         std::string utf8_pending;
         std::string reasoning_acc, content_acc;
+        std::vector<int> gen_ids;
         int gen_cnt = 0;
         const char* finish_reason = "length";
 
@@ -1426,6 +1830,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     utf8_pending.clear();
                 }
                 in_think = true;
+                gen_ids.push_back(tid);
                 return gen_cnt < max_tokens;
             }
             if (tid == TekkenTokenizer::ID_THINK_END) {
@@ -1434,6 +1839,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     utf8_pending.clear();
                 }
                 in_think = false;
+                gen_ids.push_back(tid);
                 return gen_cnt < max_tokens;
             }
             utf8_pending += tok.decode_token(tid, false);
@@ -1442,45 +1848,50 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!emit_piece(ready, in_think)) { client_alive = false; return false; }
             }
             if (check_stop()) {
+                hit_stop_seq = true;
                 finish_reason = "stop";
                 return false;
             }
+            gen_ids.push_back(tid);
             return gen_cnt < max_tokens;
         };
 
+        NcSpecSession spec(eng, opts);
+        spec.seed_prompt(prompt_ids, eng.config());
+        spec.seed_token(next_id);
+
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
-            if (pl.mtp_loaded && temp <= 0.0f) {
-                std::vector<int> step_toks;
-                if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                    std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
-                    break;
-                }
-                bool keep_going = true;
-                for (size_t si = 0; si + 1 < step_toks.size() && client_alive; ++si) {
-                    if (!consume_token(step_toks[si])) { keep_going = false; break; }
-                }
-                if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
-                next_id = step_toks.back();
-            } else {
-                if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                    std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
-                    break;
-                }
-                if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+            std::vector<int> step_toks;
+            if (!spec.step(eng, next_id, max_tokens - gen_cnt, temp, top_p, min_p, top_k, rng, step_toks, err)) {
+                std::fprintf(stderr, "[nc-http] spec step error: %s\n", err.c_str());
+                break;
             }
+            bool keep_going = true;
+            for (size_t si = 0; si + 1 < step_toks.size() && client_alive; ++si) {
+                if (!consume_token(step_toks[si])) { keep_going = false; break; }
+            }
+            if (!keep_going || !client_alive || gen_cnt >= max_tokens) break;
+            next_id = step_toks.back();
         }
-        if (client_alive && !utf8_pending.empty()) {
-            emit_piece(utf8_pending, in_think);
+        eng.save_kv_checkpoint();
+        if (!utf8_pending.empty()) {
+            if (client_alive) emit_piece(utf8_pending, in_think);
+            else {
+                if (in_think) reasoning_acc += utf8_pending;
+                else content_acc += utf8_pending;
+            }
             utf8_pending.clear();
+        }
+        if (client_alive && !hit_stop_seq && !gen_ids.empty()) {
+            asst_cache.put(reasoning_acc, content_acc, gen_ids);
         }
 
         auto t_tg1 = std::chrono::steady_clock::now();
         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
         const int pp_n = (int)prompt_ids.size();
         const int pred_n = std::max(0, gen_cnt - 1);
-        const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
+        const double pp_tps = (double)rem / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
         const auto& st = eng.stats();
         const double hit_pct = st.total_expert_lookups > 0
@@ -1501,6 +1912,7 @@ inline int run_openai_http_server(NcEngine& eng,
             metrics.live_tier_time = end_ep;
             metrics.requests_served++;
             metrics.total_prompt_tokens += (uint64_t)pp_n;
+            metrics.total_reused_tokens += (uint64_t)reused;
             metrics.total_output_tokens += (uint64_t)gen_cnt;
             metrics.total_prompt_ms += pp_ms;
             metrics.total_decode_ms += tg_ms;
@@ -1536,8 +1948,8 @@ inline int run_openai_http_server(NcEngine& eng,
         tail << "\"usage\":{\"prompt_tokens\":" << pp_n
              << ",\"completion_tokens\":" << gen_cnt
              << ",\"total_tokens\":" << (pp_n + gen_cnt)
-             << ",\"prompt_tokens_details\":{\"cached_tokens\":0}}"
-             << ",\"timings\":{\"cache_n\":0,\"prompt_n\":" << pp_n
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused << "}}"
+             << ",\"timings\":{\"cache_n\":" << reused << ",\"prompt_n\":" << rem
              << ",\"prompt_ms\":" << pp_ms
              << ",\"prompt_per_second\":" << pp_tps
              << ",\"predicted_n\":" << pred_n
@@ -1569,9 +1981,9 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::fprintf(stderr,
-            "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+            "[nc-http] #%llu %s pp=%d/%d (reused=%d, %.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% spec=%.1f%% finish=%s\n",
             (unsigned long long)req_id, stream ? "SSE" : "JSON",
-            pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+            rem, pp_n, reused, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
         nc_close_sock(cli);
     };

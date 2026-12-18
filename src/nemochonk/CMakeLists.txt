@@ -78,7 +78,10 @@ set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
   nc_kquant_kernels.cu
+  nc_vision.cu
   nc_engine.cu
+  ${_engine_root}/src/spec/suffix_drafter.cpp
+  ${_engine_root}/src/spec/draft_policy.cpp
 )
 if(_nc_is_x86)
   list(APPEND _nc_core_srcs nc_cpu_mxfp4_avx2.cpp)
@@ -90,6 +93,7 @@ add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/compat
+  ${_engine_root}/include
 )
 target_link_libraries(nemochonk_core PUBLIC
   CUDA::cudart

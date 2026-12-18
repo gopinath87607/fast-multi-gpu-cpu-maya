@@ -1342,7 +1342,7 @@ void nc_linear(cublasHandle_t handle,
         }
         return;
     }
-    if (M <= 4 && (W.K & 15) == 0) {
+    if (M <= 6 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
@@ -1394,7 +1394,7 @@ void nc_linear_f32(cublasHandle_t handle,
         }
         return;
     }
-    if (M <= 4 && (W.K & 15) == 0) {
+    if (M <= 6 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<float><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
@@ -4333,6 +4333,76 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     int blocks = 32;
     k_argmax_f32_p1<<<blocks, 256, 0, stream>>>(logits, V, d_out_val + 1, d_out_id + 1);
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
+}
+
+__global__ void __launch_bounds__(512, 2) k_extract_candidates_f32(
+    const float* __restrict__ logits,
+    int V,
+    float cut_delta,
+    int max_cands,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_cnt,
+    float* __restrict__ out_max_l) {
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const float* row = logits + (size_t)r * (size_t)V;
+
+    float lm = -3.402823466e+38f;
+    for (int i = tid; i < V; i += 512) {
+        float v = row[i];
+        if (v > lm) lm = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, lm, off);
+        if (ov > lm) lm = ov;
+    }
+    __shared__ float smem[16];
+    __shared__ float sh_max;
+    __shared__ int32_t sh_cnt;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = lm;
+    __syncthreads();
+    if (warp == 0) {
+        float vm = (lane < 16) ? smem[lane] : -3.402823466e+38f;
+        for (int off = 8; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, vm, off);
+            if (ov > vm) vm = ov;
+        }
+        if (lane == 0) {
+            sh_max = vm;
+            sh_cnt = 0;
+            out_max_l[r] = vm;
+        }
+    }
+    __syncthreads();
+
+    const float max_l = sh_max;
+    const float cut = (cut_delta > -1e29f) ? (max_l + cut_delta) : -1e29f;
+    int32_t* dst_i = out_ids  + (size_t)r * (size_t)max_cands;
+    float*   dst_v = out_vals + (size_t)r * (size_t)max_cands;
+
+    for (int i = tid; i < V; i += 512) {
+        float v = row[i];
+        if (v >= cut) {
+            int pos = atomicAdd(&sh_cnt, 1);
+            if (pos < max_cands) {
+                dst_i[pos] = i;
+                dst_v[pos] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) out_cnt[r] = sh_cnt;
+}
+
+void nc_extract_candidates_f32(const float* logits, int rows, int V, float cut_delta, int max_cands,
+                               int32_t* d_out_ids, float* d_out_vals, int32_t* d_out_cnt, float* d_out_max_l,
+                               cudaStream_t stream) {
+    if (rows <= 0 || V <= 0) return;
+    k_extract_candidates_f32<<<rows, 512, 0, stream>>>(
+        logits, V, cut_delta, max_cands, d_out_ids, d_out_vals, d_out_cnt, d_out_max_l);
 }
 
 // ---- Asymmetric Peer Experts Direct Hardware Signaling ----

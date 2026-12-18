@@ -4,7 +4,10 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_kernels.cuh"
+#include "nc_sampler.hpp"
+#include "nc_spec.hpp"
 #include "nc_tekken.hpp"
+#include "nc_vision.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -1719,6 +1722,352 @@ static bool test_tc_moe_and_fp8_lut_parity() {
     return ok;
 }
 
+static std::vector<uint8_t> make_test_bmp_rgb24(int w, int h, uint8_t seed_off) {
+    const int row_stride = (w * 3 + 3) & ~3;
+    const uint32_t pix_bytes = (uint32_t)row_stride * (uint32_t)h;
+    const uint32_t file_bytes = 54u + pix_bytes;
+    std::vector<uint8_t> bmp(file_bytes, 0);
+    bmp[0] = 'B'; bmp[1] = 'M';
+    auto wr32 = [&](size_t off, uint32_t v) { std::memcpy(bmp.data() + off, &v, 4); };
+    auto wr16 = [&](size_t off, uint16_t v) { std::memcpy(bmp.data() + off, &v, 2); };
+    wr32(2, file_bytes);
+    wr32(10, 54u);
+    wr32(14, 40u);
+    wr32(18, (uint32_t)w);
+    wr32(22, (uint32_t)h); // bottom-up
+    wr16(26, 1);
+    wr16(28, 24);
+    wr32(34, pix_bytes);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = bmp.data() + 54 + (size_t)y * (size_t)row_stride;
+        for (int x = 0; x < w; ++x) {
+            row[x * 3 + 0] = (uint8_t)((x * 7 + y * 3 + seed_off) & 0xFF); // B
+            row[x * 3 + 1] = (uint8_t)((x * 3 + y * 11 + seed_off) & 0xFF); // G
+            row[x * 3 + 2] = (uint8_t)((x * 5 + y * 5 + seed_off) & 0xFF);  // R
+        }
+    }
+    return bmp;
+}
+
+static bool test_gpu_sampler_and_lossless_spec() {
+    bool ok = true;
+
+    // 0. Zero-scratch FP8-B32 linear parity at M=5 and M=6 (critical for perm_T=6 speculative verify with borrow=1)
+    {
+        const int N = 256, K = 512;
+        std::mt19937 frng(31415);
+        std::normal_distribution<float> fnd(0.0f, 0.5f);
+        std::vector<uint8_t> h_fp8((size_t)N * K), h_e8m0((size_t)N * (K / 32));
+        for (size_t i = 0; i < h_e8m0.size(); ++i) h_e8m0[i] = (uint8_t)(124 + (frng() % 6));
+        for (size_t i = 0; i < h_fp8.size(); ++i) {
+            uint8_t code = (uint8_t)(frng() & 0xFF);
+            if ((code & 0x7Fu) == 0x7Fu) code &= 0xFEu;
+            h_fp8[i] = code;
+        }
+        auto fp8_to_f32 = [](uint8_t b) -> float {
+            uint32_t s = (b >> 7) & 1u, e = (b >> 3) & 0xFu, m = b & 7u;
+            if (e == 0u) return (s ? -1.0f : 1.0f) * std::ldexp((float)m / 8.0f, -6);
+            return (s ? -1.0f : 1.0f) * std::ldexp(1.0f + (float)m / 8.0f, (int)e - 7);
+        };
+        auto e8m0_to_f32 = [](uint8_t e) -> float {
+            uint32_t bits = (uint32_t)e << 23;
+            float f; std::memcpy(&f, &bits, 4); return f;
+        };
+
+        NcLinearWeight W;
+        W.qtype = NcQuantType::FP8_B32;
+        W.is_fp8 = true;
+        W.N = N; W.K = K;
+        cudaMalloc(&W.fp8, h_fp8.size());
+        cudaMalloc(&W.e8m0, h_e8m0.size());
+        cudaMemcpy(W.fp8, h_fp8.data(), h_fp8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(W.e8m0, h_e8m0.data(), h_e8m0.size(), cudaMemcpyHostToDevice);
+
+        for (int M : {5, 6}) {
+            std::vector<uint16_t> h_a((size_t)M * K);
+            std::vector<float> h_a_f32((size_t)M * K);
+            for (size_t i = 0; i < h_a.size(); ++i) {
+                h_a[i] = f32_to_bf16(fnd(frng));
+                h_a_f32[i] = bf16_to_f32(h_a[i]);
+            }
+            __nv_bfloat16 *d_a = nullptr, *d_c16 = nullptr;
+            float* d_c32 = nullptr;
+            cudaMalloc(&d_a, h_a.size() * 2);
+            cudaMalloc(&d_c16, (size_t)M * N * 2);
+            cudaMalloc(&d_c32, (size_t)M * N * 4);
+            cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+            // Pass scratch=nullptr explicitly! Must execute zero-scratch k_fp8_block32_gemv_vec cleanly.
+            nc_linear(nullptr, d_a, W, d_c16, M, nullptr, nullptr, nullptr, nullptr);
+            nc_linear_f32(nullptr, d_a, W, d_c32, M, nullptr, nullptr, nullptr, nullptr);
+            cudaError_t ce = cudaDeviceSynchronize();
+
+            std::vector<uint16_t> h_c16((size_t)M * N);
+            std::vector<float> h_c32((size_t)M * N);
+            cudaMemcpy(h_c16.data(), d_c16, h_c16.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_c32.data(), d_c32, h_c32.size() * 4, cudaMemcpyDeviceToHost);
+
+            double dot_f32 = 0.0, n_g = 0.0, n_r = 0.0, max_rel_bf16 = 0.0;
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        double sc = (double)e8m0_to_f32(h_e8m0[(size_t)n * (K / 32) + (k / 32)]);
+                        acc += (double)h_a_f32[(size_t)m * K + k] * (double)fp8_to_f32(h_fp8[(size_t)n * K + k]) * sc;
+                    }
+                    double g32 = (double)h_c32[(size_t)m * N + n];
+                    double g16 = (double)bf16_to_f32(h_c16[(size_t)m * N + n]);
+                    dot_f32 += g32 * acc;
+                    n_g += g32 * g32;
+                    n_r += acc * acc;
+                    double ref16 = (double)bf16_to_f32(f32_to_bf16((float)acc));
+                    max_rel_bf16 = std::max(max_rel_bf16, std::abs(g16 - ref16) / std::max(1.0, std::abs(ref16)));
+                }
+            }
+            double cos32 = dot_f32 / (std::sqrt(n_g * n_r) + 1e-12);
+            bool m_ok = (ce == cudaSuccess && cos32 > 0.99999 && max_rel_bf16 <= 0.02);
+            std::printf("[PASS/CHECK] Zero-scratch FP8-B32 GEMV (M=%d, scratch=nullptr): cos=%.7f max_rel_bf16=%.4f (%s)\n",
+                        M, cos32, max_rel_bf16, m_ok ? "PASS" : "FAIL");
+            if (!m_ok) ok = false;
+            cudaFree(d_a); cudaFree(d_c16); cudaFree(d_c32);
+        }
+        cudaFree(W.fp8); cudaFree(W.e8m0);
+    }
+
+    // 1. GPU nc_extract_candidates_f32 vs CPU nc_build_dist_from_logits (V=262144)
+    {
+        const int V = 262144;
+        const int max_cands = 4096;
+        const float temp = 1.0f, top_p = 0.95f, min_p = 0.005f;
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> nd(-3.0f, 1.8f);
+        std::vector<float> h_logits((size_t)V);
+        for (int i = 0; i < V; ++i) h_logits[(size_t)i] = nd(rng);
+        // Inject sharp cluster of top candidates so min_p trims to ~40 surviving tokens
+        for (int k = 0; k < 40; ++k) {
+            int idx = (k * 6131 + 17) % V;
+            h_logits[(size_t)idx] = 14.5f - 0.14f * (float)k;
+        }
+
+        NcProbDist cpu_dist;
+        nc_build_dist_from_logits(h_logits.data(), V, temp, top_p, min_p, 0, cpu_dist);
+
+        float *d_logits = nullptr, *d_vals = nullptr, *d_max_l = nullptr;
+        int32_t *d_ids = nullptr, *d_cnt = nullptr;
+        cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+        cudaMalloc(&d_ids, (size_t)max_cands * sizeof(int32_t));
+        cudaMalloc(&d_vals, (size_t)max_cands * sizeof(float));
+        cudaMalloc(&d_cnt, sizeof(int32_t));
+        cudaMalloc(&d_max_l, sizeof(float));
+        cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+
+        float cut_delta = temp * std::log(min_p);
+        nc_extract_candidates_f32(d_logits, 1, V, cut_delta, max_cands, d_ids, d_vals, d_cnt, d_max_l, nullptr);
+        cudaDeviceSynchronize();
+
+        int32_t h_cnt = 0;
+        float h_max_l = 0.0f;
+        cudaMemcpy(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&h_max_l, d_max_l, sizeof(float), cudaMemcpyDeviceToHost);
+
+        bool cand_ok = (h_cnt > 0 && h_cnt <= max_cands);
+        NcProbDist gpu_dist;
+        if (cand_ok) {
+            std::vector<int32_t> h_ids((size_t)h_cnt);
+            std::vector<float> h_vals((size_t)h_cnt);
+            cudaMemcpy(h_ids.data(), d_ids, (size_t)h_cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_vals.data(), d_vals, (size_t)h_cnt * sizeof(float), cudaMemcpyDeviceToHost);
+            std::vector<NcCand> cands((size_t)h_cnt);
+            for (int i = 0; i < h_cnt; ++i) cands[(size_t)i] = {h_ids[(size_t)i], h_vals[(size_t)i]};
+            nc_build_dist_from_cands(cands, h_max_l, temp, top_p, 0, gpu_dist);
+        }
+
+        double max_p_diff = 0.0;
+        if (gpu_dist.ids.size() != cpu_dist.ids.size() || gpu_dist.greedy_id != cpu_dist.greedy_id) {
+            cand_ok = false;
+        } else {
+            for (size_t i = 0; i < cpu_dist.ids.size(); ++i) {
+                if (gpu_dist.ids[i] != cpu_dist.ids[i]) { cand_ok = false; break; }
+                max_p_diff = std::max(max_p_diff, std::abs(gpu_dist.probs[i] - cpu_dist.probs[i]));
+            }
+        }
+        if (max_p_diff > 1e-6) cand_ok = false;
+
+        // Also check overflow detection (cut_delta = -100 -> all 262k logits qualify > 4096)
+        nc_extract_candidates_f32(d_logits, 1, V, -100.0f, max_cands, d_ids, d_vals, d_cnt, d_max_l, nullptr);
+        cudaDeviceSynchronize();
+        int32_t ov_cnt = 0;
+        cudaMemcpy(&ov_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        bool ov_ok = (ov_cnt > max_cands);
+
+        std::printf("[PASS/CHECK] GPU sparse logit sampler (V=%d, cands=%d, kept=%zu, max_dp=%.2e, ov=%d): %s\n",
+                    V, h_cnt, gpu_dist.ids.size(), max_p_diff, ov_cnt, (cand_ok && ov_ok) ? "PASS" : "FAIL");
+        if (!cand_ok || !ov_ok) ok = false;
+
+        cudaFree(d_logits); cudaFree(d_ids); cudaFree(d_vals); cudaFree(d_cnt); cudaFree(d_max_l);
+    }
+
+    // 2. 100%-Lossless Leviathan Verification (greedy + deterministic Lookup + stochastic MTP)
+    {
+        NcProbDist p, q;
+        p.ids = {10, 20, 30, 40, 50, 60};
+        p.probs = {0.42, 0.25, 0.15, 0.10, 0.05, 0.03};
+        p.greedy_id = 10;
+        p.top_prob = 0.42f;
+
+        // Adversarial q where some tokens overshoot and token 60 is absent from q
+        q.ids = {20, 10, 40, 30, 50};
+        q.probs = {0.45, 0.20, 0.18, 0.10, 0.07};
+        q.greedy_id = 20;
+        q.top_prob = 0.45f;
+
+        std::mt19937_64 vrng(777);
+        bool dummy_acc = false;
+        bool greedy_ok = (nc_verify_dist_step(p, 20, nullptr, 0.0f, vrng, dummy_acc) == 10 && !dummy_acc)
+                      && (nc_verify_dist_step(p, 10, nullptr, 0.0f, vrng, dummy_acc) == 10 && dummy_acc);
+
+        const int N = 40000;
+        auto check_mode = [&](const char* label, const NcProbDist* qptr, int fixed_draft) -> bool {
+            std::vector<int> counts(p.ids.size(), 0);
+            for (int t = 0; t < N; ++t) {
+                int d = qptr ? nc_sample_from_dist(*qptr, vrng) : fixed_draft;
+                bool acc = false;
+                int out = nc_verify_dist_step(p, d, qptr, 1.0f, vrng, acc);
+                for (size_t i = 0; i < p.ids.size(); ++i) {
+                    if (p.ids[i] == out) { counts[i]++; break; }
+                }
+            }
+            double tv = 0.0, max_z = 0.0;
+            for (size_t i = 0; i < p.ids.size(); ++i) {
+                double emp = (double)counts[i] / (double)N;
+                tv += 0.5 * std::abs(emp - p.probs[i]);
+                double se = std::sqrt(p.probs[i] * (1.0 - p.probs[i]) / (double)N);
+                max_z = std::max(max_z, std::abs(emp - p.probs[i]) / se);
+            }
+            bool pass = (tv < 0.01 && max_z < 4.5);
+            std::printf("[PASS/CHECK] Lossless Leviathan verify (%s, N=%d): TV=%.5f max_z=%.2f (%s)\n",
+                        label, N, tv, max_z, pass ? "PASS" : "FAIL");
+            return pass;
+        };
+
+        bool sfx_ok = check_mode("Suffix draft=20", nullptr, 20);
+        bool mtp_ok = check_mode("Stochastic MTP q!=p", &q, 0);
+        if (!greedy_ok || !sfx_ok || !mtp_ok) ok = false;
+    }
+
+    // 3. SuffixDrafter + DraftPolicy integration test
+    {
+        maya::spec::SuffixDrafter sfx(3, 64, 4096);
+        maya::spec::DraftPolicy pol(6);
+        std::vector<int32_t> prompt = {101, 202, 303, 404, 505, 606, 707, 808, 101, 202, 303};
+        sfx.append(prompt.data(), prompt.size());
+        std::vector<int32_t> draft(5, 0);
+        int k = sfx.propose(5, draft.data());
+        bool sfx_hit = (k == 5 && draft[0] == 404 && draft[1] == 505 && draft[2] == 606 && draft[3] == 707 && draft[4] == 808);
+        pol.set_context(100);
+        auto ch = pol.choose(1, k, sfx.last_match());
+        bool pol_ok = (ch.lookup && ch.t >= 2);
+        std::printf("[PASS/CHECK] SuffixDrafter + DraftPolicy: k=%d match=%d t=%d (%s)\n",
+                    k, sfx.last_match(), ch.t, (sfx_hit && pol_ok) ? "PASS" : "FAIL");
+        if (!sfx_hit || !pol_ok) ok = false;
+    }
+
+    return ok;
+}
+
+static bool test_vision_preprocess_and_kv_hashes() {
+    bool ok = true;
+    NcConfig cfg;
+    cfg.has_vision = true;
+    cfg.vis_patch_size = 14;
+    cfg.vis_merge_size = 2;
+    cfg.vis_max_image_size = 1540;
+    cfg.vis_image_token_id = TekkenTokenizer::ID_IMG;
+    cfg.vis_image_break_token_id = TekkenTokenizer::ID_IMG_BREAK;
+    cfg.vis_image_end_token_id = TekkenTokenizer::ID_IMG_END;
+
+    // 1. Small 42x56 BMP -> aligned 56x56 -> grid 2x2 -> 6 tokens: [IMG, IMG, BREAK, IMG, IMG, END]
+    auto bmp1 = make_test_bmp_rgb24(42, 56, 0);
+    auto bmp2 = make_test_bmp_rgb24(42, 56, 37);
+    auto encode_b64 = [](const std::vector<uint8_t>& buf) -> std::string {
+        static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out = "data:image/bmp;base64,";
+        for (size_t i = 0; i < buf.size(); i += 3) {
+            uint32_t v = ((uint32_t)buf[i] << 16)
+                       | (i + 1 < buf.size() ? ((uint32_t)buf[i + 1] << 8) : 0u)
+                       | (i + 2 < buf.size() ? (uint32_t)buf[i + 2] : 0u);
+            out.push_back(kT[(v >> 18) & 63]);
+            out.push_back(kT[(v >> 12) & 63]);
+            out.push_back(i + 1 < buf.size() ? kT[(v >> 6) & 63] : '=');
+            out.push_back(i + 2 < buf.size() ? kT[v & 63] : '=');
+        }
+        return out;
+    };
+    const std::string url1 = encode_b64(bmp1);
+    const std::string url2 = encode_b64(bmp2);
+
+    std::vector<int> insp_toks;
+    uint64_t insp_h1 = 0, insp_h2 = 0;
+    std::string err;
+    bool tok_ok = NcVisionEncoder::inspect_image_tokens(url1, cfg, insp_toks, &insp_h1, err)
+               && NcVisionEncoder::inspect_image_tokens(url2, cfg, insp_toks, &insp_h2, err);
+    const std::vector<int> expected_toks = {
+        TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG_BREAK,
+        TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG_END
+    };
+    if (insp_toks != expected_toks || insp_h1 == 0 || insp_h1 == insp_h2) tok_ok = false;
+
+    NcVisionImage vimg;
+    bool pre_ok = NcVisionEncoder::preprocess_image(url1, cfg, vimg, err);
+    if (pre_ok) {
+        if (vimg.width != 56 || vimg.height != 56 || vimg.grid_w != 2 || vimg.grid_h != 2 ||
+            vimg.normalized_rgb.size() != 56u * 56u * 3u || vimg.content_hash != insp_h1 ||
+            vimg.token_ids != expected_toks) {
+            pre_ok = false;
+        }
+        for (float v : vimg.normalized_rgb) {
+            if (!std::isfinite(v) || v < -3.0f || v > 3.0f) { pre_ok = false; break; }
+        }
+    }
+
+    // 2. Oversized 1680x840 BMP -> downscaled to <=1540 -> grid_w=55, grid_h=28 -> 1540x784
+    auto bmp_big = make_test_bmp_rgb24(1680, 840, 5);
+    std::vector<int> big_toks;
+    uint64_t big_h = 0;
+    bool big_ok = NcVisionEncoder::inspect_image_tokens(
+        std::string(reinterpret_cast<const char*>(bmp_big.data()), bmp_big.size()), cfg, big_toks, &big_h, err);
+    if (big_ok && big_toks.size() != (size_t)(28 * (55 + 1))) big_ok = false;
+
+    // 3. Multimodal Tekken chat encoding hash separation (bit 63 tagged, different image => different KV hashes)
+    TekkenTokenizer tok;
+    tok.vocab_size = 131072;
+    tok.num_special_tokens = 1000;
+    tok.id_to_bytes.resize(1000, "x");
+    tok.special_to_id["[INST]"] = TekkenTokenizer::ID_INST;
+    TekkenTokenizer::ChatMessage m1, m2;
+    m1.role = "user"; m2.role = "user";
+    m1.parts.push_back({true, "", expected_toks, insp_h1});
+    m2.parts.push_back({true, "", expected_toks, insp_h2});
+    std::vector<uint64_t> h1, h2;
+    auto ids1 = tok.encode_chat_v15_messages({m1}, "none", &h1);
+    auto ids2 = tok.encode_chat_v15_messages({m2}, "none", &h2);
+    bool hash_ok = (ids1 == ids2 && h1.size() == ids1.size() && h1 != h2);
+    int img_tag_diff = 0;
+    for (size_t i = 0; i < ids1.size(); ++i) {
+        if (ids1[i] == TekkenTokenizer::ID_IMG) {
+            if (((h1[i] >> 63) & 1ULL) != 1ULL || ((h2[i] >> 63) & 1ULL) != 1ULL) hash_ok = false;
+            if (h1[i] != h2[i]) img_tag_diff++;
+        }
+    }
+    if (img_tag_diff != 4) hash_ok = false;
+
+    std::printf("[PASS/CHECK] Vision inspect+Keys bicubic+KV image hashes (grid=%dx%d, big=%zu tok, hdiff=%d): %s\n",
+                vimg.grid_w, vimg.grid_h, big_toks.size(), img_tag_diff,
+                (tok_ok && pre_ok && big_ok && hash_ok) ? "PASS" : "FAIL");
+    if (!tok_ok || !pre_ok || !big_ok || !hash_ok) ok = false;
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -1739,6 +2088,8 @@ int main() {
     ok &= test_fp8_kv_and_1m_dsa_topk();
     ok &= test_lend_borrow_workspace();
     ok &= test_tc_moe_and_fp8_lut_parity();
+    ok &= test_gpu_sampler_and_lossless_spec();
+    ok &= test_vision_preprocess_and_kv_hashes();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

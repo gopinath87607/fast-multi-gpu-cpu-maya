@@ -5,6 +5,8 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
+#include "nc_sampler.hpp"
+#include "nc_vision.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -38,6 +41,9 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
+    std::string spec_mode = "auto";     // "auto" (suffix + mtp), "suffix", "mtp", "none"
+    int spec_max_draft = 5;             // 1..5 max draft tokens per verify round (perm_T = 1 + spec_max_draft)
+    bool enable_vision = true;          // load multimodal vision encoder if checkpoint contains vision weights
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -83,6 +89,9 @@ struct NcPlacementSummary {
     int total_peer_experts = 0;
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
+    bool vision_loaded = false;
+    int vision_device = -1;
+    double vision_ram_gib = 0.0;
     bool numa_interleaved = false;
     bool numa_bound = false;
     int numa_nodes = 1;
@@ -114,12 +123,40 @@ public:
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
                         std::string& err,
-                        const PrefillProgressFn& on_progress = {});
+                        const PrefillProgressFn& on_progress = {},
+                        const std::vector<NcEncodedImage>* images = nullptr,
+                        const uint64_t* token_hashes = nullptr);
 
-    // Optional MTP draft + target verification step (when load_mtp=true).
-    // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
-    // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
-    // and appends all accepted tokens (plus bonus token) to `out_tokens`.
+    // Fast GPU sparse-candidate sampling on last forward logits (avoids 1MB D2H + 262k CPU scan).
+    bool sample_last_logits_gpu(float temp, float top_p, float min_p, int top_k,
+                                std::mt19937_64& rng, int& out_token, std::string& err);
+
+    // Single-token decode step (keeps KV hashes + optional MTP cache consistent + GPU sparse sampler).
+    bool step_plain_token(int tok_id, float temp, float top_p, float min_p, int top_k,
+                          std::mt19937_64& rng, int& out_next_tok, std::string& err);
+
+    // Encode preprocessed image using temporary borrowed tail room (0 persistent VRAM!).
+    bool encode_image(const NcVisionImage& img, NcEncodedImage& out, std::string& err);
+
+    // Prompt KV prefix cache: returns reused prefix token count (0ms on continuation, ~2ms on host GDP checkpoint restore).
+    int prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes = nullptr);
+    void save_kv_checkpoint();
+
+    int spec_verify_max() const;
+
+    // Draft up to `depth` tokens via MTP head (temp<=0 greedy; temp>0 lossless sampled draw + distributions q).
+    bool draft_mtp(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
+                   std::mt19937_64& rng, std::vector<int>& out_draft_ids,
+                   std::vector<NcProbDist>& out_draft_dists, std::string& err);
+
+    // Verify `draft_ids` (from Suffix Lookup OR MTP) against trunk in ONE batched pass (Vlen = 1 + D <= perm_T),
+    // performing 100% lossless greedy or Leviathan stochastic verification and exact GDP/DSA/KV/MTP rollback.
+    bool verify_drafts(int last_token, const std::vector<int>& draft_ids,
+                       const std::vector<NcProbDist>* draft_dists,
+                       float temp, float top_p, float min_p, int top_k,
+                       std::mt19937_64& rng, int& out_accepted, int& out_bonus_tok, std::string& err);
+
+    // Backward-compatible greedy MTP helper (wraps draft_mtp + verify_drafts at temp=0).
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
 
     const NcConfig& config() const { return cfg_; }

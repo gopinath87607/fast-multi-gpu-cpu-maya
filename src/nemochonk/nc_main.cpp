@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_spec.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 
@@ -37,67 +38,9 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 }
 
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int V = (int)logits.size();
-    if (temp <= 0.0f) {
-        int best = 0;
-        float bv = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[(size_t)i] > bv) { bv = logits[(size_t)i]; best = i; }
-        }
-        return best;
-    }
-
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-    const float inv_t = 1.0f / temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over 262k vocab
-    float min_logit_cut = -1e30f;
-    if (min_p > 0.0f && min_p < 1.0f) {
-        min_logit_cut = max_l + temp * std::log(min_p);
-    }
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        float l = logits[(size_t)i];
-        if (l >= min_logit_cut) cands.push_back({l, i});
-    }
-    if (cands.empty()) {
-        int best = 0;
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > logits[(size_t)best]) best = i;
-        return best;
-    }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
-        sum += probs[i];
-    }
-    double inv_sum = 1.0 / sum;
-    for (auto& p : probs) p *= inv_sum;
-
-    size_t keep = probs.size();
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            if (cum >= (double)top_p) { keep = i + 1; break; }
-        }
-    }
-    double kept_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
-    std::uniform_real_distribution<double> dist(0.0, kept_sum);
-    double r = dist(rng);
-    double acc = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (r <= acc) return cands[i].second;
-    }
-    return cands[keep - 1].second;
+    NcProbDist dist;
+    nc_build_dist_from_logits(logits.data(), (int)logits.size(), temp, top_p, min_p, top_k, dist);
+    return (temp <= 0.0f) ? dist.greedy_id : nc_sample_from_dist(dist, rng);
 }
 
 void print_usage() {
@@ -137,6 +80,10 @@ void print_usage() {
         "  --top-p F              Top-p nucleus sampling (default: 1.0)\n"
         "  --min-p F              Min-p threshold (default: 0.005)\n"
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
+        "  --spec MODE            Lossless speculative decoding: auto | suffix | mtp | none (default: auto)\n"
+        "  --spec-max N           Max draft tokens per verify step 1..5 (default: 5)\n"
+        "  --vision 0|1           Load Pixtral/Mistral-5 vision encoder if present (default: 1)\n"
+        "  --image PATH           Attach image file (PNG/JPG/BMP/GIF) for --chat (repeatable)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-dir PATH         External Safetensors dir supplying MTP head (e.g. for GGUF)\n"
@@ -199,6 +146,13 @@ int run_info(const std::string& model_dir) {
                 cfg.routed_scale, cfg.clamp_scale);
     std::printf("mtp:                %s (depth=%d, layers=%d, is_moe=%d, shortcut=%d)\n",
                 cfg.has_mtp ? "present" : "none", cfg.mtp_depth, cfg.mtp_n_layers, (int)cfg.mtp_is_moe, (int)cfg.mtp_shortcut_moe);
+    if (cfg.has_vision) {
+        std::printf("vision:             present (layers=%d, dim=%d, inter=%d, heads=%d, patch=%d, merge=%d, max=%d)\n",
+                    cfg.vis_layers, cfg.vis_dim, cfg.vis_inter, cfg.vis_heads,
+                    cfg.vis_patch_size, cfg.vis_merge_size, cfg.vis_max_image_size);
+    } else {
+        std::printf("vision:             none\n");
+    }
     return 0;
 }
 
@@ -235,29 +189,42 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             auto ids = parse_csv_ints(tok_csv);
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
+            std::vector<uint64_t> hashes(ids.size());
+            for (size_t hi = 0; hi < ids.size(); ++hi) hashes[hi] = (uint64_t)(uint32_t)ids[hi];
+            int reused = eng.prepare_kv_prefix(ids.data(), (int)ids.size(), hashes.data());
+            int rem = (int)ids.size() - reused;
             std::mt19937_64 rng(seed);
-            std::vector<float> logits;
             int next_id = 0;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
-            auto on_pp_prog = [&](int read_tok, int total_tok, double el_ms) {
+            auto on_pp_prog = [&](int read_tok, int /*total_tok*/, double el_ms) {
                 double tps = el_ms > 0.0 ? (1000.0 * (double)read_tok / el_ms) : 0.0;
-                std::printf("PP %d %d %.1f %.1f 0\n", read_tok, total_tok, el_ms, tps);
+                std::printf("PP %d %zu %.1f %.1f %d\n", reused + read_tok, ids.size(), el_ms, tps, reused);
                 std::fflush(stdout);
             };
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err, on_pp_prog)) {
+            if (!eng.forward_tokens(ids.data() + reused, rem, false, nullptr, &next_id, err,
+                                    on_pp_prog, nullptr, hashes.data() + reused)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
             }
-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+            if (temp > 0.0f) {
+                if (!eng.sample_last_logits_gpu(temp, top_p, min_p, top_k, rng, next_id, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            eng.save_kv_checkpoint();
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            double pp_tps = pp_ms > 0.0 ? (1000.0 * (double)ids.size() / pp_ms) : 0.0;
-            std::printf("PP %zu %zu %.1f %.1f 0\n", ids.size(), ids.size(), pp_ms, pp_tps);
+            double pp_tps = pp_ms > 0.0 ? (1000.0 * (double)rem / pp_ms) : 0.0;
+            std::printf("PP %zu %zu %.1f %.1f %d\n", ids.size(), ids.size(), pp_ms, pp_tps, reused);
             std::fflush(stdout);
+
+            NcSpecSession spec(eng, opts);
+            spec.seed_prompt(ids, cfg);
+            spec.seed_token(next_id);
 
             int gen_cnt = 0;
             auto tg0 = std::chrono::steady_clock::now();
@@ -267,36 +234,27 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 gen_cnt++;
                 if (next_id == TekkenTokenizer::ID_EOS) break;
                 if (gen_cnt >= max_new) break;
-                if (opts.load_mtp && temp <= 0.0f) {
-                    std::vector<int> step_toks;
-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        break;
-                    }
-                    bool stop = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int tid = step_toks[si];
-                        if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
-                            std::fflush(stdout);
-                            gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
-                        } else {
-                            next_id = tid;
-                        }
-                    }
-                    if (stop) break;
-                } else {
-                    if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                            temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        break;
-                    }
-                    if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+                std::vector<int> step_toks;
+                if (!spec.step(eng, next_id, max_new - gen_cnt, temp, top_p, min_p, top_k, rng, step_toks, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    break;
                 }
+                bool stop = false;
+                for (size_t si = 0; si < step_toks.size(); ++si) {
+                    int tid = step_toks[si];
+                    if (si + 1 < step_toks.size()) {
+                        std::printf("TOK %d\n", tid);
+                        std::fflush(stdout);
+                        gen_cnt++;
+                        if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                    } else {
+                        next_id = tid;
+                    }
+                }
+                if (stop) break;
             }
+            eng.save_kv_checkpoint();
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
             std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
@@ -311,6 +269,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv;
+    std::vector<std::string> chat_images;
     std::string reasoning_effort = "max";
     std::string pp_csv = "512,2048";
     int gen_n = 4096;
@@ -372,6 +331,10 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--spec") opts.spec_mode = nx();
+        else if (a == "--spec-max") opts.spec_max_draft = std::max(0, std::min(5, std::atoi(nx().c_str())));
+        else if (a == "--vision") opts.enable_vision = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--image") chat_images.push_back(nx());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
@@ -486,25 +449,29 @@ int main(int argc, char** argv) {
                 double pp_tps = (double)pp_n / pp_s;
 
                 eng.reset_stats();
+                NcSpecSession spec(eng, opts);
+                spec.seed_prompt(cur_prompt, eng.config());
+                spec.seed_token(next_id);
+                std::mt19937_64 bench_rng(seed + (uint64_t)rep);
+                uint64_t spec_drafted = 0, spec_accepted = 0, spec_steps = 0;
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp) {
-                        std::vector<int> step_toks;
-                        if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
-                            return 1;
-                        }
-                        generated += (int)step_toks.size();
-                        next_id = step_toks.back();
-                    } else {
-                        if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
-                            std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
-                            return 1;
-                        }
-                        generated++;
+                    std::vector<int> step_toks;
+                    NcSpecStepInfo si{};
+                    if (!spec.step(eng, next_id, bench_tg - generated, 0.0f, 1.0f, 0.005f, 0,
+                                   bench_rng, step_toks, err, &si)) {
+                        std::fprintf(stderr, "BENCH ERROR (tg): %s\n", err.c_str());
+                        return 1;
                     }
+                    if (si.used_spec) {
+                        spec_steps++;
+                        spec_drafted += (uint64_t)si.drafted;
+                        spec_accepted += (uint64_t)si.accepted;
+                    }
+                    generated += (int)step_toks.size();
+                    next_id = step_toks.back();
                 }
                 auto tg1 = std::chrono::steady_clock::now();
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
@@ -513,28 +480,75 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+                const char* mode_lbl = "Base";
+                if (spec.active()) {
+                    if (spec.suffix_enabled() && spec.mtp_enabled()) mode_lbl = "Suffix+MTP";
+                    else if (spec.mtp_enabled()) mode_lbl = "MTP";
+                    else mode_lbl = "Suffix";
+                }
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
-                            opts.load_mtp ? "MTP" : "Base",
+                            mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
-    if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
-                     100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
-                     (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
-    }
+                if (spec_steps > 0) {
+                    std::fprintf(stderr, "[nc] Spec: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                                 (unsigned long long)spec_accepted, (unsigned long long)spec_drafted,
+                                 100.0 * (double)spec_accepted / std::max<double>(1.0, (double)spec_drafted),
+                                 (double)(spec_accepted + spec_steps) / (double)spec_steps);
+                }
                 std::fflush(stdout);
             }
         }
         return 0;
     }
 
-    // Build prompt token IDs
+    // Build prompt token IDs (+ optional multimodal image embeddings)
     std::vector<int> prompt_ids;
+    std::vector<uint64_t> prompt_hashes;
+    std::vector<NcEncodedImage> enc_images;
     if (!ids_csv.empty()) {
         prompt_ids = parse_csv_ints(ids_csv);
-    } else if (!chat_msg.empty()) {
-        prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
+    } else if (!chat_msg.empty() || !chat_images.empty()) {
+        std::vector<TekkenTokenizer::ChatMessage> msgs;
+        if (!system_msg.empty()) {
+            TekkenTokenizer::ChatMessage sm;
+            sm.role = "system";
+            sm.content = system_msg;
+            msgs.push_back(std::move(sm));
+        }
+        TekkenTokenizer::ChatMessage um;
+        um.role = "user";
+        um.content = chat_msg;
+        for (const auto& img_path : chat_images) {
+            if (!eng.placement().vision_loaded) {
+                std::fprintf(stderr, "ERROR: --image passed but vision encoder is not loaded (--vision 0 or text-only model)\n");
+                return 2;
+            }
+            NcVisionImage vimg;
+            if (!NcVisionEncoder::preprocess_image_file(img_path, eng.config(), vimg, err)) {
+                std::fprintf(stderr, "ERROR preprocessing image %s: %s\n", img_path.c_str(), err.c_str());
+                return 1;
+            }
+            NcEncodedImage eimg;
+            if (!eng.encode_image(vimg, eimg, err)) {
+                std::fprintf(stderr, "ERROR encoding image %s: %s\n", img_path.c_str(), err.c_str());
+                return 1;
+            }
+            TekkenTokenizer::ContentPart pt;
+            pt.is_image = true;
+            pt.image_tokens = eimg.token_ids;
+            pt.image_hash = eimg.content_hash;
+            um.parts.push_back(std::move(pt));
+            enc_images.push_back(std::move(eimg));
+        }
+        if (!um.parts.empty() && !chat_msg.empty()) {
+            TekkenTokenizer::ContentPart tp;
+            tp.is_image = false;
+            tp.text = chat_msg;
+            um.parts.push_back(std::move(tp));
+        }
+        msgs.push_back(std::move(um));
+        prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes);
     } else if (!prompt_txt.empty()) {
         prompt_ids.push_back(TekkenTokenizer::ID_BOS);
         auto e = tok.encode_plain(prompt_txt);
@@ -544,7 +558,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::fprintf(stderr, "[nc] Prompt tokens (%zu):", prompt_ids.size());
+    std::fprintf(stderr, "[nc] Prompt tokens (%zu%s):", prompt_ids.size(),
+                 enc_images.empty() ? "" : ", multimodal");
     for (size_t i = 0; i < std::min<size_t>(24, prompt_ids.size()); ++i) std::fprintf(stderr, " %d", prompt_ids[i]);
     if (prompt_ids.size() > 24) std::fprintf(stderr, " ...");
     std::fprintf(stderr, "\n");
@@ -552,11 +567,13 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(seed);
     std::vector<float> logits;
     int next_id = 0;
-    bool need_logits = (temp > 0.0f) || !opts.dump_taps_dir.empty();
+    const bool need_full_logits = !opts.dump_taps_dir.empty();
 
     auto t_pp0 = std::chrono::steady_clock::now();
-    if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,
-                            need_logits ? &logits : nullptr, &next_id, err)) {
+    if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_full_logits,
+                            need_full_logits ? &logits : nullptr, &next_id, err,
+                            {}, enc_images.empty() ? nullptr : &enc_images,
+                            prompt_hashes.empty() ? nullptr : prompt_hashes.data())) {
         std::fprintf(stderr, "ERROR in prefill: %s\n", err.c_str());
         return 1;
     }
@@ -579,9 +596,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Dumped parity taps + top-32 logits to %s\n", opts.dump_taps_dir.c_str());
     }
 
-    if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+    if (temp > 0.0f) {
+        if (need_full_logits) {
+            next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+        } else if (!eng.sample_last_logits_gpu(temp, top_p, min_p, top_k, rng, next_id, err)) {
+            std::fprintf(stderr, "ERROR in prefill sampling: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
+    NcSpecSession spec(eng, opts);
+    spec.seed_prompt(prompt_ids, eng.config());
+    spec.seed_token(next_id);
 
     eng.reset_stats();
+    uint64_t spec_drafted = 0, spec_accepted = 0, spec_steps = 0;
     auto t_tg0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
     std::vector<int> gen_ids;
@@ -594,31 +623,28 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if (opts.load_mtp && temp <= 0.0f) {
-            std::vector<int> step_toks;
-            if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
-                return 1;
-            }
-            for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
-                int tid = step_toks[si];
-                gen_ids.push_back(tid);
-                std::string sp = tok.decode_token(tid, false);
-                std::fwrite(sp.data(), 1, sp.size(), stdout);
-                std::fflush(stdout);
-                gen_cnt++;
-                if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
-            }
-            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
-            next_id = step_toks.back();
-        } else {
-            if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
-                return 1;
-            }
-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+        std::vector<int> step_toks;
+        NcSpecStepInfo si{};
+        if (!spec.step(eng, next_id, gen_n - gen_cnt, temp, top_p, min_p, top_k, rng, step_toks, err, &si)) {
+            std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
+            return 1;
         }
+        if (si.used_spec) {
+            spec_steps++;
+            spec_drafted += (uint64_t)si.drafted;
+            spec_accepted += (uint64_t)si.accepted;
+        }
+        for (size_t si_i = 0; si_i + 1 < step_toks.size() && gen_cnt < gen_n; ++si_i) {
+            int tid = step_toks[si_i];
+            gen_ids.push_back(tid);
+            std::string sp = tok.decode_token(tid, false);
+            std::fwrite(sp.data(), 1, sp.size(), stdout);
+            std::fflush(stdout);
+            gen_cnt++;
+            if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
+        }
+        if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
+        next_id = step_toks.back();
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
@@ -632,11 +658,11 @@ int main(int argc, char** argv) {
                  hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
-    if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
-                     (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
-                     100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
-                     (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
+    if (spec_steps > 0) {
+        std::fprintf(stderr, "[nc] Spec: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     (unsigned long long)spec_accepted, (unsigned long long)spec_drafted,
+                     100.0 * (double)spec_accepted / std::max<double>(1.0, (double)spec_drafted),
+                     (double)(spec_accepted + spec_steps) / (double)spec_steps);
     }
     return 0;
 }

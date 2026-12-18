@@ -30,6 +30,9 @@ struct TekkenTokenizer {
     static constexpr int ID_THINK_END = 35;    // [/THINK]
     static constexpr int ID_SETTINGS = 36;     // [MODEL_SETTINGS]
     static constexpr int ID_SETTINGS_END = 37; // [/MODEL_SETTINGS]
+    static constexpr int ID_IMG = 10;          // [IMG]
+    static constexpr int ID_IMG_BREAK = 12;    // [IMG_BREAK]
+    static constexpr int ID_IMG_END = 13;      // [IMG_END]
 
     std::vector<std::string> id_to_bytes;
     std::vector<bool> is_control;
@@ -432,16 +435,36 @@ struct TekkenTokenizer {
         return ids;
     }
 
+    struct ContentPart {
+        bool is_image = false;
+        std::string text;
+        std::vector<int> image_tokens;
+        uint64_t image_hash = 0;
+    };
+
     struct ChatMessage {
         std::string role;
         std::string content;
         std::string reasoning_content;
+        std::vector<ContentPart> parts; // optional ordered multimodal parts (overrides `content` when non-empty)
+        std::vector<int> exact_tokens;  // optional exact model-generated tokens for 100% lossless KV prefix reuse
     };
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
-                                              const std::string& reasoning_effort = "max") const {
+                                              const std::string& reasoning_effort = "max",
+                                              std::vector<uint64_t>* out_hashes = nullptr) const {
         std::vector<int> ids;
-        ids.push_back(ID_BOS);
+        if (out_hashes) out_hashes->clear();
+        auto push_tok = [&](int t, uint64_t h) {
+            ids.push_back(t);
+            if (out_hashes) out_hashes->push_back(h);
+        };
+        auto push_plain = [&](const std::string& txt) {
+            auto tids = encode_plain(txt);
+            for (int t : tids) push_tok(t, (uint64_t)(uint32_t)t);
+        };
+
+        push_tok(ID_BOS, (uint64_t)(uint32_t)ID_BOS);
         std::string sys_combined;
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") {
@@ -450,43 +473,58 @@ struct TekkenTokenizer {
             }
         }
         if (!sys_combined.empty()) {
-            ids.push_back(ID_SYS);
-            auto sids = encode_plain(sys_combined);
-            ids.insert(ids.end(), sids.begin(), sids.end());
-            ids.push_back(ID_SYS_END);
+            push_tok(ID_SYS, (uint64_t)(uint32_t)ID_SYS);
+            push_plain(sys_combined);
+            push_tok(ID_SYS_END, (uint64_t)(uint32_t)ID_SYS_END);
         }
         if (!reasoning_effort.empty() && reasoning_effort != "none") {
             std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
-            ids.push_back(ID_SETTINGS);
-            std::string js = "{\"reasoning_effort\": \"" + eff + "\"}";
-            auto jids = encode_plain(js);
-            ids.insert(ids.end(), jids.begin(), jids.end());
-            ids.push_back(ID_SETTINGS_END);
+            push_tok(ID_SETTINGS, (uint64_t)(uint32_t)ID_SETTINGS);
+            push_plain("{\"reasoning_effort\": \"" + eff + "\"}");
+            push_tok(ID_SETTINGS_END, (uint64_t)(uint32_t)ID_SETTINGS_END);
         }
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") continue;
             if (m.role == "assistant") {
-                if (!m.reasoning_content.empty()) {
-                    ids.push_back(ID_THINK);
-                    auto rids = encode_plain(m.reasoning_content);
-                    ids.insert(ids.end(), rids.begin(), rids.end());
-                    ids.push_back(ID_THINK_END);
+                if (!m.exact_tokens.empty()) {
+                    for (int t : m.exact_tokens) push_tok(t, (uint64_t)(uint32_t)t);
+                    if (m.exact_tokens.back() != ID_EOS) push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
+                } else {
+                    if (!m.reasoning_content.empty()) {
+                        push_tok(ID_THINK, (uint64_t)(uint32_t)ID_THINK);
+                        push_plain(m.reasoning_content);
+                        push_tok(ID_THINK_END, (uint64_t)(uint32_t)ID_THINK_END);
+                    }
+                    if (!m.content.empty()) {
+                        push_plain(m.content);
+                    }
+                    push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
                 }
-                if (!m.content.empty()) {
-                    auto aids = encode_plain(m.content);
-                    ids.insert(ids.end(), aids.begin(), aids.end());
-                }
-                ids.push_back(ID_EOS);
             } else {
-                ids.push_back(ID_INST);
-                auto uids = encode_plain(m.content);
-                ids.insert(ids.end(), uids.begin(), uids.end());
-                ids.push_back(ID_INST_END);
+                push_tok(ID_INST, (uint64_t)(uint32_t)ID_INST);
+                if (!m.parts.empty()) {
+                    for (const auto& pt : m.parts) {
+                        if (pt.is_image) {
+                            for (size_t idx = 0; idx < pt.image_tokens.size(); ++idx) {
+                                int t = pt.image_tokens[idx];
+                                uint64_t ih = (t == ID_IMG)
+                                    ? ((pt.image_hash ^ ((uint64_t)idx * 0x9e3779b97f4a7c15ULL)) | (1ULL << 63))
+                                    : (uint64_t)(uint32_t)t;
+                                push_tok(t, ih);
+                            }
+                        } else if (!pt.text.empty()) {
+                            push_plain(pt.text);
+                        }
+                    }
+                } else {
+                    push_plain(m.content);
+                }
+                push_tok(ID_INST_END, (uint64_t)(uint32_t)ID_INST_END);
             }
         }
         if (reasoning_effort == "none" && !messages.empty() && messages.back().role != "assistant") {
-            ids.push_back(ID_THINK);
-            ids.push_back(ID_THINK_END);
+            push_tok(ID_THINK, (uint64_t)(uint32_t)ID_THINK);
+            push_tok(ID_THINK_END, (uint64_t)(uint32_t)ID_THINK_END);
         }
         return ids;
     }

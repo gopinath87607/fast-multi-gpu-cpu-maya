@@ -99,6 +99,22 @@ struct NcConfig {
     int mtp_dsa_head_dim = 128;
     float mtp_dsa_norm_eps = 1e-6f;
 
+    // Vision encoder + patch_merge projector (Pixtral / Mistral 5 NemoChonk multimodal)
+    bool has_vision = false;
+    int vis_image_token_id = 10;
+    int vis_image_break_token_id = 12;
+    int vis_image_end_token_id = 13;
+    int vis_dim = 2048;
+    int vis_inter = 6144;
+    int vis_layers = 30;
+    int vis_heads = 16;
+    int vis_patch_size = 14;
+    int vis_merge_size = 2;
+    int vis_max_image_size = 1540;
+    float vis_rope_theta = 10000.0f;
+    bool vis_pre_mm_norm = true;
+    bool vis_gelu_tanh = true;
+
     // Hybrid pattern & derived 40 blocks
     std::string hybrid_layer_pattern;
     std::vector<BlockSpec> blocks;
@@ -235,7 +251,7 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         err = "cannot read params.json at " + params_json_path;
         return false;
     }
-    std::string dsa_obj, moe_obj, gdp_obj, resid_obj, mtp_obj;
+    std::string dsa_obj, moe_obj, gdp_obj, resid_obj, mtp_obj, vis_obj;
     bool ok = detail::walk_object(text, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
         double v = 0;
         bool b = false;
@@ -258,6 +274,7 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         if (k == "gdp" && cur.extract_raw_object(gdp_obj)) return true;
         if (k == "residual" && cur.extract_raw_object(resid_obj)) return true;
         if (k == "mtp" && cur.extract_raw_object(mtp_obj)) return true;
+        if (k == "vision_encoder" && cur.extract_raw_object(vis_obj)) return true;
         return false;
     });
     if (!ok) {
@@ -360,6 +377,26 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
                 return false;
             });
         }
+    }
+    if (!vis_obj.empty()) {
+        cfg.has_vision = true;
+        detail::walk_object(vis_obj, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
+            double v = 0; bool b = false;
+            if (k == "image_token_id" && cur.parse_number(v)) { cfg.vis_image_token_id = (int)v; return true; }
+            if (k == "image_break_token_id" && cur.parse_number(v)) { cfg.vis_image_break_token_id = (int)v; return true; }
+            if (k == "image_end_token_id" && cur.parse_number(v)) { cfg.vis_image_end_token_id = (int)v; return true; }
+            if (k == "hidden_size" && cur.parse_number(v)) { cfg.vis_dim = (int)v; return true; }
+            if (k == "intermediate_size" && cur.parse_number(v)) { cfg.vis_inter = (int)v; return true; }
+            if (k == "num_hidden_layers" && cur.parse_number(v)) { cfg.vis_layers = (int)v; return true; }
+            if (k == "num_attention_heads" && cur.parse_number(v)) { cfg.vis_heads = (int)v; return true; }
+            if (k == "patch_size" && cur.parse_number(v)) { cfg.vis_patch_size = (int)v; return true; }
+            if (k == "spatial_merge_size" && cur.parse_number(v)) { cfg.vis_merge_size = (int)v; return true; }
+            if (k == "max_image_size" && cur.parse_number(v)) { cfg.vis_max_image_size = (int)v; return true; }
+            if (k == "rope_theta" && cur.parse_number(v)) { cfg.vis_rope_theta = (float)v; return true; }
+            if (k == "add_pre_mm_projector_layer_norm" && cur.parse_bool(b)) { cfg.vis_pre_mm_norm = b; return true; }
+            if (k == "projector_gelu_tanh_approximate" && cur.parse_bool(b)) { cfg.vis_gelu_tanh = b; return true; }
+            return false;
+        });
     }
 
     std::vector<std::string> share_modes;

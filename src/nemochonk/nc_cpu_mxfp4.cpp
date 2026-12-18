@@ -503,10 +503,43 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, int numa_node) : numa_node_(numa_nod
 
     if (auto_thr) {
         if (numa_node_ >= 0 && !ordered_cpus.empty()) {
-            // Dedicated NUMA socket pool: keep all logical CPUs on this node (phys first, HT second),
-            // reserving 1 physical core during heavy prefill for wavefront CUDA dispatch.
-            num_threads_ = std::max(1, static_cast<int>(ordered_cpus.size()));
-            prefill_threads_ = (phys > 4 && phys <= num_threads_) ? (phys - 1) : std::min(num_threads_, phys);
+            // Reserve 1 physical core (plus its HT sibling) on each socket so CUDA host dispatch,
+            // HTTP request loops, and CUDA event handlers never contend with compute-bound workers.
+            const size_t n_phys = phys_cpus.size();
+            if (n_phys >= 4) {
+                std::vector<int> filt_phys, filt_ht;
+                const int reserved_phys = phys_cpus[0];
+                int reserved_ht = -1;
+                if (ordered_cpus.size() > n_phys) {
+                    // Find HT sibling matching reserved physical core's core_id if present
+                    char cpath[160];
+                    std::snprintf(cpath, sizeof(cpath), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", reserved_phys);
+                    if (FILE* fp = std::fopen(cpath, "r")) {
+                        int a = -1, b = -1;
+                        if (std::fscanf(fp, "%d,%d", &a, &b) == 2) {
+                            reserved_ht = (a == reserved_phys) ? b : a;
+                        }
+                        std::fclose(fp);
+                    }
+                }
+                for (int c : phys_cpus) {
+                    if (c != reserved_phys) filt_phys.push_back(c);
+                }
+                for (size_t i = n_phys; i < ordered_cpus.size(); ++i) {
+                    int c = ordered_cpus[i];
+                    if (c != reserved_ht && c != reserved_phys) filt_ht.push_back(c);
+                }
+                phys_cpus = std::move(filt_phys);
+                ordered_cpus = phys_cpus;
+                ordered_cpus.insert(ordered_cpus.end(), filt_ht.begin(), filt_ht.end());
+            }
+            const int avail_phys = std::max(1, static_cast<int>(phys_cpus.size()));
+            const char* env_ht = std::getenv("STRATA_NC_CPU_HT");
+            const bool allow_ht = (env_ht != nullptr && std::atoi(env_ht) != 0);
+            num_threads_ = allow_ht
+                ? std::max(1, static_cast<int>(ordered_cpus.size()))
+                : avail_phys;
+            prefill_threads_ = avail_phys;
         } else {
             num_threads_ = std::max(1, eff_hc > 4 ? eff_hc - 2 : eff_hc);
             const int pf_default = (phys > 4 && phys < eff_hc) ? (phys - 2) : phys;
@@ -609,32 +642,25 @@ void CpuMxfp4Pool::async_loop() {
     }
 #endif
     uint64_t seen = 0;
-    int idle_yields = 0;
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            for (int spin = 0; spin < 2000; ++spin) {
+            for (int spin = 0; spin < 128; ++spin) {
                 cur = async_epoch_.load(std::memory_order_acquire);
                 if (cur != seen || stop_.load(std::memory_order_acquire)) break;
                 cpu_relax();
             }
             if (cur == seen && !stop_.load(std::memory_order_acquire)) {
-                if (idle_yields < 4000) {
-                    ++idle_yields;
-                    std::this_thread::yield();
-                    continue;
-                }
                 std::unique_lock<std::mutex> lk(idle_mu_);
                 idle_sleepers_.fetch_add(1, std::memory_order_seq_cst);
                 idle_cv_.wait(lk, [&]() {
                     return stop_.load(std::memory_order_acquire) ||
-                           async_epoch_.load(std::memory_order_acquire) != seen;
+                           async_epoch_.load(std::memory_order_seq_cst) != seen;
                 });
                 idle_sleepers_.fetch_sub(1, std::memory_order_relaxed);
                 cur = async_epoch_.load(std::memory_order_acquire);
             }
         }
-        idle_yields = 0;
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
         run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
@@ -675,32 +701,28 @@ void CpuMxfp4Pool::wait_groups_async() {
 
 void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
-    int idle_yields = 0;
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            for (int spin = 0; spin < 2000; ++spin) {
+            // Brief spin only while transitioning between phases inside an active run_groups() call.
+            // When run_groups() completes (phase_ < 0), sleep immediately on idle_cv_ (zero idle CPU burn).
+            for (int spin = 0; spin < 1024; ++spin) {
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                if (phase_.load(std::memory_order_acquire) < 0) break;
                 cpu_relax();
             }
             if (cur == seen && !stop_.load(std::memory_order_acquire)) {
-                if (idle_yields < 4000) {
-                    ++idle_yields;
-                    std::this_thread::yield();
-                    continue;
-                }
                 std::unique_lock<std::mutex> lk(idle_mu_);
                 idle_sleepers_.fetch_add(1, std::memory_order_seq_cst);
                 idle_cv_.wait(lk, [&]() {
                     return stop_.load(std::memory_order_acquire) ||
-                           epoch_.load(std::memory_order_acquire) != seen;
+                           epoch_.load(std::memory_order_seq_cst) != seen;
                 });
                 idle_sleepers_.fetch_sub(1, std::memory_order_relaxed);
                 cur = epoch_.load(std::memory_order_acquire);
             }
         }
-        idle_yields = 0;
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
         if (tid >= prefill_threads_ && ht_want_sleep_.load(std::memory_order_acquire)) {
@@ -842,7 +864,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
         }
     } else {
-        constexpr int TILE = 32;
+        const int TILE = (n_groups <= 2) ? 16 : 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
@@ -1012,9 +1034,10 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
     tls_touched_.assign(static_cast<size_t>(num_threads_), 0);
 
-    // Dual-socket HT cores shine at latency-hidden bandwidth for decode (small batches), while
-    // parking HT sibling threads in kernel sleep during prefill eliminates FMA/cache thrashing (~1.8x faster!).
-    const bool need_ht = (total_toks < 32) || (prefill_threads_ >= num_threads_);
+    // Keep HT sibling threads parked in kernel sleep unless explicitly enabled with STRATA_NC_CPU_HT=1:
+    // physical cores alone saturate DDR4 bandwidth without L1/FMA thrashing or starving CUDA dispatch.
+    static const bool env_ht = (std::getenv("STRATA_NC_CPU_HT") != nullptr && std::atoi(std::getenv("STRATA_NC_CPU_HT")) != 0);
+    const bool need_ht = (env_ht && total_toks < 32) || (prefill_threads_ >= num_threads_);
     const int active = need_ht ? num_threads_ : prefill_threads_;
     const int n_ht = num_threads_ - prefill_threads_;
 
@@ -1040,7 +1063,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     auto run_phase = [&](int ph) {
         const int expected_workers = (ht_awake_ ? num_threads_ : prefill_threads_) - 1;
-        phase_.store(ph, std::memory_order_relaxed);
+        phase_.store(ph, std::memory_order_release);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
         if (expected_workers > 0) {
@@ -1069,6 +1092,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     }
     run_phase(1);
+    phase_.store(-1, std::memory_order_release);
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     float* __restrict__ oa = out_accum;

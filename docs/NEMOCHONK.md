@@ -53,8 +53,9 @@ Additional platform and topology compatibility:
 | DeepSeek Sparse Attention (DSA) | 16 Q / 1 KV (MQA, NoPE, `d=256`), 4 indexer heads, top-2048 | 32 Q / 1 KV (MQA, NoPE, `d=256`), 8 indexer heads, top-2048 | Fused 5-in-1 stacked input projection, 128-bit vectorized Lightning Indexer, 256-thread parallel 11-bit radix top-2048 (supports 256K+ context cleanly), 16-warp Shared-KV MQA decode + Split-KV prefill |
 | Latent Shortcut MoE | 512 experts, top-10, `latent=768`, `inter=4096`, `scale=3.16`, bias in `score` space | 512 experts, top-10, `latent=1536`, `inter=7168`, bias in `logit` space | 256-thread parallel `NORMALIZED_SIGMOID` top-10 router, exact `ClampedReLU2(16.0)`, 0B-smem `uint4` MXFP4 and 8-warp smem-grouped DP4A K-quant (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`) GPU kernels, async pinned-ring `copy_stream` LRU (6 experts/prefill chunk), zero-syscall persistent CPU overlap pool |
 | Dense Linear Precision | Native BF16 or quantized GGUF (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`/`F16`) kept quantized in VRAM | Native BF16 or FP8-E4M3 block-32 UE8M0 | Unified `NcLinearWeight`: `M<=6` DP4A / `uint4` decode GEMV + Tensor Core prefill GEMM |
-| MTP Speculative Decoding | Depth 1..5 (`d=2` optimal), 1 MoE+DSA draft layer | Depth 1..5 | Native safetensors MTP OR external `--mtp-dir` lossless MTP for GGUF checkpoints (bit-exact greedy verification) |
-| Tokenizer & Serving | Tekken v15 (262,144 vocab) | Tekken v15 (262,144 vocab) | Native `tekken.json` AND embedded GGUF metadata tokenizer; Strata `--serve` line protocol (`terminal/serve/nemochonk_kind.py`) + built-in OpenAI HTTP+SSE `--port` server |
+| MTP & Lossless Speculative Decoding | Depth 1..5 (`--spec auto\|suffix\|mtp\|none`, `--spec-max 1..5`) | Depth 1..5 | Unified greedy + **100%-lossless Leviathan stochastic verification** (`temp >= 0`, including `1.0`) combining zero-VRAM `SuffixDrafter` + `DraftPolicy` AND native `--mtp` (`--mtp-dir` for GGUF), with `M <= 6` zero-scratch FP8/MXFP4/K-quant verification |
+| Native Multimodal Vision | 30 ViT layers (`dim=2048, inter=6144, heads=16, patch=14, merge=2, max=1540`) | Supported dynamically from config | Host-RAM streaming ViT (~3.1 GiB RAM, **0 persistent VRAM** via temporary borrow), `stb_image` + Keys bicubic (`a=-0.75`), 2D interleaved axial RoPE + tiled FlashAttention + 2x2 PatchMerger + `gelu_tanh` adapter (`--image` CLI & OpenAI `image_url`/Anthropic `image`), image content-hash KV tagging & LRU cache |
+| Tokenizer & Serving | Tekken v15 (262,144 vocab) | Tekken v15 (262,144 vocab) | Native `tekken.json` AND embedded GGUF metadata tokenizer; Strata `--serve` line protocol (`terminal/serve/nemochonk_kind.py`) + built-in OpenAI HTTP+SSE `--port` server with live LCP + host GDP KV prefix reuse & `NcAssistantTokenCache` |
 
 ---
 
@@ -117,7 +118,7 @@ In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://12
 
 ## Verification & Quality Gates
 
-- **Unit tests (`nc_unit_test`)**: 20/20 PASS across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 5 GGUF K-quant formats (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`, `cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), and Peer Direct Signal (`GPU1 -> GPU0`, `cos=0.9999999`).
+- **Unit tests (`nc_unit_test`)**: ALL PASS across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32 (`M=1/5/6/8` including `scratch=nullptr` zero-scratch `M=5/6`, `cos=1.0000000`), Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 5 GGUF K-quant formats (`Q4_K`/`Q6_K`/`Q5_K`/`Q3_K`/`Q8_0`, `cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), Peer Direct Signal (`GPU1 -> GPU0`, `cos=0.9999999`), GPU sparse 262k candidate sampler (`0.00e+00` prob diff + overflow detection), 100%-lossless Leviathan verify (`TV<=0.00592` over 40k draws for Suffix & stochastic MTP), `SuffixDrafter + DraftPolicy`, and Keys bicubic vision preprocessing + bit-63 KV image hashes.
 - **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> 7/7 PASS.
 - **FP32 NumPy parity**: `block_00..04` real-weight taps verified at `cos = 0.9999943 - 0.9999951`.
 - **Bit-exact greedy parity**: `diff -u` verified **0 diff** between `1x GPU` vs `2x GPU Peer-Direct` (64 tokens), `BF16 Base` vs `BF16 MTP` (80 tokens), and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (64 tokens).
@@ -154,8 +155,10 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 - **Lend & Borrow 4-phase Union Workspace (`nc_borrow.hpp`)**: Aliases non-overlapping Phase 1 (GDP), Phase 2 (DSA + Indexer), Phase 3 (Dense), and Phase 4 (MoE) scratch into a single union arena (`~0.97–1.00 GiB/GPU` borrowed from slot-major MoE tail only during multi-token prefill), restoring hot tail experts sorted descending by `expert_hits` (`borrow_end_all()`) and holding **`8,459/14,336` (`59.0%`)** experts resident in VRAM for decode at `1M` context (`--ctx 1048576`).
 - **TensorCore MXFP4 + BF16-TC DSA Indexer (`nc_kernels.cu`)**: `M_tile=64` WMMA MXFP4 prefill (`cos=1.0000000`), `M_Q=32` BF16 WMMA Lightning Indexer + batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`, zero spills), 128-thread parallel softmax in `k_mqa_attn_mqa16_fp8_tc`, and `N>=2048` 4-row FP8 decode GEMV (`k_fp8_block32_gemv_m1_4r`).
 - **Heterogeneous 4-GPU Auto-Balancer (`{10, 9, 10, 11}`)**: Balances 40 blocks cleanly across mixed 8 GB + 12 GB cards (accounting for DSA KV cache + `output.weight` on GPU 3 and synchronizing `ev_mixer_done` before `copy_stream` prefill expert staging).
-- **Per-NUMA-Node RAM Split & Thread Pools (`nc_engine.cu`, `nc_cpu_mxfp4.cpp`)**: Binds each MoE layer's `HostArena` (`MPOL_BIND` with 85% node-avail headroom guard) and per-GPU `cudaMallocHost` staging buffers (`ScopedNumaBind`) to each GPU's local PCIe NUMA node (`CUDA 0, 2 -> node 0`; `CUDA 1, 3 -> node 1`), paired with 1-to-1 core-pinned `CpuMxfp4Pool` per-socket worker pools (`node0=22.31 GiB/28t`, `node1=22.31 GiB/28t`, `pf=13` physical cores per socket during heavy prefill, `28` local threads for latency-hidden decode) and NUMA-pinned wavefront stage threads (`VmSwap: 0 kB`, `numastat`: `26.56 GB / 23.73 GB`).
-- **Unlimited Max Thinking & Built-In Monitor**: `nc_main.cpp`, `nc_http_server.hpp`, `nc_tekken.hpp`, `serve/web/state.js`, and `serve/web/settings.js` default to `--reasoning max`, `temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `--mtp 0`, and `default_max_tokens=0` (unlimited thinking/output up to context), with CV idle thread parking and live NVML + `borrow` telemetry on `/health` and `/metrics`.
+- **Per-NUMA-Node RAM Split & Zero-Spin CPU Pools (`nc_engine.cu`, `nc_cpu_mxfp4.cpp`)**: Binds each MoE layer's `HostArena` (`MPOL_BIND` with 85% node-avail headroom guard) and per-GPU `cudaMallocHost` staging buffers (`ScopedNumaBind`) to each GPU's local PCIe NUMA node (`CUDA 0, 2 -> node 0`; `CUDA 1, 3 -> node 1`), paired with core-pinned `CpuMxfp4Pool` per-socket pools (`node0=22.31 GiB/13t`, `node1=22.31 GiB/13t`, reserving Core 0 (`CPU 0,28` & `CPU 14,42`) for CUDA dispatch + HTTP and parking HT siblings cleanly by default (`STRATA_NC_CPU_HT=1` to opt in)). Removing the 8M-iteration spin + `sched_yield()` burn dropped host CPU usage from `95.7% usr + 4.3% sys` (`0%` idle) to **`0.13%` usr (`99.80%` idle)** idle and **`4.3%–8.4%` usr (`91.3%–95.5%` idle)** during live multi-GPU decode (`VmSwap: 0 kB`).
+- **GPU Sparse Logit Extraction & 100%-Lossless Speculative Decoding (`nc_kernels.cu`, `nc_sampler.hpp`, `nc_spec.hpp`)**: `nc_extract_candidates_f32` extracts exact `min_p` candidates on GPU (`0.00e+00` prob diff across 262k vocab, zero 1 MB D2H copy). `NcSpecSession` unifies zero-VRAM `SuffixDrafter`+`DraftPolicy` (`--spec auto|suffix`, `~62 MB/GPU`) and optional `--mtp 1` (`+0.72 GiB` on GPU 3 at `1M` ctx with `M <= 6` zero-scratch `k_fp8_block32_gemv_vec` and `borrow_deq`), performing exact greedy (`0` diff) and Leviathan rejection sampling across all temperatures (`temp=1.0`, `top_p=1.0`, `min_p=0.005`): **`46.50 tok/s` (`93.6%` accept)** greedy and **`49.17 tok/s` (`59.29 tok/s` peak, `68.9%` accept)** at `temp=1.0` with `--mtp 0 --spec auto`; **`40.76 tok/s` (`80.0%` accept, `2.60 tok/step`)** vs `35.56 tok/s` baseline on cold 80-token warmup with `--mtp 1 --spec auto` at `1M` ctx.
+- **Native Multimodal Vision & Prefix KV Cache (`nc_vision.cu`, `nc_http_server.hpp`, `nc_tekken.hpp`)**: Streams the 30-layer BF16 ViT (`3.1 GiB` host RAM, **0 persistent VRAM** via temporary borrow) with OpenCV Keys bicubic resize, 2D interleaved RoPE, and 2x2 PatchMerger (`--image` CLI and OpenAI `image_url`/`input_image`/Anthropic `image`). Multi-turn KV prefix reuse (`prepare_kv_prefix` live LCP + `~26.6 MB` host GDP checkpoints + `NcAssistantTokenCache` + bit-63 image hash tags + `dsa_resident_hashes`) reports `cached_tokens`, `cache_n`, `prompt_reused`, and `reused`, verified across continuation (`439/476` & `247/256` multimodal tokens reused) and branch-restore turns (`439/453` restored).
+- **Unlimited Max Thinking & Built-In Monitor**: `nc_main.cpp`, `nc_http_server.hpp`, `nc_tekken.hpp`, `serve/web/state.js`, and `serve/web/settings.js` default to `--reasoning max`, `temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `--mtp 0 --spec auto`, `--vision 1`, and `default_max_tokens=0` (unlimited thinking/output up to context), with live NVML + `borrow` + speculation + KV reuse telemetry on `/health` and `/metrics`.
 
 ### Verified `1M` Context Benchmarks (`--ctx 1048576 --kv-fp8 1 --dense-fp8 1 --borrow 1 --chunk 4096 --promote 4 --mtp 0`)
 
@@ -165,6 +168,9 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 | Medium Context (`10K + 3K`) | 10,000 | 3,000 | **1,403.04 tok/s** | **42.05 tok/s** | 95.5% | `VmSwap: 0 kB`, `25.3 / 25.0 GB` |
 | Long Prompt (`64K`) | 65,536 | 16 | **2,999.80 tok/s** | 32.51 tok/s | 82.3% | `borrow=0.97–1.00 GiB/GPU` |
 | Stress Test (`300K + 10K`) | 300,000 | 10,000 | **3,342.49 tok/s** | **43.76 tok/s** | **98.7%** | `VmSwap: 0 kB`, `26.6 / 23.7 GB` |
+| Lossless Suffix (`temp=1.0`, continuation `439/476` cached) | 476 (`37` new) | 350 | 89.54 tok/s (tail) | **49.17 tok/s** (`59.29` peak, `68.9%` accept) | **94.0%** | `4.3–8.4%` CPU usr (`91–95%` idle) |
+| Lossless `Suffix+MTP` (`1M` ctx, cold `80`-tok vs `35.56` base) | 21 | 80 | 24.58 tok/s | **40.76 tok/s** (`80.0%` accept, `2.60 tok/step`) | 79.3% | `46.22 GiB` (`+0.72 GiB` GPU 3) |
+| Multimodal PNG Vision (`420x280`, 160 vis tok) | 205 | 42 | 278.38 tok/s | 31.38 tok/s | 92.4% | `0 B` persistent VRAM |
 
 > [!TIP]
 > `nvidia-smi dmon -s pu` power during `300K + 10K` active prefill / peak:
@@ -173,14 +179,14 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 > - **RTX 5060 (`nv-smi 2`, 145W TDP):** `100W` peak (`69.0%` TDP), `84.0W` prefill avg, `100%` peak SM
 > - **RTX 3060 (`nv-smi 3`, 145W TDP):** `144W` peak (**99.3%** TDP), `138.5W` prefill avg (**95.5%**), `100%` peak SM
 
-Recommended launch command (with integrated Strata Web UI + live NVML Monitor on `:8080`):
+Recommended launch command (with integrated Strata Web UI + live NVML Monitor + Vision + Lossless Suffix + KV Prefix Reuse on `:8080`):
 
 ```sh
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
   --model "/path/to/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
-  --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 \
+  --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 --spec auto --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```

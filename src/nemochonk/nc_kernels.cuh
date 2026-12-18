@@ -337,6 +337,11 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 
+// Fast GPU batched top-candidate extractor for lossless sampling / speculative verification
+void nc_extract_candidates_f32(const float* logits, int rows, int V, float cut_delta, int max_cands,
+                               int32_t* d_out_ids, float* d_out_vals, int32_t* d_out_cnt, float* d_out_max_l,
+                               cudaStream_t stream);
+
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
