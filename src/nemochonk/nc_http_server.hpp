@@ -91,6 +91,7 @@ class NcNvmlMonitor {
     using nvmlDevice_t = void*;
     void* lib_ = nullptr;
     bool ready_ = false;
+    mutable std::mutex nvml_mu_;
     std::vector<nvmlDevice_t> devs_;
     std::vector<std::string> names_;
     int (*pInit_)() = nullptr;
@@ -143,6 +144,7 @@ public:
         return out;
     }
     std::vector<NcNvmlGpuRead> sample() const {
+        std::lock_guard<std::mutex> lk(nvml_mu_);
         std::vector<NcNvmlGpuRead> out(devs_.size());
         if (!ready_) return out;
         for (size_t i = 0; i < devs_.size(); ++i) {
@@ -658,11 +660,14 @@ struct NcServerMetrics {
     int active = 0;
     int queued = 0;
     int live_prompt_tokens = 0;
+    int live_prompt_read = 0;
     int live_generated = 0;
     int live_max_tokens = 0;
     double live_elapsed_s = 0.0;
     double live_tok_s = 0.0;
     double live_prefill_tok_s = 0.0;
+    bool prefill_sampled_this_req = false;
+    double pending_prefill_hist = 0.0;
     double live_vram_hit = 0.0;
     uint64_t live_draft_acc = 0;
     uint64_t live_draft_off = 0;
@@ -679,6 +684,16 @@ struct NcServerMetrics {
     std::deque<HttpReqRecord> recent;
     std::deque<double> hist_tok_s;
     std::deque<double> hist_prefill_tok_s;
+    std::deque<double> hist_gpu_util;
+    std::deque<double> hist_gpu_power;
+    std::deque<double> hist_gpu_temp;
+    std::deque<double> hist_gpu_mem_used;
+    std::deque<double> hist_ram_used;
+
+    static void push_hist(std::deque<double>& q, double v) {
+        q.push_back(v);
+        if (q.size() > 60) q.pop_front();
+    }
 
     static double now_epoch_s() {
         return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -787,6 +802,52 @@ inline int run_openai_http_server(NcEngine& eng,
     }();
     const double total_ram_gb = pl.expert_ram_gib;
 
+    std::atomic<bool> stop_sampler{false};
+    std::thread sampler([&]() {
+        while (!stop_sampler.load(std::memory_order_acquire)) {
+            for (int s = 0; s < 10 && !stop_sampler.load(std::memory_order_acquire); ++s) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (stop_sampler.load(std::memory_order_acquire)) break;
+            double sum_u = 0.0, sum_p = 0.0;
+            int max_t = 0, n_v = 0;
+            uint64_t sum_mu = 0;
+#ifndef _WIN32
+            auto gr = nvml.sample();
+            for (const auto& r : gr) {
+                if (!r.valid) continue;
+                ++n_v;
+                sum_u += (double)r.util;
+                sum_p += r.power;
+                max_t = std::max(max_t, r.temp);
+                sum_mu += r.mem_used;
+            }
+#endif
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            const double tps = (metrics.live_state == "generating") ? metrics.live_tok_s : 0.0;
+            double pps = 0.0;
+            if (metrics.live_state == "reading" && metrics.live_prefill_tok_s > 0.0) {
+                pps = metrics.live_prefill_tok_s;
+                metrics.prefill_sampled_this_req = true;
+            } else if (metrics.pending_prefill_hist > 0.0) {
+                pps = metrics.pending_prefill_hist;
+                metrics.pending_prefill_hist = 0.0;
+            }
+            http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, tps);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, pps);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_util, n_v > 0 ? (sum_u / (double)n_v) : 0.0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_power, sum_p);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_temp, (double)max_t);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_mem_used, (double)sum_mu);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_ram_used, total_ram_gb * (1024.0 * 1024.0 * 1024.0));
+        }
+    });
+    struct SamplerGuard {
+        std::atomic<bool>& st;
+        std::thread& th;
+        ~SamplerGuard() { st.store(true, std::memory_order_release); if (th.joinable()) th.join(); }
+    } sampler_guard{stop_sampler, sampler};
+
     auto handle_client = [&](nc_sock_t cli) {
         HttpRequest req;
         if (!read_http_request(cli, req)) {
@@ -887,11 +948,14 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"queued\":" << metrics.queued
                 << ",\"writing\":" << (metrics.live_state == "generating" ? 1 : 0)
                 << ",\"prompt_tokens\":" << metrics.live_prompt_tokens
+                << ",\"prompt_read\":" << (metrics.live_state == "reading" ? std::to_string(metrics.live_prompt_read) : std::string("null"))
+                << ",\"prompt_total\":" << (metrics.live_state == "reading" ? std::to_string(metrics.live_prompt_tokens) : std::string("null"))
+                << ",\"prompt_reused\":" << (metrics.live_state != "idle" ? "0" : "null")
                 << ",\"generated\":" << metrics.live_generated
                 << ",\"max_tokens\":" << metrics.live_max_tokens
                 << ",\"elapsed_s\":" << metrics.live_elapsed_s
-                << ",\"tok_s\":" << metrics.live_tok_s
-                << ",\"prefill_tok_s_mean\":" << metrics.live_prefill_tok_s << "}"
+                << ",\"tok_s\":" << (metrics.live_state == "generating" ? std::to_string(metrics.live_tok_s) : std::string("null"))
+                << ",\"prefill_tok_s_mean\":" << ((metrics.live_state != "idle" && metrics.live_prefill_tok_s > 0.0) ? std::to_string(metrics.live_prefill_tok_s) : std::string("null")) << "}"
                 << ",\"tiers\":{\"now\":{\"time\":" << (metrics.live_tier_time > 0.0 ? metrics.live_tier_time : now_s)
                 << ",\"vram_used\":" << (pl.total_vram_experts + pl.total_peer_experts)
                 << ",\"ram_used\":" << std::max(0, pl.total_moe_experts - pl.total_vram_experts - pl.total_peer_experts)
@@ -995,17 +1059,27 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"tokens\":" << metrics.peak_decode_tokens
                     << ",\"time\":" << metrics.peak_decode_time << "}";
             }
+            auto emit_arr = [&](const char* key, const std::deque<double>& q) {
+                oss << ",\"" << key << "\":[";
+                for (size_t i = 0; i < q.size(); ++i) {
+                    if (i) oss << ',';
+                    oss << q[i];
+                }
+                oss << "]";
+            };
             oss << "},\"history\":{\"tok_s\":[";
             for (size_t i = 0; i < metrics.hist_tok_s.size(); ++i) {
                 if (i) oss << ',';
                 oss << metrics.hist_tok_s[i];
             }
-            oss << "],\"prefill_tok_s_mean\":[";
-            for (size_t i = 0; i < metrics.hist_prefill_tok_s.size(); ++i) {
-                if (i) oss << ',';
-                oss << metrics.hist_prefill_tok_s[i];
-            }
-            oss << "]},\"requests\":[";
+            oss << "]";
+            emit_arr("prefill_tok_s_mean", metrics.hist_prefill_tok_s);
+            emit_arr("gpu_util", metrics.hist_gpu_util);
+            emit_arr("gpu_power", metrics.hist_gpu_power);
+            emit_arr("gpu_temp", metrics.hist_gpu_temp);
+            emit_arr("gpu_mem_used", metrics.hist_gpu_mem_used);
+            emit_arr("ram_used", metrics.hist_ram_used);
+            oss << "},\"requests\":[";
             size_t rcnt = 0;
             for (auto it = metrics.recent.rbegin(); it != metrics.recent.rend(); ++it) {
                 if (rcnt++) oss << ',';
@@ -1208,10 +1282,14 @@ inline int run_openai_http_server(NcEngine& eng,
             metrics.active = 1;
             metrics.live_state = "reading";
             metrics.live_prompt_tokens = (int)prompt_ids.size();
+            metrics.live_prompt_read = 0;
             metrics.live_generated = 0;
             metrics.live_max_tokens = max_tokens;
             metrics.live_elapsed_s = 0.0;
             metrics.live_tok_s = 0.0;
+            metrics.live_prefill_tok_s = 0.0;
+            metrics.prefill_sampled_this_req = false;
+            metrics.pending_prefill_hist = 0.0;
         }
 
         eng.reset_state();
@@ -1220,8 +1298,15 @@ inline int run_openai_http_server(NcEngine& eng,
         int next_id = 0;
         std::string err;
         auto t_pp0 = std::chrono::steady_clock::now();
+        auto on_pp_progress = [&](int read_tok, int /*tot_tok*/, double el_ms) {
+            double cur_pp = (el_ms > 0.5) ? (1000.0 * (double)read_tok / el_ms) : 0.0;
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            metrics.live_prompt_read = read_tok;
+            metrics.live_elapsed_s = el_ms / 1000.0;
+            if (cur_pp > 0.0) metrics.live_prefill_tok_s = cur_pp;
+        };
         if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), temp > 0.0f,
-                                temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                                temp > 0.0f ? &logits : nullptr, &next_id, err, on_pp_progress)) {
             {
                 std::lock_guard<std::mutex> lk(metrics.mu);
                 metrics.active = 0;
@@ -1238,9 +1323,18 @@ inline int run_openai_http_server(NcEngine& eng,
         {
             std::lock_guard<std::mutex> lk(metrics.mu);
             metrics.live_state = "generating";
+            metrics.live_prompt_read = (int)prompt_ids.size();
             metrics.live_prefill_tok_s = pp_tps_now;
-            metrics.hist_prefill_tok_s.push_back(pp_tps_now);
-            if (metrics.hist_prefill_tok_s.size() > 60) metrics.hist_prefill_tok_s.pop_front();
+            if (!metrics.prefill_sampled_this_req) {
+                metrics.pending_prefill_hist = pp_tps_now;
+                if (metrics.hist_prefill_tok_s.size() < 2) {
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, 0.0);
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, pp_tps_now);
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
+                    metrics.pending_prefill_hist = 0.0;
+                }
+            }
         }
         std::mt19937_64 rng(seed);
         if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
@@ -1313,7 +1407,14 @@ inline int run_openai_http_server(NcEngine& eng,
                 std::lock_guard<std::mutex> lk(metrics.mu);
                 metrics.live_generated = gen_cnt;
                 metrics.live_elapsed_s = el;
-                if (cur_tps > 0.0) metrics.live_tok_s = cur_tps;
+                if (cur_tps > 0.0) {
+                    metrics.live_tok_s = cur_tps;
+                    if (gen_cnt >= 32 && cur_tps > metrics.peak_decode_tok_s) {
+                        metrics.peak_decode_tok_s = cur_tps;
+                        metrics.peak_decode_tokens = gen_cnt;
+                        metrics.peak_decode_time = http_detail::NcServerMetrics::now_epoch_s();
+                    }
+                }
                 metrics.live_vram_hit = cur_hit;
                 metrics.live_draft_acc = lst.mtp_accepted;
                 metrics.live_draft_off = lst.mtp_drafted;
@@ -1404,8 +1505,10 @@ inline int run_openai_http_server(NcEngine& eng,
             metrics.total_prompt_ms += pp_ms;
             metrics.total_decode_ms += tg_ms;
             if (tg_tps > 0.0) {
-                metrics.hist_tok_s.push_back(tg_tps);
-                if (metrics.hist_tok_s.size() > 60) metrics.hist_tok_s.pop_front();
+                if (metrics.hist_tok_s.size() < 2) {
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, tg_tps);
+                    http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, 0.0);
+                }
                 if (gen_cnt >= 32 && tg_tps > metrics.peak_decode_tok_s) {
                     metrics.peak_decode_tok_s = tg_tps;
                     metrics.peak_decode_tokens = gen_cnt;

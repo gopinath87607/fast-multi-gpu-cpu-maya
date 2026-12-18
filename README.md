@@ -8,18 +8,11 @@
 [![NUMA Dual-Socket](https://img.shields.io/badge/NUMA-Dual--Socket_Bind-0891B2?style=for-the-badge)](#run)
 [![License: MIT](https://img.shields.io/badge/License-MIT-D97706?style=for-the-badge)](LICENSE)
 
-Standalone, fast **multi-GPU + CPU** inference engine for **DeepSeek-V4.1-Flash** (formerly `Strata-DeepSeek`) & **Mistral 5 NemoChonk** —
-built on [Project Maya](https://github.com/mw00/project-maya) and [Strata](https://github.com/Niko1221/Strata),
-carrying all of our cooperative multi-GPU + CPU decode streaming, NUMA balancing, AVX-2 EXL3 folding, and
-long-context work **merged in one ready-to-build repository** without waiting on upstream PR reviews.
+Independent, high-throughput **heterogeneous multi-GPU + dual-socket CPU** inference engine for **DeepSeek-V4.1-Flash** and **Mistral 5 NemoChonk (`95B` / `422B`)**, engineered to maximize prefill speed, decode stability, and `VmSwap: 0 kB` RAM residency on mixed consumer GPUs and multi-NUMA Xeon servers.
 
-It runs **EXL3** packs (`1.60bpw`, `2.25bpw`, `2.9bpw`, `3.5bpw` …) and **GGUF** packs (`IQ2_XS`, `IQ3_XXS`,
-`MXFP4`, K-quants, BF16, Q8_0 …) across **mixed NVIDIA GPUs + dual-socket CPUs** up to the model's full
-**1,048,576-token** context, with **DSpark** speculative decoding, **Engram** n-gram tables, vision input,
-and an OpenAI-/Anthropic-compatible HTTP server with a live Monitor dashboard.
+It runs **EXL3** packs (`1.60bpw`, `2.25bpw`, `2.9bpw`, `3.5bpw` …), native **MXFP4 / FP8**, and **GGUF** packs (`IQ2_XS`, `IQ3_XXS`, K-quants, BF16, Q8_0 …) across **mixed NVIDIA GPUs + dual-socket CPUs** up to the model's full **1,048,576-token (`1M`)** context, with **DSpark** speculative decoding, **Engram** n-gram tables, vision input, unlimited max thinking, and an OpenAI-/Anthropic-compatible HTTP server with live Monitor telemetry.
 
-MIT licensed. Copyright © 2026 Gopi (`gopinath87607`), Peasant Smith / Project Maya, and Niko1221 / Strata —
-see [Credits & License](#credits--license).
+MIT licensed. Copyright © 2026 Gopi (`gopinath87607`) — see [Credits, Attribution & License](#credits-attribution--license).
 
 ---
 
@@ -79,6 +72,21 @@ flowchart LR
     style P0 fill:#0e7490,stroke:#22d3ee,color:#ffffff
     style P1 fill:#7c2d12,stroke:#fb923c,color:#ffffff
 ```
+
+---
+
+## Advantages Over Standard Project Maya & Strata
+
+This repository focuses on pushing **mixed consumer GPUs** (e.g., `RTX 3060 12 GB Gen3 x16 + RTX 5060 8 GB Gen3 x8`) and **dual-socket AVX-2 CPU servers** beyond standard single-topology baselines:
+
+| Capability | Advantage in `fast-multi-gpu-cpu-maya` | Verified Impact |
+| --- | --- | --- |
+| **Cooperative Mixed-GPU + CPU EXL3 Streaming** | Lock-free owner + peer GPU EXL3 streaming (`DS4_EXL3_STREAM=1\|2`), Copy-Engine DMA (`CE=1`), and `%globaltimer` EMA auto-scheduling (`AUTO=1`) | **3–8× lower peer wait** (`0.046–0.176 ms/job`) |
+| **Asymmetric Prefill & YOCO Rebalancing** | YOCO Pass 1 rebalancing, per-GPU staging rings/slabs (`DS4_RING_MB`, `DS4_ATTN_SLAB_MB`, `DS4_W16_MB`), coalesced H2D DMA (`DS4_STREAM_COALESCE`), and `cublasGemmEx` fat-batch fallback (`DS4_X3_FAT_ROWS=64`) | **+29.8%–31.0%** (`1.60bpw` to **`1,777.9 tok/s`**), **`1,288.9 tok/s`** (`2.9bpw`) |
+| **AVX-2 `half_span` Fold & Broadwell `W16` Kernel** | Port-5 bit-exact AVX-2 fold + `W16`-buffered FMA without requiring AVX-512 hardware | **-20% to -24%** EXL3 CPU decode latency |
+| **1M NemoChonk TensorCore & Lend & Borrow (`strata-nemochonk`)** | `M_tile=64` MXFP4 WMMA prefill, `M_Q=32` BF16-TC DSA Lightning Indexer + batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`), 4-phase union borrow (`~0.97–1.00 GiB/GPU`) with hot-slot restore (`59.0%` VRAM pool) | **`3,342.49 tok/s`** (`300K` PF), **`43.76 tok/s`** (`300K–310K` dec @ `98.7%` hit) |
+| **True Per-NUMA-Node RAM & 1-to-1 Socket Thread Pools** | `MPOL_BIND` per PCIe NUMA node with 85% headroom budgeting, `ScopedNumaBind` DMA buffers, and socket-pinned `CpuMxfp4Pool` workers (avoiding QPI cross-socket bouncing) | Balanced **`22.31 + 22.31 GiB / 28 + 28t`**, **`VmSwap: 0 kB`** |
+| **Unlimited Max Thinking & Live Monitor Prefill Telemetry** | `reasoning_effort=max`, unlimited `thinking_budget=0` / `default_max_tokens=0`, plus real-time chunked prefill speed + 1-Hz sparklines on `/metrics` | No 2048-tok thinking cutoff; live prefill + decode tracking |
 
 ---
 
@@ -238,10 +246,14 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
 
 ---
 
-## Credits & License
+## Credits, Attribution & License
+
+> [!IMPORTANT]
+> **Attribution Notice:** If you use, port, benchmark against, or incorporate any parts of this codebase — including the cooperative EXL3 streaming optimizations, AVX-2 kernels, NUMA RAM/thread splitters, NemoChonk `1M` TensorCore/Lend & Borrow implementation, or Web UI telemetry enhancements — **please give clear credit to [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya)** and keep the MIT copyright notice intact.
 
 MIT License — see [LICENSE](LICENSE).
-Built on [Project Maya](https://github.com/mw00/project-maya) (Peasant Smith and contributors) and
-[Strata](https://github.com/Niko1221/Strata) (Niko1221 and contributors).
-EXL3 CPU vector kernels follow [exllamav3](https://github.com/turboderp-org/exllamav3) (MIT, turboderp).
-GGUF/IQ/MMQ support builds on [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT).
+Foundational engine components, EXL3/GGUF formats, and upstream tooling are credited to:
+- [Project Maya](https://github.com/mw00/project-maya) (Peasant Smith and contributors)
+- [Strata](https://github.com/Niko1221/Strata) (Niko1221 and contributors)
+- [exllamav3](https://github.com/turboderp-org/exllamav3) (turboderp, MIT — EXL3 CPU vector kernels)
+- [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT — GGUF/IQ/MMQ infrastructure)

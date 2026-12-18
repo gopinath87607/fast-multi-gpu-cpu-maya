@@ -241,8 +241,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int next_id = 0;
             std::string err;
             auto t0 = std::chrono::steady_clock::now();
+            auto on_pp_prog = [&](int read_tok, int total_tok, double el_ms) {
+                double tps = el_ms > 0.0 ? (1000.0 * (double)read_tok / el_ms) : 0.0;
+                std::printf("PP %d %d %.1f %.1f 0\n", read_tok, total_tok, el_ms, tps);
+                std::fflush(stdout);
+            };
             if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                                    temp > 0.0f ? &logits : nullptr, &next_id, err, on_pp_prog)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -250,7 +255,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
+            double pp_tps = pp_ms > 0.0 ? (1000.0 * (double)ids.size() / pp_ms) : 0.0;
+            std::printf("PP %zu %zu %.1f %.1f 0\n", ids.size(), ids.size(), pp_ms, pp_tps);
             std::fflush(stdout);
 
             int gen_cnt = 0;

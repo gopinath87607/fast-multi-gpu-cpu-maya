@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -103,6 +104,8 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
+    using PrefillProgressFn = std::function<void(int read_tokens, int total_tokens, double elapsed_ms)>;
+
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
@@ -110,7 +113,8 @@ public:
                         bool need_full_logits,
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
-                        std::string& err);
+                        std::string& err,
+                        const PrefillProgressFn& on_progress = {});
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),

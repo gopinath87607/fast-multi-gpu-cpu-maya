@@ -4749,8 +4749,22 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
                               int* out_greedy_id,
-                              std::string& err) {
+                              std::string& err,
+                              const PrefillProgressFn& on_progress) {
     if (T <= 0) return true;
+    const auto t_prog0 = std::chrono::steady_clock::now();
+    std::mutex prog_mu;
+    int prog_max = 0;
+    auto report_prog = [&](int read_toks) {
+        if (!on_progress || T <= 1) return;
+        int clamped = std::max(0, std::min(T, read_toks));
+        double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prog0).count();
+        std::lock_guard<std::mutex> lk(prog_mu);
+        if (clamped >= prog_max) {
+            prog_max = clamped;
+            on_progress(prog_max, T, el_ms);
+        }
+    };
     if (cur_pos_ + T > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
               " > max_ctx=" + std::to_string(opts_.max_ctx);
@@ -5010,6 +5024,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                             cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream);
                         } else {
                             cudaEventSynchronize(gprev.ev_bridge_ready[slot]);
+                            if (gi == n_gpus - 1 && c >= 1) report_prog(off);
                             cudaMemcpyAsync(g.d_streams, gprev.h_bridge_out[slot], sbytes, cudaMemcpyHostToDevice, g.stream);
                         }
                         cudaEventRecord(g.ev_bridge_consumed[slot], g.stream);
@@ -5052,6 +5067,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                             cudaMemcpyAsync(g.h_bridge_out[slot], g.d_streams, sbytes, cudaMemcpyDeviceToHost, g.stream);
                         }
                         cudaEventRecord(g.ev_bridge_ready[slot], g.stream);
+                        if (c == 0) report_prog((gi + 1) * std::min(opts_.max_chunk, T) / n_gpus);
                         {
                             std::lock_guard<std::mutex> lk(eout.mu);
                             eout.ready_chunk = c;
@@ -5095,6 +5111,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         borrow_guard.active = false;
         auto tb1 = std::chrono::steady_clock::now();
         if (use_borrow && !impl_->borrow_end_all(placement_, err)) return false;
+        report_prog(T);
         if (impl_->prof_enabled && T > 1) {
             double bms = impl_->prof_pp_borrow_ms.load() +
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb1).count();
@@ -5160,6 +5177,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                     NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream));
                 } else {
                     NC_CUDA_CHECK(cudaEventSynchronize(gprev.ev_bridge));
+                    if (T > 1) report_prog(done + gi * chunk / n_gpus);
                     NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, impl_->h_streams_bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
                 }
             }
@@ -5231,6 +5249,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
     borrow_guard.active = false;
     auto tb1 = std::chrono::steady_clock::now();
     if (use_borrow && !impl_->borrow_end_all(placement_, err)) return false;
+    report_prog(T);
     if (impl_->prof_enabled && T > 1) {
         double bms = impl_->prof_pp_borrow_ms.load() +
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb1).count();
