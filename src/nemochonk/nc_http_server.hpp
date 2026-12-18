@@ -1266,6 +1266,13 @@ inline int run_openai_http_server(NcEngine& eng,
 
             as.reset();
             slot_busy[(size_t)s] = false;
+            bool any_pf = false;
+            for (int k = 0; k < S; ++k) if (slots[(size_t)k] && slots[(size_t)k]->prefilling) { any_pf = true; break; }
+            if (!any_pf) {
+                eng.set_hold_borrow(false);
+                std::string rerr;
+                eng.release_held_borrow(rerr);
+            }
         };
 
         auto sync_live_metrics = [&](int q_size) {
@@ -1544,12 +1551,16 @@ inline int run_openai_http_server(NcEngine& eng,
                 auto& as = *slots[(size_t)prefill_s];
                 auto& job = *as.job;
                 const int left = as.rem - as.pp_done;
-                const int pos_now = as.reused + as.pp_done;
-                const int interleave_cap = (pos_now >= 65536) ? std::min(opts.max_chunk, 1024) : std::min(opts.max_chunk, 2048);
+                const int interleave_cap = std::min(opts.max_chunk, 512);
                 const int chunk_cap = (dec_slots.empty() || !as.rem_images.empty()) ? left : std::min(left, std::max(256, interleave_cap));
                 const int take = std::max(1, std::min(left, chunk_cap));
                 const bool is_final = (as.pp_done + take == as.rem);
                 const std::vector<NcEncodedImage>* img_p = as.rem_images.empty() ? nullptr : &as.rem_images;
+                bool more_pf = !is_final;
+                if (!more_pf) {
+                    for (int k = 0; k < S; ++k) if (k != prefill_s && slots[(size_t)k] && slots[(size_t)k]->prefilling) { more_pf = true; break; }
+                }
+                eng.set_hold_borrow(more_pf);
 
                 sync_live_metrics(q_left);
                 auto on_pp_prog = [&](int read_tok, int /*tot*/, double el_ms) {
@@ -1671,7 +1682,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 pref_turn = true;
                 const auto burst_t0 = std::chrono::steady_clock::now();
                 const int max_burst_steps = (prefill_s >= 0) ? 96 : 1;
-                const double max_burst_ms = (prefill_s >= 0) ? std::clamp(last_pp_chunk_ms * 1.5, 1000.0, 2800.0) : 0.0;
+                const double max_burst_ms = (prefill_s >= 0) ? std::clamp(last_pp_chunk_ms * 1.5, 800.0, 2000.0) : 0.0;
                 for (int bstep = 0; bstep < max_burst_steps; ++bstep) {
                     if (bstep > 0) {
                         for (int i = 0; i < S; ++i) {

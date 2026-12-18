@@ -551,6 +551,8 @@ struct GpuCtx {
     int    perm_T = 1;
     bool   borrow_active = false;
     bool   borrowed = false;
+    bool   ws_on_tail = false;
+    int    borrow_start_slot = 0;
     int    keep_slots = 0;
     int    borrow_tail_k = 0;
     size_t expert_slot_stride = 0;
@@ -829,6 +831,8 @@ struct GpuCtx {
         max_pages_per_slot = 0;
         synced_slot_pages.clear();
         borrowed = false;
+        ws_on_tail = false;
+        borrow_start_slot = 0;
         borrow_active = false;
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         free_host(h_batch_meta);
@@ -1055,6 +1059,7 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool record_gdp_hist = false;
+    bool hold_borrow = false;
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -1419,7 +1424,7 @@ struct NcEngine::Impl {
         const int n_gpus = (int)gpus.size();
         for (int gi = 0; gi < n_gpus; ++gi) {
             auto& g = gpus[(size_t)gi];
-            if (!g.borrow_active || g.borrowed) continue;
+            if (!g.borrow_active || g.ws_on_tail) continue;
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             if (g.copy_stream) NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
             if (g.stream)      NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
@@ -1458,22 +1463,54 @@ struct NcEngine::Impl {
             }
             const int start_slot = std::max(g.keep_slots, total_slots - need_tail);
 
-            for (auto* mp : moes) {
-                commit_promo(*mp);
-                const int active_keep = std::min(mp->vram_slots, start_slot);
-                const int tail_cnt = std::max(0, mp->vram_slots - active_keep);
-                mp->lent_experts.assign((size_t)tail_cnt, -1);
-                for (int s = active_keep; s < mp->vram_slots; ++s) {
-                    int e = mp->slot_to_expert[(size_t)s];
-                    mp->lent_experts[(size_t)(s - active_keep)] = e;
-                    if (e >= 0) mp->expert_to_slot[(size_t)e] = -1;
-                    mp->slot_to_expert[(size_t)s] = -1;
+            if (!g.borrowed) {
+                for (auto* mp : moes) {
+                    commit_promo(*mp);
+                    const int active_keep = std::min(mp->vram_slots, start_slot);
+                    const int tail_cnt = std::max(0, mp->vram_slots - active_keep);
+                    mp->lent_experts.assign((size_t)tail_cnt, -1);
+                    for (int s = active_keep; s < mp->vram_slots; ++s) {
+                        int e = mp->slot_to_expert[(size_t)s];
+                        mp->lent_experts[(size_t)(s - active_keep)] = e;
+                        if (e >= 0) mp->expert_to_slot[(size_t)e] = -1;
+                        mp->slot_to_expert[(size_t)s] = -1;
+                    }
+                    mp->active_vram_slots = active_keep;
                 }
-                mp->active_vram_slots = active_keep;
+                g.borrow_start_slot = start_slot;
+                g.borrowed = true;
+            } else if (start_slot < g.borrow_start_slot) {
+                const int old_start = g.borrow_start_slot;
+                for (auto* mp : moes) {
+                    commit_promo(*mp);
+                    const int active_keep = std::min(mp->vram_slots, start_slot);
+                    const int prev_keep = std::min(mp->vram_slots, old_start);
+                    for (int s = active_keep; s < prev_keep; ++s) {
+                        int e = mp->slot_to_expert[(size_t)s];
+                        mp->lent_experts.push_back(e);
+                        if (e >= 0) mp->expert_to_slot[(size_t)e] = -1;
+                        mp->slot_to_expert[(size_t)s] = -1;
+                    }
+                    mp->active_vram_slots = active_keep;
+                }
+                g.borrow_start_slot = start_slot;
             }
             uint8_t* tail_raw = g.d_expert_arena + (size_t)start_slot * g.expert_slot_stride;
             g.apply_workspace(align256_ptr(tail_raw), *use_layout, is_gguf, gi == n_gpus - 1, mtp.loaded, use_deq);
-            g.borrowed = true;
+            g.ws_on_tail = true;
+        }
+        return true;
+    }
+
+    bool borrow_pause_all(std::string& err) {
+        const int n_gpus = (int)gpus.size();
+        for (int gi = 0; gi < n_gpus; ++gi) {
+            auto& g = gpus[(size_t)gi];
+            if (!g.ws_on_tail) continue;
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            if (g.stream) NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            g.apply_workspace(g.d_perm_ws, g.perm_layout, is_gguf, gi == n_gpus - 1, mtp.loaded, g.perm_deq_elems);
+            g.ws_on_tail = false;
         }
         return true;
     }
@@ -1602,6 +1639,8 @@ struct NcEngine::Impl {
                     }
                 }
                 g.borrowed = false;
+                g.ws_on_tail = false;
+                g.borrow_start_slot = 0;
             });
         }
         for (auto& th : workers) th.join();
@@ -5858,6 +5897,16 @@ void NcEngine::set_active_slot(int slot_id) {
     cur_pos_ = slot_cur_pos(cur_slot_);
 }
 
+void NcEngine::set_hold_borrow(bool hold) {
+    if (impl_) impl_->hold_borrow = hold;
+}
+
+bool NcEngine::release_held_borrow(std::string& err) {
+    if (!impl_) return true;
+    impl_->hold_borrow = false;
+    return impl_->borrow_end_all(placement_, err);
+}
+
 int NcEngine::max_slots() const {
     return impl_ ? std::max(1, impl_->num_slots) : 1;
 }
@@ -6097,8 +6146,8 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
     };
 
     const int pipe_chunk = (T > opts_.max_chunk) ? opts_.max_chunk
-                         : (n_gpus > 1 && !do_dump && !need_full_logits && T >= 1024)
-                             ? std::min(opts_.max_chunk, std::max(512, (T + n_gpus - 1) / n_gpus))
+                         : (n_gpus > 1 && !do_dump && !need_full_logits && T >= 512)
+                             ? std::min(opts_.max_chunk, std::max(256, (T + n_gpus - 1) / n_gpus))
                              : opts_.max_chunk;
     const int max_chunk_run = std::min(T, pipe_chunk);
     const bool use_borrow = (max_chunk_run > impl_->perm_T);
@@ -6136,7 +6185,9 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         ~BorrowScope() {
             if (active && impl) {
                 std::string berr;
-                if (!impl->borrow_end_all(*pl, berr) && errp && errp->empty()) {
+                bool ok = impl->hold_borrow ? impl->borrow_pause_all(berr)
+                                            : impl->borrow_end_all(*pl, berr);
+                if (!ok && errp && errp->empty()) {
                     *errp = berr;
                     failed = true;
                 }
@@ -6153,7 +6204,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         const int K_moe = cfg_.num_experts_per_tok;
         const int32_t* d_bt = g.slot_bt(slot_id);
         const bool can_graph_t1 = (slot_id == 0 && chunk == 1 && impl_->use_t1_graphs && !allow_dump &&
-                                   !impl_->record_gdp_hist && g.d_perm_ws != nullptr && !g.borrowed);
+                                   !impl_->record_gdp_hist && g.d_perm_ws != nullptr && !g.ws_on_tail);
         auto run_or_capture = [&](cudaGraphExec_t& exec, auto&& fn) {
             if (exec != nullptr) {
                 cudaGraphLaunch(exec, g.stream);
@@ -6571,7 +6622,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         record_kv_committed();
         borrow_guard.active = false;
         auto tb1 = std::chrono::steady_clock::now();
-        if (use_borrow && !impl_->borrow_end_all(placement_, err)) return false;
+        if (use_borrow) {
+            bool bok = impl_->hold_borrow ? impl_->borrow_pause_all(err)
+                                          : impl_->borrow_end_all(placement_, err);
+            if (!bok) return false;
+        }
         report_prog(T);
         if (impl_->prof_enabled && T > 1) {
             double bms = impl_->prof_pp_borrow_ms.load() +
@@ -6720,7 +6775,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
     }
     borrow_guard.active = false;
     auto tb1 = std::chrono::steady_clock::now();
-    if (use_borrow && !impl_->borrow_end_all(placement_, err)) return false;
+    if (use_borrow) {
+        bool bok = impl_->hold_borrow ? impl_->borrow_pause_all(err)
+                                      : impl_->borrow_end_all(placement_, err);
+        if (!bok) return false;
+    }
     record_kv_committed();
     report_prog(T);
     if (impl_->prof_enabled && T > 1) {
@@ -6840,7 +6899,7 @@ bool NcEngine::step_batch_slots(const std::vector<NcBatchStepItem>& items,
 
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
-        if (g.borrowed) {
+        if (g.ws_on_tail) {
             err = "step_batch_slots: GPU workspace unexpectedly borrowed";
             return false;
         }
@@ -6974,6 +7033,9 @@ bool NcEngine::encode_image(const NcVisionImage& img, NcEncodedImage& out, std::
     const size_t need = impl_->vision.room_bytes_for(n_patches);
 
     // Zero persistent VRAM: temporarily borrow tail expert slots on `vg` when large enough, then restore cleanly.
+    if (vg.borrow_active && vg.borrowed && !vg.ws_on_tail) {
+        if (!impl_->borrow_end_all(placement_, err)) return false;
+    }
     if (vg.borrow_active && !vg.borrowed && vg.d_expert_arena != nullptr && vg.borrow_bytes >= need) {
         NC_CUDA_CHECK(cudaSetDevice(vg.dev_id));
         if (vg.copy_stream) NC_CUDA_CHECK(cudaStreamSynchronize(vg.copy_stream));

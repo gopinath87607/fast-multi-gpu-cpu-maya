@@ -187,6 +187,8 @@ public:
 
     // Multi-slot paged KV & continuous-batching API (slot 0 keeps T=1 CUDA graphs + Suffix spec)
     void set_active_slot(int slot_id);
+    void set_hold_borrow(bool hold);
+    bool release_held_borrow(std::string& err);
     int  active_slot() const { return cur_slot_; }
     int  max_slots() const;
     int  kv_pool_pages_total() const;
