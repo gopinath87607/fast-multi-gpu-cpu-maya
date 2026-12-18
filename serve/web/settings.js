@@ -185,8 +185,8 @@ function ChatDefaults() {
      shown: greedy ? "0 · exact" : t.toFixed(2)},
     {k: "top_p", label: "Top-p", hint: "keeps the likeliest words", min: 0.05, max: 1, step: 0.05, shown: (+P.top_p).toFixed(2), off: greedy},
     {k: "top_k", label: "Top-k", hint: "0 is off", min: 0, max: 64, step: 1, shown: +P.top_k > 0 ? String(P.top_k) : "off", off: greedy},
-    {k: "min_p", label: "Min-p", hint: "drops far less likely words", min: 0, max: 0.5, step: 0.01,
-     shown: +P.min_p > 0 ? (+P.min_p).toFixed(2) : "off", off: greedy},
+    {k: "min_p", label: "Min-p", hint: "drops far less likely words", min: 0, max: 0.5, step: 0.005,
+     shown: +P.min_p > 0 ? (+P.min_p).toFixed(+P.min_p < 0.01 ? 3 : 2) : "off", off: greedy},
   ];
   const share = async (on) => {
     try {

@@ -27,6 +27,7 @@ see [Credits & License](#credits--license).
 | **DeepSeek-V4.1-Flash-1214 EXL3 1.60bpw** | `DS4_SPLIT=4,6,6,5,8@0,2@1,1@2,8@3`, `RING=512,512,384,512`, `SLAB=32,32,24,32`, `W16=64,64,48,64`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=2,2,2,2`, `CE=0`, `AVX2_SHUF=1` | **45.6 / 24.86 tok/s** | **44.0 / 24.89 tok/s** | **1,101.0 / 23.21 tok/s** (**+23.1%** vs `894.7`) | **1,777.9 tok/s** (`121.3K` read, `68.3 s`, **23.99 tok/s** @ 121K) | **46.6 / 22.80 tok/s** | **24.25 tok/s** (`93.5K` trace: **1,663.3–1,678.0 tok/s**, **+29.8–31.0%** vs `1,281.4`) |
 | **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3`, `RING=320,384,384,320`, `SLAB=16`, `W16=32`, `ENGRAM=1536`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `CE=0`, `AVX2_SHUF=1` | **29.9 / 18.36 tok/s** | **28.1 / 20.16 tok/s** | **749.9 / 17.28 tok/s** (**+7.0%** vs `701.0`) | **1,288.9 tok/s** (`121.3K` read, `94.2 s`) | **33.8 / 16.64 tok/s** | **18.45 tok/s** (`93.5K` trace: **1,169.5 tok/s**, **+8.3%** vs `1,079.7`) |
 | **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
+| **Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`)** | `4 GPUs` het-DP `10,9,10,11`, `1M` ctx, `--kv-fp8 1 --dense-fp8 1 --borrow 1 --chunk 4096 --promote 4 --mtp 0`, NUMA split `22.31+22.31 GiB / 28+28t` | — | — | `10K+3K`: **1,403.0 / 42.05 tok/s** (`95.5%` hit) | `64K`: **2,999.8 tok/s** · `300K`: **3,342.5 tok/s** (`89.8 s`, **43.76 tok/s** @ `10K` dec) | — | **36.64–43.76 tok/s** (`98.7%` hit @ `300K+10K`, `59.0%` VRAM pool, `VmSwap: 0 kB`) |
 
 > **YOCO + Heterogeneous Prefill Tuning:**
 > - Rebalancing YOCO Pass 1 (`0..20`) per bottleneck — off slow `sm_86` cards on `1.60bpw` (`6,4,4,7 → 4,6,6,5`)
@@ -94,6 +95,7 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Path | Contents |
 | --- | --- |
 | `src/ds4/` | DeepSeek-V4.1-Flash engine (`ds4_model.cu`, `ds4_exl3_stream.cuh`, GGUF/IQ/EXL3/Engram/vision/TP/lend) |
+| `src/nemochonk/` | Native **Mistral 5 NemoChonk-Nano-95B / Flash-422B** CUDA + AVX-2 engine (`strata-nemochonk`), scaled FP8 KV & `1M` DSA, DP GPU balancer, Strata Web UI server |
 | `src/kernels/` | CUDA kernels (`exl3.cu`, `glm_fast.cu`, …) and CPU lane (`exl3_cpu.cpp`, AVX-512/AVX-2/ggml-cpu dots) |
 | `src/core/`, `src/platform/`, `src/ngram/`, `src/spec/` | Runtime, memory pinning, n-gram reader, suffix drafter & speculation policy |
 | `serve/` | HTTP server (OpenAI, Anthropic, Responses API), chat templates, MCP tools, telemetry & web dashboard |
@@ -153,6 +155,32 @@ PORT=9000 ./run.sh          # custom port
 
 > **Note:** On `2.9bpw` (~198 GB trunk + Engram), keep ~240+ GiB RAM free (avoid heavy VMs running alongside it)
 > so the engine holds `VmSwap: 0 kB`.
+
+### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)
+
+Build `strata-nemochonk`:
+
+```bash
+cmake -S src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-nemochonk -j
+./build-nemochonk/nc_unit_test
+```
+
+Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimited output/thinking budget up to context (`default_max_tokens=0`)**, official sampling (**`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `top_k=0`**), scaled **FP8 KV (`--kv-fp8 1`)**, **FP8 dense weight compression (`--dense-fp8 1`)**, **Lend & Borrow dynamic prefill workspace (`--borrow 1`)**, **`chunk=4096` wavefront prefill**, **per-NUMA-node RAM/CPU pools**, and **no MTP (`--mtp 0`)**:
+
+```bash
+cd /home/gopi/strata-deepseek4 && exec /usr/bin/numactl --interleave=0,1 \
+  "/home/gopi/strata-deepseek4/build-nemochonk/strata-nemochonk" \
+  --model "/mnt/nvme/NemoChonk-Nano-95B-A7B-Preview" \
+  --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
+  --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 \
+  --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
+  --host 0.0.0.0 --port 8080 --web-dir "/home/gopi/strata-deepseek4/serve/web" --open
+```
+
+- **Why `--kv-fp8 1 --dense-fp8 1 --borrow 1` for `1M` context?** Mistral released `NemoChonk-Nano-95B-A7B-Preview` with `12.57 GiB` BF16 dense/embedding weights and `46.22 GiB` MXFP4 MoE experts. `--kv-fp8 1` cuts `1M` DSA KV nearly in half (`cos=0.997578` vs BF16 KV), `--dense-fp8 1` compresses dense linears to `FP8_B32` (routers/norms stay BF16/F32), and **`--borrow 1`** lends `0.97–1.00 GiB/GPU` of expert-pool tail only during multi-token prefill chunks (with hot-slot restore afterward), holding **`8,459/14,336` (`59.0%`)** MXFP4 experts resident in VRAM during decode (`42.05 tok/s` across `10K + 3K`, `43.76 tok/s` across `300K + 10K` at `98.7%` VRAM hit rate).
+- **Parallel Prefill & Per-NUMA-Node Architecture (`3,342.49 tok/s` @ `300K`):** `M_tile=64` MXFP4 WMMA TensorCore prefill, `M_Q=32` BF16-TC DSA Lightning Indexer with batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`), 128-thread parallel softmax MQA-16, and double-buffered 4-GPU wavefront streaming (`--chunk 4096`) sustain **`2,999.80 tok/s`** (`64K`) and **`3,342.49 tok/s`** (`300K`), pushing active prefill power up to **`142.0W`/`156W` (`91.8%` TDP)** and **`138.5W`/`144W` (`99.3%` TDP)** on the RTX 3060s (`85.6W`/`96W` and `84.0W`/`100W` on the RTX 5060s, `100%` peak SM across all 4 GPUs). `HostArena` (`MPOL_BIND` per PCIe NUMA node with 85% headroom budgeting), `ScopedNumaBind` pinned DMA buffers, and 1-to-1 core-pinned `CpuMxfp4Pool` per-socket pools split host experts evenly across dual Xeon NUMA nodes (`22.31 GiB / 28t` on node 0 + `22.31 GiB / 28t` on node 1, `VmSwap: 0 kB`).
+- **Thinking budget & UI:** HTTP serving defaults to `--reasoning max` and `default_max_tokens=0` (unlimited thinking/generation up to the remaining `1M` context window rather than truncating at `2048` tokens), with CV idle thread parking (`0%` idle CPU) and live NVML + `borrow` telemetry on `/metrics`. See [docs/NEMOCHONK.md](docs/NEMOCHONK.md) for full architecture and benchmark details.
 
 ---
 

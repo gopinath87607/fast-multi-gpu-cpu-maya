@@ -442,3 +442,8 @@ if(NOT WIN32 AND MAYA_DS4_COMPAT_SYMLINK)
     COMMAND ${CMAKE_COMMAND} -E create_symlink maya-ds4 $<TARGET_FILE_DIR:maya-ds4>/strata-ds4
     COMMENT "Creating strata-ds4 compatibility symlink")
 endif()
+
+option(MAYA_BUILD_NEMOCHONK "Build strata-nemochonk (Mistral 5 NemoChonk engine)" OFF)
+if(MAYA_BUILD_NEMOCHONK AND MAYA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/nemochonk/CMakeLists.txt")
+  add_subdirectory(src/nemochonk)
+endif()

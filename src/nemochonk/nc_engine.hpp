@@ -1,0 +1,151 @@
+// engine/src/nemochonk/nc_engine.hpp - Native Strata multi-GPU + hybrid CPU/GPU engine for Mistral 5 NemoChonk-Nano-95B-A7B.
+#pragma once
+
+#include "nc_config.hpp"
+#include "nc_cpu_mxfp4.hpp"
+#include "nc_kernels.cuh"
+#include "nc_safetensors.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::nemochonk {
+
+struct NcEngineOpts {
+    std::string model_dir;
+    std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
+    int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)
+    int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
+    int split_block = -1;               // -1 = auto balanced split across gpu_ids (2 GPUs)
+    std::vector<int> split_blocks;      // optional per-GPU block counts summing to n_blocks (e.g. {12,8,8,12})
+    int max_ctx = 8192;                 // max KV context length
+    int max_chunk = 4096;               // max prefill chunk size (TensorCore + H2D streaming)
+    double vram_reserve_gib = 0.40;     // safety VRAM headroom per GPU (maximize VRAM expert pool)
+    double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+    int cpu_threads = 0;                // 0 = auto
+    int promote_thresh = 4;             // dynamic LRU promote threshold during decode (0 = off/static)
+    bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
+    bool kv_fp8 = true;                 // per-token scaled FP8-E4M3 KV + indexer cache (2x smaller/faster @ 1M ctx)
+    bool dense_fp8 = false;             // quantize BF16 dense linear weights -> FP8_B32 on load
+    bool borrow = true;                 // borrow expert-pool tail slots for T>1 prefill workspace (keeps T=1 scratch tiny)
+    bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
+    std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
+    int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
+    std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    bool quiet = false;
+};
+
+struct NcStats {
+    uint64_t total_expert_lookups = 0;
+    uint64_t vram_expert_hits = 0;
+    uint64_t peer_expert_hits = 0;
+    uint64_t cpu_expert_misses = 0;
+    uint64_t lru_promotions = 0;
+    uint64_t mtp_drafted = 0;
+    uint64_t mtp_accepted = 0;
+    uint64_t mtp_steps = 0;
+
+    void reset() {
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
+        mtp_drafted = mtp_accepted = mtp_steps = 0;
+    }
+};
+
+struct NcPlacementSummary {
+    int num_gpus = 1;
+    std::vector<int> gpu_ids;
+    std::vector<int> block_start;      // per GPU
+    std::vector<int> block_end;        // per GPU (exclusive)
+    std::vector<double> dense_gib;     // per GPU
+    std::vector<double> kv_state_gib;  // per GPU
+    std::vector<double> expert_vram_gib;
+    std::vector<double> free_gib;      // per GPU free VRAM after load
+    std::vector<int> vram_slots_per_moe;
+    std::vector<double> borrow_gib;        // per GPU lent expert-pool tail during prefill
+    std::vector<int> borrow_tail_slots;    // per GPU lent slots/MoE during prefill
+    int trained_ctx = 1048576;
+    bool kv_fp8 = false;
+    bool dense_fp8 = false;
+    bool borrow_enabled = false;
+    double expert_ram_gib = 0.0;
+    int total_vram_experts = 0;
+    int total_moe_experts = 0;
+    int peer_device = -1;
+    double peer_expert_vram_gib = 0.0;
+    int peer_slots_per_moe = 0;
+    int total_peer_experts = 0;
+    bool peer_direct_signal = false;
+    bool mtp_loaded = false;
+    bool numa_interleaved = false;
+    bool numa_bound = false;
+    int numa_nodes = 1;
+    std::vector<double> numa_ram_gib;
+    std::vector<int> numa_pool_threads;
+};
+
+class NcEngine {
+public:
+    NcEngine();
+    ~NcEngine();
+
+    NcEngine(const NcEngine&) = delete;
+    NcEngine& operator=(const NcEngine&) = delete;
+
+    bool load(const NcEngineOpts& opts, std::string& err);
+    void unload();
+
+    // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
+    void reset_state();
+
+    // Process a batch of tokens (prefill chunk or single decode token).
+    // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
+    // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
+    bool forward_tokens(const int* token_ids, int T,
+                        bool need_full_logits,
+                        std::vector<float>* out_last_logits,
+                        int* out_greedy_id,
+                        std::string& err);
+
+    // Optional MTP draft + target verification step (when load_mtp=true).
+    // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
+    // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
+    // and appends all accepted tokens (plus bonus token) to `out_tokens`.
+    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+
+    const NcConfig& config() const { return cfg_; }
+    const NcPlacementSummary& placement() const { return placement_; }
+    const NcStats& stats() const { return stats_; }
+    void reset_stats() { stats_.reset(); }
+    int cur_pos() const { return cur_pos_; }
+    int max_ctx() const { return opts_.max_ctx; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    NcConfig cfg_;
+    NcEngineOpts opts_;
+    NcPlacementSummary placement_;
+    NcStats stats_;
+    int cur_pos_ = 0;
+};
+
+// Pure helper for per-GPU contiguous block assignment (explicit counts, 2-GPU split, or net-VRAM auto-balance).
+bool compute_block_splits(int n_blocks,
+                          const std::vector<size_t>& free_vram,
+                          double reserve_bytes,
+                          double lm_head_reserve,
+                          int split_block,
+                          const std::vector<int>& explicit_counts,
+                          bool is_gguf,
+                          bool mtp_active,
+                          std::vector<int>& out_start,
+                          std::vector<int>& out_end,
+                          std::string& err);
+
+}  // namespace strata::nemochonk
