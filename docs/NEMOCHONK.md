@@ -1,5 +1,12 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
+![Arch](https://img.shields.io/badge/Arch-Mistral_5_NemoChonk-F97316?style=for-the-badge)
+![Context](https://img.shields.io/badge/Context-1M_(1%2C048%2C576)-7C3AED?style=for-the-badge)
+![300K Prefill](https://img.shields.io/badge/300K_Prefill-3%2C342.49_tok%2Fs-059669?style=for-the-badge)
+![Decode](https://img.shields.io/badge/Decode_(300K--310K)-43.76_tok%2Fs-2563EB?style=for-the-badge)
+![NUMA](https://img.shields.io/badge/NUMA-22.31_%2B_22.31_GiB-0891B2?style=for-the-badge)
+![Tests](https://img.shields.io/badge/nc__unit__test-PASS-16A34A?style=for-the-badge)
+
 Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
@@ -159,20 +166,21 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 | Long Prompt (`64K`) | 65,536 | 16 | **2,999.80 tok/s** | 32.51 tok/s | 82.3% | `borrow=0.97–1.00 GiB/GPU` |
 | Stress Test (`300K + 10K`) | 300,000 | 10,000 | **3,342.49 tok/s** | **43.76 tok/s** | **98.7%** | `VmSwap: 0 kB`, `26.6 / 23.7 GB` |
 
-`nvidia-smi dmon -s pu` power during `300K + 10K` active prefill / peak:
-- **RTX 3060 (`nv-smi 0`, 170W TDP):** `156W` peak (**91.8%** TDP), `142.0W` prefill avg (**83.5%**), `100%` peak SM
-- **RTX 5060 (`nv-smi 1`, 145W TDP):** `96W` peak (`66.2%` TDP), `85.6W` prefill avg, `100%` peak SM
-- **RTX 5060 (`nv-smi 2`, 145W TDP):** `100W` peak (`69.0%` TDP), `84.0W` prefill avg, `100%` peak SM
-- **RTX 3060 (`nv-smi 3`, 145W TDP):** `144W` peak (**99.3%** TDP), `138.5W` prefill avg (**95.5%**), `100%` peak SM
+> [!TIP]
+> `nvidia-smi dmon -s pu` power during `300K + 10K` active prefill / peak:
+> - **RTX 3060 (`nv-smi 0`, 170W TDP):** `156W` peak (**91.8%** TDP), `142.0W` prefill avg (**83.5%**), `100%` peak SM
+> - **RTX 5060 (`nv-smi 1`, 145W TDP):** `96W` peak (`66.2%` TDP), `85.6W` prefill avg, `100%` peak SM
+> - **RTX 5060 (`nv-smi 2`, 145W TDP):** `100W` peak (`69.0%` TDP), `84.0W` prefill avg, `100%` peak SM
+> - **RTX 3060 (`nv-smi 3`, 145W TDP):** `144W` peak (**99.3%** TDP), `138.5W` prefill avg (**95.5%**), `100%` peak SM
 
 Recommended launch command (with integrated Strata Web UI + live NVML Monitor on `:8080`):
 
 ```sh
-cd /home/gopi/strata-deepseek4 && exec /usr/bin/numactl --interleave=0,1 \
-  "/home/gopi/strata-deepseek4/build-nemochonk/strata-nemochonk" \
-  --model "/mnt/nvme/NemoChonk-Nano-95B-A7B-Preview" \
+cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
+  --model "/path/to/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
   --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
-  --host 0.0.0.0 --port 8080 --web-dir "/home/gopi/strata-deepseek4/serve/web" --open
+  --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```

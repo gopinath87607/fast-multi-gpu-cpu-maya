@@ -1,6 +1,14 @@
 # fast-multi-gpu-cpu-maya
 
-Standalone, fast **multi-GPU + CPU** inference engine for **DeepSeek-V4.1-Flash** (formerly `Strata-DeepSeek`) —
+[![CUDA](https://img.shields.io/badge/NVIDIA_CUDA-sm__75%E2%80%93sm__120-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](docs/NEMOCHONK.md)
+[![DeepSeek-V4.1](https://img.shields.io/badge/DeepSeek--V4.1--Flash-EXL3_%26_GGUF-2563EB?style=for-the-badge)](docs/DS4-WORK.md)
+[![Mistral 5 NemoChonk](https://img.shields.io/badge/Mistral_5_NemoChonk-95B_%7C_422B-F97316?style=for-the-badge)](docs/NEMOCHONK.md)
+[![Context 1M](https://img.shields.io/badge/Context-1M_(1%2C048%2C576)-7C3AED?style=for-the-badge)](#verified-speeds-mixed-4-gpu--2-cpu-rig)
+[![Prefill Peak](https://img.shields.io/badge/300K_Prefill-3%2C342.5_tok%2Fs-059669?style=for-the-badge)](#run-mistral-5-nemochonk-nano-95b-1m-context-web-ui-unlimited-max-thinking)
+[![NUMA Dual-Socket](https://img.shields.io/badge/NUMA-Dual--Socket_Bind-0891B2?style=for-the-badge)](#run)
+[![License: MIT](https://img.shields.io/badge/License-MIT-D97706?style=for-the-badge)](LICENSE)
+
+Standalone, fast **multi-GPU + CPU** inference engine for **DeepSeek-V4.1-Flash** (formerly `Strata-DeepSeek`) & **Mistral 5 NemoChonk** —
 built on [Project Maya](https://github.com/mw00/project-maya) and [Strata](https://github.com/Niko1221/Strata),
 carrying all of our cooperative multi-GPU + CPU decode streaming, NUMA balancing, AVX-2 EXL3 folding, and
 long-context work **merged in one ready-to-build repository** without waiting on upstream PR reviews.
@@ -29,6 +37,7 @@ see [Credits & License](#credits--license).
 | **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
 | **Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`)** | `4 GPUs` het-DP `10,9,10,11`, `1M` ctx, `--kv-fp8 1 --dense-fp8 1 --borrow 1 --chunk 4096 --promote 4 --mtp 0`, NUMA split `22.31+22.31 GiB / 28+28t` | — | — | `10K+3K`: **1,403.0 / 42.05 tok/s** (`95.5%` hit) | `64K`: **2,999.8 tok/s** · `300K`: **3,342.5 tok/s** (`89.8 s`, **43.76 tok/s** @ `10K` dec) | — | **36.64–43.76 tok/s** (`98.7%` hit @ `300K+10K`, `59.0%` VRAM pool, `VmSwap: 0 kB`) |
 
+> [!TIP]
 > **YOCO + Heterogeneous Prefill Tuning:**
 > - Rebalancing YOCO Pass 1 (`0..20`) per bottleneck — off slow `sm_86` cards on `1.60bpw` (`6,4,4,7 → 4,6,6,5`)
 >   and across `x16`/`x8` PCIe links on `2.9bpw` (`6,4,4,7 → 5,5,5,6`) — plus per-GPU staging rings (`DS4_RING_MB`),
@@ -40,6 +49,36 @@ see [Credits & License](#credits--license).
 >   (`0.198–0.334 → 0.080–0.176 ms/job`) and **6–8×** on `2.9bpw` (`0.306–1.074 → 0.046–0.140 ms/job`).
 > - `DS4_EXL3_STREAM_CE=0` (SM warp pull) is now recommended over `CE=1` on long multi-turn runs to avoid async
 >   copy-engine `(device not ready)` stalls.
+
+```mermaid
+flowchart LR
+    subgraph N0["NUMA Node 0 (128 GiB DDR4, Cores 0-13)"]
+        G0["CUDA 0: RTX 5060 8GB (Blocks 0-9)"]
+        G2["CUDA 2: RTX 3060 12GB (Blocks 19-28)"]
+        P0["Socket-0 HostArena + CpuMxfp4Pool (22.31 GiB, 28t)"]
+        G0 <-->|"Local PCIe DMA + 0.97 GiB Borrow"| P0
+        G2 <-->|"Local PCIe DMA + 0.97 GiB Borrow"| P0
+    end
+    subgraph N1["NUMA Node 1 (125 GiB DDR4, Cores 14-27)"]
+        G1["CUDA 1: RTX 5060 8GB (Blocks 10-18)"]
+        G3["CUDA 3: RTX 3060 12GB (Blocks 29-39)"]
+        P1["Socket-1 HostArena + CpuMxfp4Pool (22.31 GiB, 28t)"]
+        G1 <-->|"Local PCIe DMA + 0.96 GiB Borrow"| P1
+        G3 <-->|"Local PCIe DMA + 1.00 GiB Borrow"| P1
+    end
+    G0 -->|"Wavefront Bridge"| G1
+    G1 -->|"Wavefront Bridge"| G2
+    G2 -->|"Wavefront Bridge"| G3
+
+    style N0 fill:#0f172a,stroke:#38bdf8,color:#e0f2fe
+    style N1 fill:#1e1b4b,stroke:#a78bfa,color:#ede9fe
+    style G0 fill:#166534,stroke:#4ade80,color:#ffffff
+    style G1 fill:#166534,stroke:#4ade80,color:#ffffff
+    style G2 fill:#1d4ed8,stroke:#60a5fa,color:#ffffff
+    style G3 fill:#1d4ed8,stroke:#60a5fa,color:#ffffff
+    style P0 fill:#0e7490,stroke:#22d3ee,color:#ffffff
+    style P1 fill:#7c2d12,stroke:#fb923c,color:#ffffff
+```
 
 ---
 
@@ -153,7 +192,8 @@ Or use the helper script:
 PORT=9000 ./run.sh          # custom port
 ```
 
-> **Note:** On `2.9bpw` (~198 GB trunk + Engram), keep ~240+ GiB RAM free (avoid heavy VMs running alongside it)
+> [!IMPORTANT]
+> On `2.9bpw` (~198 GB trunk + Engram), keep ~240+ GiB RAM free (avoid heavy VMs running alongside it)
 > so the engine holds `VmSwap: 0 kB`.
 
 ### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)
@@ -169,18 +209,19 @@ cmake --build build-nemochonk -j
 Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimited output/thinking budget up to context (`default_max_tokens=0`)**, official sampling (**`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `top_k=0`**), scaled **FP8 KV (`--kv-fp8 1`)**, **FP8 dense weight compression (`--dense-fp8 1`)**, **Lend & Borrow dynamic prefill workspace (`--borrow 1`)**, **`chunk=4096` wavefront prefill**, **per-NUMA-node RAM/CPU pools**, and **no MTP (`--mtp 0`)**:
 
 ```bash
-cd /home/gopi/strata-deepseek4 && exec /usr/bin/numactl --interleave=0,1 \
-  "/home/gopi/strata-deepseek4/build-nemochonk/strata-nemochonk" \
-  --model "/mnt/nvme/NemoChonk-Nano-95B-A7B-Preview" \
+cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
+  --model "/path/to/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
   --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
-  --host 0.0.0.0 --port 8080 --web-dir "/home/gopi/strata-deepseek4/serve/web" --open
+  --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```
 
-- **Why `--kv-fp8 1 --dense-fp8 1 --borrow 1` for `1M` context?** Mistral released `NemoChonk-Nano-95B-A7B-Preview` with `12.57 GiB` BF16 dense/embedding weights and `46.22 GiB` MXFP4 MoE experts. `--kv-fp8 1` cuts `1M` DSA KV nearly in half (`cos=0.997578` vs BF16 KV), `--dense-fp8 1` compresses dense linears to `FP8_B32` (routers/norms stay BF16/F32), and **`--borrow 1`** lends `0.97–1.00 GiB/GPU` of expert-pool tail only during multi-token prefill chunks (with hot-slot restore afterward), holding **`8,459/14,336` (`59.0%`)** MXFP4 experts resident in VRAM during decode (`42.05 tok/s` across `10K + 3K`, `43.76 tok/s` across `300K + 10K` at `98.7%` VRAM hit rate).
-- **Parallel Prefill & Per-NUMA-Node Architecture (`3,342.49 tok/s` @ `300K`):** `M_tile=64` MXFP4 WMMA TensorCore prefill, `M_Q=32` BF16-TC DSA Lightning Indexer with batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`), 128-thread parallel softmax MQA-16, and double-buffered 4-GPU wavefront streaming (`--chunk 4096`) sustain **`2,999.80 tok/s`** (`64K`) and **`3,342.49 tok/s`** (`300K`), pushing active prefill power up to **`142.0W`/`156W` (`91.8%` TDP)** and **`138.5W`/`144W` (`99.3%` TDP)** on the RTX 3060s (`85.6W`/`96W` and `84.0W`/`100W` on the RTX 5060s, `100%` peak SM across all 4 GPUs). `HostArena` (`MPOL_BIND` per PCIe NUMA node with 85% headroom budgeting), `ScopedNumaBind` pinned DMA buffers, and 1-to-1 core-pinned `CpuMxfp4Pool` per-socket pools split host experts evenly across dual Xeon NUMA nodes (`22.31 GiB / 28t` on node 0 + `22.31 GiB / 28t` on node 1, `VmSwap: 0 kB`).
-- **Thinking budget & UI:** HTTP serving defaults to `--reasoning max` and `default_max_tokens=0` (unlimited thinking/generation up to the remaining `1M` context window rather than truncating at `2048` tokens), with CV idle thread parking (`0%` idle CPU) and live NVML + `borrow` telemetry on `/metrics`. See [docs/NEMOCHONK.md](docs/NEMOCHONK.md) for full architecture and benchmark details.
+> [!NOTE]
+> - **Why `--kv-fp8 1 --dense-fp8 1 --borrow 1` for `1M` context?** Mistral released `NemoChonk-Nano-95B-A7B-Preview` with `12.57 GiB` BF16 dense/embedding weights and `46.22 GiB` MXFP4 MoE experts. `--kv-fp8 1` cuts `1M` DSA KV nearly in half (`cos=0.997578` vs BF16 KV), `--dense-fp8 1` compresses dense linears to `FP8_B32` (routers/norms stay BF16/F32), and **`--borrow 1`** lends `0.97–1.00 GiB/GPU` of expert-pool tail only during multi-token prefill chunks (with hot-slot restore afterward), holding **`8,459/14,336` (`59.0%`)** MXFP4 experts resident in VRAM during decode (`42.05 tok/s` across `10K + 3K`, `43.76 tok/s` across `300K + 10K` at `98.7%` VRAM hit rate).
+> - **Parallel Prefill & Per-NUMA-Node Architecture (`3,342.49 tok/s` @ `300K`):** `M_tile=64` MXFP4 WMMA TensorCore prefill, `M_Q=32` BF16-TC DSA Lightning Indexer with batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`), 128-thread parallel softmax MQA-16, and double-buffered 4-GPU wavefront streaming (`--chunk 4096`) sustain **`2,999.80 tok/s`** (`64K`) and **`3,342.49 tok/s`** (`300K`), pushing active prefill power up to **`142.0W`/`156W` (`91.8%` TDP)** and **`138.5W`/`144W` (`99.3%` TDP)** on the RTX 3060s (`85.6W`/`96W` and `84.0W`/`100W` on the RTX 5060s, `100%` peak SM across all 4 GPUs). `HostArena` (`MPOL_BIND` per PCIe NUMA node with 85% headroom budgeting), `ScopedNumaBind` pinned DMA buffers, and 1-to-1 core-pinned `CpuMxfp4Pool` per-socket pools split host experts evenly across dual Xeon NUMA nodes (`22.31 GiB / 28t` on node 0 + `22.31 GiB / 28t` on node 1, `VmSwap: 0 kB`).
+> - **Thinking budget & UI:** HTTP serving defaults to `--reasoning max` and `default_max_tokens=0` (unlimited thinking/generation up to the remaining `1M` context window rather than truncating at `2048` tokens), with CV idle thread parking (`0%` idle CPU) and live NVML + `borrow` telemetry on `/metrics`. See [docs/NEMOCHONK.md](docs/NEMOCHONK.md) for full architecture and benchmark details.
 
 ---
 
