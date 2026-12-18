@@ -48,6 +48,8 @@ struct NcEngineOpts {
     int lookup_max_t = 12;              // 1..16 max verification window for Suffix Lookup (PR #4040 TensorCore verify)
     bool enable_vision = true;          // load multimodal vision encoder if checkpoint contains vision weights
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    int parallel_slots = 0;             // 0=auto (1 for CLI, 8 for HTTP --port); clamped [1, 16]
+    int kv_pool_tokens = 0;             // 0=max_ctx (shared paged KV pool across concurrent slots)
     bool quiet = false;
 };
 
@@ -72,14 +74,18 @@ struct NcPlacementSummary {
     std::vector<int> gpu_ids;
     std::vector<int> block_start;      // per GPU
     std::vector<int> block_end;        // per GPU (exclusive)
-    std::vector<double> dense_gib;     // per GPU
-    std::vector<double> kv_state_gib;  // per GPU
+    std::vector<double> dense_gib;     // per GPU (model weights only)
+    std::vector<double> kv_state_gib;  // per GPU (KV + indexer caches only)
+    std::vector<double> act_gib;       // per GPU (activations, workspace, GDP states, page tables)
     std::vector<double> expert_vram_gib;
     std::vector<double> free_gib;      // per GPU free VRAM after load
     std::vector<int> vram_slots_per_moe;
     std::vector<double> borrow_gib;        // per GPU lent expert-pool tail during prefill
     std::vector<int> borrow_tail_slots;    // per GPU lent slots/MoE during prefill
     int trained_ctx = 1048576;
+    int max_parallel_slots = 1;
+    int kv_pool_tokens = 0;
+    int kv_page_size = 256;
     bool kv_fp8 = false;
     bool dense_fp8 = false;
     bool borrow_enabled = false;
@@ -100,6 +106,16 @@ struct NcPlacementSummary {
     int numa_nodes = 1;
     std::vector<double> numa_ram_gib;
     std::vector<int> numa_pool_threads;
+};
+
+struct NcBatchStepItem {
+    int slot_id = 0;
+    int last_token = 0;
+    float temp = 1.0f;
+    float top_p = 1.0f;
+    float min_p = 0.005f;
+    int top_k = 0;
+    std::mt19937_64* rng = nullptr;
 };
 
 class NcEngine {
@@ -166,8 +182,36 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
-    int cur_pos() const { return cur_pos_; }
+    int cur_pos() const;
     int max_ctx() const { return opts_.max_ctx; }
+
+    // Multi-slot paged KV & continuous-batching API (slot 0 keeps T=1 CUDA graphs + Suffix spec)
+    void set_active_slot(int slot_id);
+    int  active_slot() const { return cur_slot_; }
+    int  max_slots() const;
+    int  kv_pool_pages_total() const;
+    int  kv_pool_pages_used() const;
+    int  kv_swapped_slots() const;
+    int  slot_cur_pos(int slot_id) const;
+    bool slot_is_resident(int slot_id) const;
+    void reset_slot_state(int slot_id);
+    void release_slot_active(int slot_id);
+    int  acquire_slot_for_prompt(const int* token_ids, int len, const uint64_t* token_hashes,
+                                 const std::vector<bool>& slot_busy, std::string& err);
+    void save_slot_kv_checkpoint(int slot_id);
+    bool forward_slot_tokens(int slot_id, const int* token_ids, int T,
+                             bool need_full_logits,
+                             std::vector<float>* out_last_logits,
+                             int* out_greedy_id,
+                             std::string& err,
+                             const PrefillProgressFn& on_progress = {},
+                             const std::vector<NcEncodedImage>* images = nullptr,
+                             const uint64_t* token_hashes = nullptr);
+    bool sample_slot_last_logits_gpu(int slot_id, float temp, float top_p, float min_p, int top_k,
+                                     std::mt19937_64& rng, int& out_token, std::string& err);
+    bool step_batch_slots(const std::vector<NcBatchStepItem>& items,
+                          std::vector<int>& out_next_tokens,
+                          std::string& err);
 
 private:
     struct Impl;
@@ -177,6 +221,7 @@ private:
     NcPlacementSummary placement_;
     NcStats stats_;
     int cur_pos_ = 0;
+    int cur_slot_ = 0;
 };
 
 // Pure helper for per-GPU contiguous block assignment (explicit counts, 2-GPU split, or net-VRAM auto-balance).

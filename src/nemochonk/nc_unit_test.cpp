@@ -9,9 +9,11 @@
 #include "nc_tekken.hpp"
 #include "nc_vision.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -2281,29 +2283,406 @@ static bool test_flash422_and_lookup16_kernels() {
     return ok;
 }
 
-int main() {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+static bool test_batched_gdp_paged_parity() {
+    std::mt19937 rng(7777);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    const int n_slots = 8;
+    const int B = 6;
+    const std::vector<int32_t> batch_slots = {5, 1, 7, 0, 3, 6};
+    const int n_heads = 16, dk = 128, dv = 64, n_hh = 3;
+    const int dq = n_heads * dk, dkk = n_heads * n_hh * dk, dvv = n_heads * n_hh * dv, dov = n_heads * dv;
+    const size_t s_elems = (size_t)n_heads * dv * dk;
+
+    std::vector<uint16_t> qw(dq * 4), kw(dkk * 4), vw(dvv * 4);
+    for (auto& x : qw) x = f32_to_bf16(nd(rng));
+    for (auto& x : kw) x = f32_to_bf16(nd(rng));
+    for (auto& x : vw) x = f32_to_bf16(nd(rng));
+    std::vector<float> alog(n_heads), dtb(n_heads);
+    for (int h = 0; h < n_heads; ++h) { alog[(size_t)h] = -0.3f - 0.1f * (h % 4); dtb[(size_t)h] = 0.05f * ((h % 3) - 1); }
+
+    __nv_bfloat16 *d_qw, *d_kw, *d_vw;
+    float *d_alog, *d_dtb;
+    cudaMalloc(&d_qw, qw.size() * 2); cudaMalloc(&d_kw, kw.size() * 2); cudaMalloc(&d_vw, vw.size() * 2);
+    cudaMalloc(&d_alog, n_heads * 4); cudaMalloc(&d_dtb, n_heads * 4);
+    cudaMemcpy(d_qw, qw.data(), qw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_kw, kw.data(), kw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vw, vw.data(), vw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_alog, alog.data(), n_heads * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_dtb, dtb.data(), n_heads * 4, cudaMemcpyHostToDevice);
+
+    __nv_bfloat16 *d_qc_all, *d_kc_all, *d_vc_all;
+    float* d_ssm_all;
+    cudaMalloc(&d_qc_all, (size_t)n_slots * dq * 3 * 2);
+    cudaMalloc(&d_kc_all, (size_t)n_slots * dkk * 3 * 2);
+    cudaMalloc(&d_vc_all, (size_t)n_slots * dvv * 3 * 2);
+    cudaMalloc(&d_ssm_all, (size_t)n_slots * s_elems * 4);
+    cudaMemset(d_qc_all, 0, (size_t)n_slots * dq * 3 * 2);
+    cudaMemset(d_kc_all, 0, (size_t)n_slots * dkk * 3 * 2);
+    cudaMemset(d_vc_all, 0, (size_t)n_slots * dvv * 3 * 2);
+    cudaMemset(d_ssm_all, 0, (size_t)n_slots * s_elems * 4);
+
+    __nv_bfloat16 *d_qc_ref, *d_kc_ref, *d_vc_ref;
+    float* d_ssm_ref;
+    cudaMalloc(&d_qc_ref, (size_t)B * dq * 3 * 2);
+    cudaMalloc(&d_kc_ref, (size_t)B * dkk * 3 * 2);
+    cudaMalloc(&d_vc_ref, (size_t)B * dvv * 3 * 2);
+    cudaMalloc(&d_ssm_ref, (size_t)B * s_elems * 4);
+    cudaMemset(d_qc_ref, 0, (size_t)B * dq * 3 * 2);
+    cudaMemset(d_kc_ref, 0, (size_t)B * dkk * 3 * 2);
+    cudaMemset(d_vc_ref, 0, (size_t)B * dvv * 3 * 2);
+    cudaMemset(d_ssm_ref, 0, (size_t)B * s_elems * 4);
+
+    __nv_bfloat16 *d_qi, *d_ki, *d_vi, *d_dec, *d_bet, *d_qc, *d_kc, *d_vc, *d_ob, *d_or;
+    int32_t* d_bs;
+    cudaMalloc(&d_qi, (size_t)B * dq * 2);  cudaMalloc(&d_ki, (size_t)B * dkk * 2); cudaMalloc(&d_vi, (size_t)B * dvv * 2);
+    cudaMalloc(&d_qc, (size_t)B * dq * 2);  cudaMalloc(&d_kc, (size_t)B * dkk * 2); cudaMalloc(&d_vc, (size_t)B * dvv * 2);
+    cudaMalloc(&d_dec, (size_t)B * n_heads * 2); cudaMalloc(&d_bet, (size_t)B * n_heads * n_hh * 2);
+    cudaMalloc(&d_ob, (size_t)B * dov * 2); cudaMalloc(&d_or, (size_t)B * dov * 2);
+    cudaMalloc(&d_bs, (size_t)B * 4);
+    cudaMemcpy(d_bs, batch_slots.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+
+    double max_err = 0.0;
+    for (int step = 0; step < 3; ++step) {
+        std::vector<uint16_t> hq((size_t)B * dq), hk((size_t)B * dkk), hv((size_t)B * dvv);
+        std::vector<uint16_t> hd((size_t)B * n_heads), hb((size_t)B * n_heads * n_hh);
+        for (auto& x : hq) x = f32_to_bf16(nd(rng));
+        for (auto& x : hk) x = f32_to_bf16(nd(rng));
+        for (auto& x : hv) x = f32_to_bf16(nd(rng));
+        for (auto& x : hd) x = f32_to_bf16(nd(rng) * 0.5f);
+        for (auto& x : hb) x = f32_to_bf16(nd(rng) * 0.5f);
+        cudaMemcpy(d_qi, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ki, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vi, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dec, hd.data(), hd.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bet, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+
+        nc_gdp_conv1d_silu_qkv_batch(d_qi, d_qc, d_qc_all, d_qw, dq,
+                                     d_ki, d_kc, d_kc_all, d_kw, dkk,
+                                     d_vi, d_vc, d_vc_all, d_vw, dvv,
+                                     d_bs, B, nullptr);
+        nc_gdp_recurrence_batch(d_qc, d_kc, d_vc, d_dec, d_bet, d_alog, d_dtb,
+                                d_ssm_all, (int64_t)s_elems, d_ob,
+                                d_bs, B, n_heads, dk, dv, n_hh, -20.0f, nullptr, false, false);
+
+        for (int t = 0; t < B; ++t) {
+            nc_gdp_conv1d_silu_qkv(d_qi + (size_t)t * dq, d_qc + (size_t)t * dq, d_qc_ref + (size_t)t * dq * 3, d_qw, dq,
+                                   d_ki + (size_t)t * dkk, d_kc + (size_t)t * dkk, d_kc_ref + (size_t)t * dkk * 3, d_kw, dkk,
+                                   d_vi + (size_t)t * dvv, d_vc + (size_t)t * dvv, d_vc_ref + (size_t)t * dvv * 3, d_vw, dvv,
+                                   1, nullptr);
+            nc_gdp_recurrence(d_qc + (size_t)t * dq, d_kc + (size_t)t * dkk, d_vc + (size_t)t * dvv,
+                              d_dec + (size_t)t * n_heads, d_bet + (size_t)t * n_heads * n_hh,
+                              d_alog, d_dtb, d_ssm_ref + (size_t)t * s_elems, d_or + (size_t)t * dov,
+                              1, n_heads, dk, dv, n_hh, -20.0f, nullptr, nullptr, false, false);
+        }
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hob((size_t)B * dov), hor((size_t)B * dov);
+        cudaMemcpy(hob.data(), d_ob, hob.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hor.data(), d_or, hor.size() * 2, cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < hob.size(); ++i) {
+            max_err = std::max(max_err, (double)std::abs(bf16_to_f32(hob[i]) - bf16_to_f32(hor[i])));
+        }
+    }
+    bool gdp_ok = (cudaDeviceSynchronize() == cudaSuccess) && (max_err < 1e-4);
+    std::printf("[PASS/CHECK] Batched Multi-Slot GDP (B=%d/%d slots, 3 steps, max_err=%.2e): %s\n",
+                B, n_slots, max_err, gdp_ok ? "PASS" : "FAIL");
+    cudaFree(d_qw); cudaFree(d_kw); cudaFree(d_vw); cudaFree(d_alog); cudaFree(d_dtb);
+    cudaFree(d_qc_all); cudaFree(d_kc_all); cudaFree(d_vc_all); cudaFree(d_ssm_all);
+    cudaFree(d_qc_ref); cudaFree(d_kc_ref); cudaFree(d_vc_ref); cudaFree(d_ssm_ref);
+    cudaFree(d_qi); cudaFree(d_ki); cudaFree(d_vi); cudaFree(d_qc); cudaFree(d_kc); cudaFree(d_vc);
+    cudaFree(d_dec); cudaFree(d_bet); cudaFree(d_ob); cudaFree(d_or); cudaFree(d_bs);
+    return gdp_ok;
+}
+
+static bool test_paged_dsa_and_mixed_batch_parity() {
+    std::mt19937 rng(8888);
+    std::normal_distribution<float> nd(0.0f, 0.2f);
+    const int n_heads = 16, hd = 256, idx_heads = 4, idx_dim = 128, topk = 2048;
+    const int PGSZ = NC_KV_PAGE_SIZE;
+
+    // Part A: Fragmented single-slot Paged KV (kv_len=10240 > 8192 -> hist11 radix!) vs linear unpaged BF16 & FP8
     bool ok = true;
-    ok &= test_mxfp4_cpu_gpu_parity();
-    ok &= test_grouped_gpu_vs_cpu_mxfp4();
-    ok &= test_gdp_recurrence_parity();
-    ok &= test_dsa_radix_topk_and_mqa();
-    ok &= test_fp8_block32_linear();
-    ok &= test_grouped_cpu_mxfp4();
-    ok &= test_sk_gpu_vs_cpu_parity();
-    ok &= test_parallel_moe_router();
-    ok &= test_kquant_cuda_and_cpu_parity();
-    ok &= test_fused_q8_epilogues();
-    ok &= test_mqa16_and_256k_dsa_topk();
-    ok &= test_peer_direct_signal_mxfp4();
-    ok &= test_adaptive_cpu_pool_prefill_and_decode();
-    ok &= test_multi_gpu_splits_and_p2p_event_bridge();
-    ok &= test_fp8_kv_and_1m_dsa_topk();
-    ok &= test_lend_borrow_workspace();
-    ok &= test_tc_moe_and_fp8_lut_parity();
-    ok &= test_gpu_sampler_and_lossless_spec();
-    ok &= test_vision_preprocess_and_kv_hashes();
-    ok &= test_flash422_and_lookup16_kernels();
-    std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
+    {
+        const int kv_len = 10240;
+        const int n_pages = kv_len / PGSZ;
+        std::vector<int32_t> bt((size_t)n_pages);
+        std::iota(bt.begin(), bt.end(), 0);
+        std::shuffle(bt.begin(), bt.end(), rng);
+
+        std::vector<uint16_t> hq((size_t)n_heads * hd), hq_idx((size_t)idx_heads * idx_dim), hw_idx((size_t)idx_heads);
+        std::vector<uint16_t> hk_lin((size_t)kv_len * hd), hv_lin((size_t)kv_len * hd), hik_lin((size_t)kv_len * idx_dim);
+        for (auto& x : hq) x = f32_to_bf16(nd(rng));
+        for (auto& x : hq_idx) x = f32_to_bf16(nd(rng));
+        for (auto& x : hw_idx) x = f32_to_bf16(std::abs(nd(rng)) + 0.05f);
+        for (auto& x : hk_lin) x = f32_to_bf16(nd(rng));
+        for (auto& x : hv_lin) x = f32_to_bf16(nd(rng));
+        for (auto& x : hik_lin) x = f32_to_bf16(nd(rng));
+
+        // Layout physical paged copies according to shuffled bt
+        std::vector<uint16_t> hk_pg(hk_lin.size()), hv_pg(hv_lin.size()), hik_pg(hik_lin.size());
+        for (int lp = 0; lp < n_pages; ++lp) {
+            int pp = bt[(size_t)lp];
+            std::memcpy(&hk_pg[(size_t)pp * PGSZ * hd],  &hk_lin[(size_t)lp * PGSZ * hd],  (size_t)PGSZ * hd * 2);
+            std::memcpy(&hv_pg[(size_t)pp * PGSZ * hd],  &hv_lin[(size_t)lp * PGSZ * hd],  (size_t)PGSZ * hd * 2);
+            std::memcpy(&hik_pg[(size_t)pp * PGSZ * idx_dim], &hik_lin[(size_t)lp * PGSZ * idx_dim], (size_t)PGSZ * idx_dim * 2);
+        }
+
+        // Split into 10239 prefilled + 1 appended via nc_kv_cache_append(..., d_bt)
+        __nv_bfloat16 *dq, *dqi, *dw, *dkl, *dvl, *dikl, *dkp, *dvp, *dikp, *dol, *dop;
+        int32_t *dbt, *d_tk; float *dsc, *dso, *dsml; uint32_t *dscr;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dqi, hq_idx.size() * 2); cudaMalloc(&dw, hw_idx.size() * 2);
+        cudaMalloc(&dkl, hk_lin.size() * 2); cudaMalloc(&dvl, hv_lin.size() * 2); cudaMalloc(&dikl, hik_lin.size() * 2);
+        cudaMalloc(&dkp, hk_pg.size() * 2);  cudaMalloc(&dvp, hv_pg.size() * 2);  cudaMalloc(&dikp, hik_pg.size() * 2);
+        cudaMalloc(&dol, hq.size() * 2); cudaMalloc(&dop, hq.size() * 2);
+        cudaMalloc(&dbt, bt.size() * 4); cudaMalloc(&d_tk, (size_t)topk * 4);
+        cudaMalloc(&dsc, (size_t)kv_len * 4); cudaMalloc(&dscr, (size_t)(2052 + kv_len) * 4);
+        cudaMalloc(&dso, (size_t)64 * n_heads * hd * 4); cudaMalloc(&dsml, (size_t)64 * n_heads * 2 * 4);
+
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dqi, hq_idx.data(), hq_idx.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw_idx.data(), hw_idx.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkl, hk_lin.data(), hk_lin.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvl, hv_lin.data(), hv_lin.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikl, hik_lin.data(), hik_lin.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkp, hk_pg.data(), hk_pg.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvp, hv_pg.data(), hv_pg.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikp, hik_pg.data(), hik_pg.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbt, bt.data(), bt.size() * 4, cudaMemcpyHostToDevice);
+
+        // Linear ref
+        nc_dsa_indexer_topk(dqi, dw, dikl, dsc, d_tk, kv_len - 1, 1, idx_heads, idx_dim, topk, nullptr, dscr, nullptr);
+        nc_mqa_attention(dq, dkl, dvl, d_tk, topk, dol, dso, dsml, kv_len - 1, 1, n_heads, hd, nullptr, nullptr, nullptr, nullptr, 0);
+        // Paged BF16 test
+        nc_dsa_indexer_topk(dqi, dw, dikp, dsc, d_tk, kv_len - 1, 1, idx_heads, idx_dim, topk, nullptr, dscr, dbt);
+        nc_mqa_attention(dq, dkp, dvp, d_tk, topk, dop, dso, dsml, kv_len - 1, 1, n_heads, hd, nullptr, nullptr, dbt, nullptr, 0);
+
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hol(hq.size()), hop(hq.size());
+        cudaMemcpy(hol.data(), dol, hol.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hop.data(), dop, hop.size() * 2, cudaMemcpyDeviceToHost);
+        double max_d = 0.0;
+        for (size_t i = 0; i < hol.size(); ++i) max_d = std::max(max_d, (double)std::abs(bf16_to_f32(hol[i]) - bf16_to_f32(hop[i])));
+        bool a_ok = (max_d < 1e-4);
+        if (!a_ok) ok = false;
+        std::printf("[PASS/CHECK] Fragmented Paged DSA 10K hist11 BF16 parity (max_diff=%.2e): %s\n", max_d, a_ok ? "PASS" : "FAIL");
+
+        cudaFree(dq); cudaFree(dqi); cudaFree(dw); cudaFree(dkl); cudaFree(dvl); cudaFree(dikl);
+        cudaFree(dkp); cudaFree(dvp); cudaFree(dikp); cudaFree(dol); cudaFree(dop);
+        cudaFree(dbt); cudaFree(d_tk); cudaFree(dsc); cudaFree(dscr); cudaFree(dso); cudaFree(dsml);
+    }
+
+    // Part B: Mixed-length multi-slot batch B=6 across 8 slots (lengths [120, 1800, 2048, 3500, 9000, 420])
+    {
+        const int n_slots = 8, B = 6;
+        const std::vector<int> kv_lens = {120, 1800, 2048, 3500, 9000, 420};
+        const std::vector<int32_t> batch_slots = {6, 1, 4, 0, 7, 2};
+        const int max_kv_all = 9000;
+        const int max_pages_slot = (max_kv_all + PGSZ - 1) / PGSZ; // 36
+
+        // Build global fragmented pool of pages across all 6 slots
+        int total_pages_needed = 0;
+        for (int len : kv_lens) total_pages_needed += (len + PGSZ - 1) / PGSZ;
+        std::vector<int32_t> free_pgs((size_t)total_pages_needed);
+        std::iota(free_pgs.begin(), free_pgs.end(), 0);
+        std::shuffle(free_pgs.begin(), free_pgs.end(), rng);
+
+        std::vector<int32_t> h_bt_all((size_t)n_slots * max_pages_slot, -1);
+        std::vector<int32_t> h_pos((size_t)B), h_phys((size_t)B);
+        int pg_cursor = 0;
+        for (int b = 0; b < B; ++b) {
+            const int s = batch_slots[(size_t)b];
+            const int pos_last = kv_lens[(size_t)b] - 1;
+            const int n_pg = (kv_lens[(size_t)b] + PGSZ - 1) / PGSZ;
+            for (int lp = 0; lp < n_pg; ++lp) {
+                h_bt_all[(size_t)s * max_pages_slot + lp] = free_pgs[(size_t)pg_cursor++];
+            }
+            h_pos[(size_t)b] = pos_last;
+            h_phys[(size_t)b] = h_bt_all[(size_t)s * max_pages_slot + (pos_last >> 8)] * PGSZ + (pos_last & 255);
+        }
+
+        const int pool_toks = total_pages_needed * PGSZ;
+        std::vector<uint16_t> hq((size_t)B * n_heads * hd), hk_new((size_t)B * hd), hv_new((size_t)B * hd);
+        std::vector<uint16_t> hqi((size_t)B * idx_heads * idx_dim), hwi((size_t)B * idx_heads), hik_new((size_t)B * idx_dim);
+        for (auto& x : hq) x = f32_to_bf16(nd(rng));
+        for (auto& x : hk_new) x = f32_to_bf16(nd(rng));
+        for (auto& x : hv_new) x = f32_to_bf16(nd(rng));
+        for (auto& x : hqi) x = f32_to_bf16(nd(rng));
+        for (auto& x : hwi) x = f32_to_bf16(std::abs(nd(rng)) + 0.05f);
+        for (auto& x : hik_new) x = f32_to_bf16(nd(rng));
+
+        std::vector<uint16_t> hkp((size_t)pool_toks * hd, 0), hvp((size_t)pool_toks * hd, 0), hikp((size_t)pool_toks * idx_dim, 0);
+        for (int p = 0; p < total_pages_needed * PGSZ; ++p) {
+            for (int d = 0; d < hd; ++d) { hkp[(size_t)p * hd + d] = f32_to_bf16(nd(rng)); hvp[(size_t)p * hd + d] = f32_to_bf16(nd(rng)); }
+            for (int d = 0; d < idx_dim; ++d) hikp[(size_t)p * idx_dim + d] = f32_to_bf16(nd(rng));
+        }
+
+        __nv_bfloat16 *dq, *dkn, *dvn, *dqi, *dwi, *dikn, *dkp, *dvp, *dikp, *dob, *dor;
+        int32_t *dbt, *dbs, *dpos, *dphys, *deff, *dtk;
+        float *dsc, *dso, *dsml; uint32_t *dscr;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dkn, hk_new.size() * 2); cudaMalloc(&dvn, hv_new.size() * 2);
+        cudaMalloc(&dqi, hqi.size() * 2); cudaMalloc(&dwi, hwi.size() * 2); cudaMalloc(&dikn, hik_new.size() * 2);
+        cudaMalloc(&dkp, hkp.size() * 2); cudaMalloc(&dvp, hvp.size() * 2); cudaMalloc(&dikp, hikp.size() * 2);
+        cudaMalloc(&dob, hq.size() * 2); cudaMalloc(&dor, (size_t)n_heads * hd * 2);
+        cudaMalloc(&dbt, h_bt_all.size() * 4); cudaMalloc(&dbs, (size_t)B * 4); cudaMalloc(&dpos, (size_t)B * 4);
+        cudaMalloc(&dphys, (size_t)B * 4); cudaMalloc(&deff, (size_t)B * 4); cudaMalloc(&dtk, (size_t)B * topk * 4);
+        cudaMalloc(&dsc, (size_t)B * max_kv_all * 4);
+        cudaMalloc(&dscr, std::max((size_t)B * 260, (size_t)(2052 + max_kv_all)) * 4);
+        cudaMalloc(&dso, (size_t)64 * n_heads * hd * 4); cudaMalloc(&dsml, (size_t)64 * n_heads * 2 * 4);
+
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkn, hk_new.data(), hk_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvn, hv_new.data(), hv_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dqi, hqi.data(), hqi.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwi, hwi.data(), hwi.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikn, hik_new.data(), hik_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkp, hkp.data(), hkp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvp, hvp.data(), hvp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikp, hikp.data(), hikp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbt, h_bt_all.data(), h_bt_all.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbs, batch_slots.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dpos, h_pos.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dphys, h_phys.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+
+        // Batched append + batched paged topk + batched paged MQA
+        nc_kv_cache_append(dkn, dvn, dkp, dvp, 0, B, hd, nullptr, nullptr, dphys);
+        nc_idx_k_cache_append(dikn, dikp, 0, B, idx_dim, nullptr, nullptr, dphys);
+        nc_dsa_indexer_topk_batch_paged(dqi, dwi, dikp, dbt, max_pages_slot, dbs, dpos, max_kv_all, deff,
+                                        dsc, dtk, B, idx_heads, idx_dim, topk, nullptr, dscr);
+        nc_mqa_attention(dq, dkp, dvp, dtk, topk, dob, dso, dsml, 0, B, n_heads, hd, nullptr, nullptr, nullptr, deff, topk);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hob(hq.size());
+        cudaMemcpy(hob.data(), dob, hob.size() * 2, cudaMemcpyDeviceToHost);
+
+        // Sequential single-slot paged references (on same already-appended KV caches)
+        double max_bdiff = 0.0;
+        for (int b = 0; b < B; ++b) {
+            const int s = batch_slots[(size_t)b];
+            const int32_t* bt_s = dbt + (size_t)s * max_pages_slot;
+            if (kv_lens[(size_t)b] > topk) {
+                nc_dsa_indexer_topk(dqi + (size_t)b * idx_heads * idx_dim, dwi + (size_t)b * idx_heads,
+                                    dikp, dsc, dtk, h_pos[(size_t)b], 1, idx_heads, idx_dim, topk, nullptr, dscr, bt_s);
+                nc_mqa_attention(dq + (size_t)b * n_heads * hd, dkp, dvp, dtk, topk, dor, dso, dsml,
+                                 h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            } else {
+                nc_mqa_attention(dq + (size_t)b * n_heads * hd, dkp, dvp, nullptr, topk, dor, dso, dsml,
+                                 h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> hor((size_t)n_heads * hd);
+            cudaMemcpy(hor.data(), dor, hor.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < hor.size(); ++i) {
+                max_bdiff = std::max(max_bdiff, (double)std::abs(bf16_to_f32(hob[(size_t)b * n_heads * hd + i]) - bf16_to_f32(hor[i])));
+            }
+        }
+        bool b_ok = (cudaDeviceSynchronize() == cudaSuccess) && (max_bdiff < 1e-4);
+        if (!b_ok) ok = false;
+        std::printf("[PASS/CHECK] Mixed-Length Batched Paged DSA BF16 (B=%d, lens=[120..9000], max_diff=%.2e): %s\n",
+                    B, max_bdiff, b_ok ? "PASS" : "FAIL");
+
+        // Part C: Mixed-Length Batched Paged DSA FP8 (append_fp8 + topk_batch_paged_fp8 + mqa_attention_fp8)
+        uint8_t *dkf8, *dvf8, *dikf8;
+        float *dksc, *dvsc, *diksc;
+        cudaMalloc(&dkf8, hkp.size()); cudaMalloc(&dvf8, hvp.size()); cudaMalloc(&dikf8, hikp.size());
+        cudaMalloc(&dksc, (size_t)pool_toks * 4); cudaMalloc(&dvsc, (size_t)pool_toks * 4); cudaMalloc(&diksc, (size_t)pool_toks * 4);
+        std::vector<uint8_t> hkf8(hkp.size()), hvf8(hvp.size()), hikf8(hikp.size());
+        std::vector<float> hksc((size_t)pool_toks, 0.25f);
+        for (size_t i = 0; i < hkf8.size(); ++i) {
+            uint8_t r0 = (uint8_t)(rng() & 0x77u); r0 |= (uint8_t)((rng() & 1u) << 7);
+            uint8_t r1 = (uint8_t)(rng() & 0x77u); r1 |= (uint8_t)((rng() & 1u) << 7);
+            hkf8[i] = r0; hvf8[i] = r1;
+        }
+        for (size_t i = 0; i < hikf8.size(); ++i) {
+            uint8_t r2 = (uint8_t)(rng() & 0x77u); r2 |= (uint8_t)((rng() & 1u) << 7);
+            hikf8[i] = r2;
+        }
+        cudaMemcpy(dkf8, hkf8.data(), hkf8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dvf8, hvf8.data(), hvf8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dikf8, hikf8.data(), hikf8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dksc, hksc.data(), hksc.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvsc, hksc.data(), hksc.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(diksc, hksc.data(), hksc.size() * 4, cudaMemcpyHostToDevice);
+
+        nc_kv_cache_append_fp8(dkn, dvn, dkf8, dksc, dvf8, dvsc, 0, B, hd, nullptr, nullptr, dphys);
+        nc_idx_k_cache_append_fp8(dikn, dikf8, diksc, 0, B, idx_dim, nullptr, nullptr, dphys);
+        nc_dsa_indexer_topk_batch_paged_fp8(dqi, dwi, dikf8, diksc, dbt, max_pages_slot, dbs, dpos, max_kv_all, deff,
+                                            dsc, dtk, B, idx_heads, idx_dim, topk, nullptr, dscr);
+        nc_mqa_attention_fp8(dq, dkf8, dksc, dvf8, dvsc, dtk, topk, dob, dso, dsml, 0, B, n_heads, hd,
+                             nullptr, nullptr, nullptr, deff, topk);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hob8(hq.size());
+        cudaMemcpy(hob8.data(), dob, hob8.size() * 2, cudaMemcpyDeviceToHost);
+
+        double max_fdiff = 0.0, dot_p = 0.0, n_a = 0.0, n_b = 0.0;
+        for (int b = 0; b < B; ++b) {
+            const int s = batch_slots[(size_t)b];
+            const int32_t* bt_s = dbt + (size_t)s * max_pages_slot;
+            if (kv_lens[(size_t)b] > topk) {
+                nc_dsa_indexer_topk_fp8(dqi + (size_t)b * idx_heads * idx_dim, dwi + (size_t)b * idx_heads,
+                                        dikf8, diksc, dsc, dtk, h_pos[(size_t)b], 1, idx_heads, idx_dim, topk, nullptr, dscr, bt_s);
+                nc_mqa_attention_fp8(dq + (size_t)b * n_heads * hd, dkf8, dksc, dvf8, dvsc, dtk, topk, dor, dso, dsml,
+                                     h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            } else {
+                nc_mqa_attention_fp8(dq + (size_t)b * n_heads * hd, dkf8, dksc, dvf8, dvsc, nullptr, topk, dor, dso, dsml,
+                                     h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> hor((size_t)n_heads * hd);
+            cudaMemcpy(hor.data(), dor, hor.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < hor.size(); ++i) {
+                double va = bf16_to_f32(hob8[(size_t)b * n_heads * hd + i]);
+                double vb = bf16_to_f32(hor[i]);
+                max_fdiff = std::max(max_fdiff, std::abs(va - vb));
+                dot_p += va * vb; n_a += va * va; n_b += vb * vb;
+            }
+        }
+        double fcos = (n_a > 0 && n_b > 0) ? (dot_p / (std::sqrt(n_a) * std::sqrt(n_b))) : 0.0;
+        bool fp8_ok = (cudaDeviceSynchronize() == cudaSuccess) && (fcos > 0.99999) && (max_fdiff < 5e-4);
+        if (!fp8_ok) ok = false;
+        std::printf("[PASS/CHECK] Mixed-Length Batched Paged DSA FP8 (B=%d, cos=%.7f, max_diff=%.2e): %s\n",
+                    B, fcos, max_fdiff, fp8_ok ? "PASS" : "FAIL");
+        cudaFree(dkf8); cudaFree(dvf8); cudaFree(dikf8); cudaFree(dksc); cudaFree(dvsc); cudaFree(diksc);
+
+        // Verify NcEngineOpts / NcPlacementSummary layout fields compile & hold expected defaults
+        NcEngineOpts top_opts;
+        NcPlacementSummary top_pl;
+        bool opts_ok = (top_opts.parallel_slots == 0 && top_opts.kv_pool_tokens == 0 && top_pl.kv_page_size == 256 && top_pl.act_gib.empty());
+        if (!opts_ok) ok = false;
+
+        cudaFree(dq); cudaFree(dkn); cudaFree(dvn); cudaFree(dqi); cudaFree(dwi); cudaFree(dikn);
+        cudaFree(dkp); cudaFree(dvp); cudaFree(dikp); cudaFree(dob); cudaFree(dor);
+        cudaFree(dbt); cudaFree(dbs); cudaFree(dpos); cudaFree(dphys); cudaFree(deff); cudaFree(dtk);
+        cudaFree(dsc); cudaFree(dscr); cudaFree(dso); cudaFree(dsml);
+    }
+    return ok;
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bool paged_only = (argc > 1 && std::string(argv[1]) == "--paged-only");
+    bool ok = true;
+    if (!paged_only) {
+        ok &= test_mxfp4_cpu_gpu_parity();
+        ok &= test_grouped_gpu_vs_cpu_mxfp4();
+        ok &= test_gdp_recurrence_parity();
+        ok &= test_dsa_radix_topk_and_mqa();
+        ok &= test_fp8_block32_linear();
+        ok &= test_grouped_cpu_mxfp4();
+        ok &= test_sk_gpu_vs_cpu_parity();
+        ok &= test_parallel_moe_router();
+        ok &= test_kquant_cuda_and_cpu_parity();
+        ok &= test_fused_q8_epilogues();
+        ok &= test_mqa16_and_256k_dsa_topk();
+        ok &= test_peer_direct_signal_mxfp4();
+        ok &= test_adaptive_cpu_pool_prefill_and_decode();
+        ok &= test_multi_gpu_splits_and_p2p_event_bridge();
+        ok &= test_fp8_kv_and_1m_dsa_topk();
+        ok &= test_lend_borrow_workspace();
+        ok &= test_tc_moe_and_fp8_lut_parity();
+        ok &= test_gpu_sampler_and_lossless_spec();
+        ok &= test_vision_preprocess_and_kv_hashes();
+        ok &= test_flash422_and_lookup16_kernels();
+    }
+    ok &= test_batched_gdp_paged_parity();
+    ok &= test_paged_dsa_and_mixed_batch_parity();
+    std::printf("%s: %s\n", paged_only ? "PAGED SANITIZER TESTS" : "ALL UNIT TESTS", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

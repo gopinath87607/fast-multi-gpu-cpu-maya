@@ -73,6 +73,8 @@ void print_usage() {
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 4, 0 = off)\n"
         "  --eprof 0|1            Load/save .nc_eprof hot-expert cache placement profile (default: 1)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
+        "  --parallel N           Max concurrent paged-KV slots 1..16 (default: 1 CLI, 8 HTTP --port)\n"
+        "  --kv-pool-tokens N     Shared VRAM paged-KV capacity in tokens (default: --ctx; excess swaps to RAM)\n"
         "  --kv-fp8 0|1           Scaled FP8-E4M3 KV + indexer cache (default: 1 = 2x smaller/faster @ 1M ctx)\n"
         "  --dense-fp8 0|1        Quantize BF16 dense linear weights -> FP8 block-32 on load (default: 0)\n"
         "  --head-fp8 -1|0|1      Quantize BF16 LM-head output.weight -> FP8 block-32 (-1=follow --dense-fp8, default: -1)\n"
@@ -323,6 +325,8 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--eprof") opts.eprof = (std::atoi(nx().c_str()) != 0);
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--parallel") opts.parallel_slots = std::max(1, std::min(16, std::atoi(nx().c_str())));
+        else if (a == "--kv-pool-tokens") opts.kv_pool_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv-fp8") opts.kv_fp8 = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dense-fp8") opts.dense_fp8 = (std::atoi(nx().c_str()) != 0);
         else if (a == "--head-fp8") { int v = std::atoi(nx().c_str()); opts.head_fp8 = (v < 0) ? -1 : (v ? 1 : 0); }
@@ -371,6 +375,10 @@ int main(int argc, char** argv) {
         }
         double ts = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);
+    }
+
+    if (opts.parallel_slots <= 0) {
+        opts.parallel_slots = (http_port > 0) ? 8 : 1;
     }
 
     NcEngine eng;
@@ -502,6 +510,49 @@ int main(int argc, char** argv) {
                                  100.0 * (double)spec_accepted / std::max<double>(1.0, (double)spec_drafted),
                                  (double)(spec_accepted + spec_steps) / (double)spec_steps);
                 }
+                std::fflush(stdout);
+            }
+            if (opts.parallel_slots > 1 && (int64_t)opts.parallel_slots * (pp_n + bench_tg) <= opts.max_ctx * 16LL) {
+                const int B = opts.parallel_slots;
+                eng.reset_state();
+                eng.reset_stats();
+                std::vector<int> cur_toks((size_t)B, 0);
+                std::vector<std::mt19937_64> rngs((size_t)B);
+                for (int s = 0; s < B; ++s) rngs[(size_t)s].seed(seed + (uint64_t)s);
+                auto bp0 = std::chrono::steady_clock::now();
+                for (int s = 0; s < B; ++s) {
+                    if (!eng.forward_slot_tokens(s, cur_prompt.data(), pp_n, false, nullptr, &cur_toks[(size_t)s], err)) {
+                        std::fprintf(stderr, "BENCH ERROR (batch pp slot %d): %s\n", s, err.c_str());
+                        return 1;
+                    }
+                }
+                auto bp1 = std::chrono::steady_clock::now();
+                double bpp_tps = (double)(B * pp_n) / std::max(1e-9, std::chrono::duration<double>(bp1 - bp0).count());
+
+                eng.reset_stats();
+                std::vector<NcBatchStepItem> items((size_t)B);
+                auto btg0 = std::chrono::steady_clock::now();
+                for (int g = 0; g < bench_tg; ++g) {
+                    for (int s = 0; s < B; ++s) {
+                        if (cur_toks[(size_t)s] == TekkenTokenizer::ID_EOS) cur_toks[(size_t)s] = 1500 + ((s + g) % 5000);
+                        items[(size_t)s] = {s, cur_toks[(size_t)s], 0.0f, 1.0f, 0.005f, 0, &rngs[(size_t)s]};
+                    }
+                    std::vector<int> nxts;
+                    if (!eng.step_batch_slots(items, nxts, err)) {
+                        std::fprintf(stderr, "BENCH ERROR (batch tg step %d): %s\n", g, err.c_str());
+                        return 1;
+                    }
+                    cur_toks = std::move(nxts);
+                }
+                auto btg1 = std::chrono::steady_clock::now();
+                double btg_s = std::chrono::duration<double>(btg1 - btg0).count();
+                double btg_tps = (double)(B * bench_tg) / std::max(1e-9, btg_s);
+                const auto& bst = eng.stats();
+                double bhit = bst.total_expert_lookups > 0
+                    ? (100.0 * (double)(bst.vram_expert_hits + bst.peer_expert_hits) / (double)bst.total_expert_lookups) : 0.0;
+                std::printf("| Batch x%d | %d | %d | %d | %.2f | %.2f (%.2f/req) | %.1f%% | %llu |\n",
+                            B, eng.placement().num_gpus, pp_n, B * bench_tg, bpp_tps,
+                            btg_tps, btg_tps / B, bhit, (unsigned long long)bst.lru_promotions);
                 std::fflush(stdout);
             }
         }

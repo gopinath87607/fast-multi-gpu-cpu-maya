@@ -167,6 +167,11 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 
+void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st_base, const __nv_bfloat16* q_w, int dq,
+                                  const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st_base, const __nv_bfloat16* k_w, int dk,
+                                  const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st_base, const __nv_bfloat16* v_w, int dv,
+                                  const int32_t* d_batch_slots, int B, cudaStream_t stream);
+
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
@@ -174,24 +179,48 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
+void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                             const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                             const float* A_log, const float* dt_bias,
+                             float* ssm_base, int64_t slot_ssm_stride, __nv_bfloat16* out,
+                             const int32_t* d_batch_slots, int B, int n_heads, int dk, int dv, int n_hh,
+                             float decay_lower_bound, cudaStream_t stream,
+                             bool neg_exp_a_prebaked = false, bool hh_outer = false);
+
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
+static constexpr int NC_KV_PAGE_SHIFT = 8;
+static constexpr int NC_KV_PAGE_SIZE  = 1 << NC_KV_PAGE_SHIFT; // 256 tokens/page
+static constexpr int NC_KV_PAGE_MASK  = NC_KV_PAGE_SIZE - 1;
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-                        int pos_start, int T, int head_dim, cudaStream_t stream);
+                        int pos_start, int T, int head_dim, cudaStream_t stream,
+                        const int32_t* d_block_table = nullptr, const int32_t* d_phys_pos = nullptr);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+                           int pos_start, int T, int idx_dim, cudaStream_t stream,
+                           const int32_t* d_block_table = nullptr, const int32_t* d_phys_pos = nullptr);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch = nullptr);
+                         cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+                         const int32_t* d_block_table = nullptr);
+
+void nc_dsa_indexer_topk_batch_paged(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                     const __nv_bfloat16* idx_k_cache,
+                                     const int32_t* d_block_tables, int max_pages,
+                                     const int32_t* d_batch_slots, const int32_t* d_batch_pos,
+                                     int max_kv_all, int32_t* d_eff_kv_lens,
+                                     float* score_scratch, int32_t* topk_out,
+                                     int B, int idx_heads, int idx_dim, int topk,
+                                     cudaStream_t stream, uint32_t* topk_scratch = nullptr);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -200,23 +229,38 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       float* split_out_scratch, float* split_ml_scratch,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
-                      uint8_t* out_act_q8 = nullptr);
+                      uint8_t* out_act_q8 = nullptr,
+                      const int32_t* d_block_table = nullptr,
+                      const int32_t* d_kv_lens = nullptr,
+                      int max_kv_hint = 0);
 
 // ---- Scaled FP8-E4M3 KV + Indexer Cache (2x smaller/faster @ 1M context!) ----
 void nc_kv_cache_append_fp8(const __nv_bfloat16* k, const __nv_bfloat16* v,
                             uint8_t* k_cache, float* k_scale,
                             uint8_t* v_cache, float* v_scale,
-                            int pos_start, int T, int head_dim, cudaStream_t stream);
+                            int pos_start, int T, int head_dim, cudaStream_t stream,
+                            const int32_t* d_block_table = nullptr, const int32_t* d_phys_pos = nullptr);
 
 void nc_idx_k_cache_append_fp8(const __nv_bfloat16* k_idx,
                                uint8_t* idx_k_cache, float* idx_k_scale,
-                               int pos_start, int T, int idx_dim, cudaStream_t stream);
+                               int pos_start, int T, int idx_dim, cudaStream_t stream,
+                               const int32_t* d_block_table = nullptr, const int32_t* d_phys_pos = nullptr);
 
 void nc_dsa_indexer_topk_fp8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                              const uint8_t* idx_k_cache, const float* idx_k_scale,
                              float* score_scratch, int32_t* topk_out,
                              int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                             cudaStream_t stream, uint32_t* topk_scratch = nullptr);
+                             cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+                             const int32_t* d_block_table = nullptr);
+
+void nc_dsa_indexer_topk_batch_paged_fp8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                         const uint8_t* idx_k_cache, const float* idx_k_scale,
+                                         const int32_t* d_block_tables, int max_pages,
+                                         const int32_t* d_batch_slots, const int32_t* d_batch_pos,
+                                         int max_kv_all, int32_t* d_eff_kv_lens,
+                                         float* score_scratch, int32_t* topk_out,
+                                         int B, int idx_heads, int idx_dim, int topk,
+                                         cudaStream_t stream, uint32_t* topk_scratch = nullptr);
 
 void nc_mqa_attention_fp8(const __nv_bfloat16* q,
                           const uint8_t* k_cache, const float* k_scale,
@@ -226,7 +270,10 @@ void nc_mqa_attention_fp8(const __nv_bfloat16* q,
                           float* split_out_scratch, float* split_ml_scratch,
                           int pos_start, int T, int n_heads, int head_dim,
                           cudaStream_t stream,
-                          uint8_t* out_act_q8 = nullptr);
+                          uint8_t* out_act_q8 = nullptr,
+                          const int32_t* d_block_table = nullptr,
+                          const int32_t* d_kv_lens = nullptr,
+                          int max_kv_hint = 0);
 
 void nc_fp8_roundtrip_test(const float* d_in, float* d_out, int n, cudaStream_t stream);
 
