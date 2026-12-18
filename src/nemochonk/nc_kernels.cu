@@ -760,11 +760,13 @@ __global__ void k_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __re
 // ============================================================================
 // 3. Vectorized BF16 GEMV (M=1 fast path + M<=4) + Multi-SM cuBLAS TC GEMM
 // ============================================================================
+// Vectorized 1-row, 2-row, and 4-row BF16 GEMV (amortizes A loads 4x for LM head & dense M=1!)
 template <typename OutT>
-__global__ void k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
-                               const __nv_bfloat16* __restrict__ W,
-                               OutT* __restrict__ C,
-                               int N, int K) {
+__global__ void __launch_bounds__(128, 8)
+k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
+               const __nv_bfloat16* __restrict__ W,
+               OutT* __restrict__ C,
+               int N, int K) {
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     const int row         = blockIdx.x * 4 + warp_in_blk;
@@ -794,11 +796,119 @@ __global__ void k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+__device__ __forceinline__ float bf16_dot8_f32(
+    const uint4& wv,
+    const float2& a0, const float2& a1, const float2& a2, const float2& a3) {
+    float2 w0 = nc_bf162_to_f32x2_dev(wv.x);
+    float2 w1 = nc_bf162_to_f32x2_dev(wv.y);
+    float2 w2 = nc_bf162_to_f32x2_dev(wv.z);
+    float2 w3 = nc_bf162_to_f32x2_dev(wv.w);
+    return fmaf(w0.x, a0.x, fmaf(w0.y, a0.y,
+           fmaf(w1.x, a1.x, fmaf(w1.y, a1.y,
+           fmaf(w2.x, a2.x, fmaf(w2.y, a2.y,
+           fmaf(w3.x, a3.x, w3.y * a3.y)))))));
+}
+
 template <typename OutT>
-__global__ void k_bf16_gemv_vec(const __nv_bfloat16* __restrict__ A,
-                                const __nv_bfloat16* __restrict__ W,
-                                OutT* __restrict__ C,
-                                int M, int N, int K) {
+__global__ void __launch_bounds__(128, 6)
+k_bf16_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
+                  const __nv_bfloat16* __restrict__ W,
+                  OutT* __restrict__ C,
+                  int N, int K) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row0        = (blockIdx.x * 4 + warp_in_blk) * 4;
+    if (row0 >= N) return;
+
+    const int K8 = K >> 3;
+    const uint4* w_r0 = reinterpret_cast<const uint4*>(W + (int64_t)row0 * K);
+    const uint4* w_r1 = w_r0 + K8;
+    const uint4* w_r2 = w_r1 + K8;
+    const uint4* w_r3 = w_r2 + K8;
+    const uint4* a_row = reinterpret_cast<const uint4*>(A);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int j = lane; j < K8; j += 32) {
+        uint4 av = __ldg(a_row + j);
+        uint4 wv0 = __ldg(w_r0 + j);
+        uint4 wv1 = __ldg(w_r1 + j);
+        uint4 wv2 = __ldg(w_r2 + j);
+        uint4 wv3 = __ldg(w_r3 + j);
+        float2 a0 = nc_bf162_to_f32x2_dev(av.x);
+        float2 a1 = nc_bf162_to_f32x2_dev(av.y);
+        float2 a2 = nc_bf162_to_f32x2_dev(av.z);
+        float2 a3 = nc_bf162_to_f32x2_dev(av.w);
+        acc0 += bf16_dot8_f32(wv0, a0, a1, a2, a3);
+        acc1 += bf16_dot8_f32(wv1, a0, a1, a2, a3);
+        acc2 += bf16_dot8_f32(wv2, a0, a1, a2, a3);
+        acc3 += bf16_dot8_f32(wv3, a0, a1, a2, a3);
+    }
+    float s0 = warp_reduce_sum(acc0);
+    float s1 = warp_reduce_sum(acc1);
+    float s2 = warp_reduce_sum(acc2);
+    float s3 = warp_reduce_sum(acc3);
+    if (lane == 0) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            C[row0 + 0] = nc_f32_to_bf16_dev(s0);
+            C[row0 + 1] = nc_f32_to_bf16_dev(s1);
+            C[row0 + 2] = nc_f32_to_bf16_dev(s2);
+            C[row0 + 3] = nc_f32_to_bf16_dev(s3);
+        } else {
+            C[row0 + 0] = s0;
+            C[row0 + 1] = s1;
+            C[row0 + 2] = s2;
+            C[row0 + 3] = s3;
+        }
+    }
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(128, 8)
+k_bf16_gemv_m1_2r(const __nv_bfloat16* __restrict__ A,
+                  const __nv_bfloat16* __restrict__ W,
+                  OutT* __restrict__ C,
+                  int N, int K) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row0        = (blockIdx.x * 4 + warp_in_blk) * 2;
+    if (row0 >= N) return;
+
+    const int K8 = K >> 3;
+    const uint4* w_r0 = reinterpret_cast<const uint4*>(W + (int64_t)row0 * K);
+    const uint4* w_r1 = w_r0 + K8;
+    const uint4* a_row = reinterpret_cast<const uint4*>(A);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int j = lane; j < K8; j += 32) {
+        uint4 av = __ldg(a_row + j);
+        uint4 wv0 = __ldg(w_r0 + j);
+        uint4 wv1 = __ldg(w_r1 + j);
+        float2 a0 = nc_bf162_to_f32x2_dev(av.x);
+        float2 a1 = nc_bf162_to_f32x2_dev(av.y);
+        float2 a2 = nc_bf162_to_f32x2_dev(av.z);
+        float2 a3 = nc_bf162_to_f32x2_dev(av.w);
+        acc0 += bf16_dot8_f32(wv0, a0, a1, a2, a3);
+        acc1 += bf16_dot8_f32(wv1, a0, a1, a2, a3);
+    }
+    float s0 = warp_reduce_sum(acc0);
+    float s1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            C[row0 + 0] = nc_f32_to_bf16_dev(s0);
+            C[row0 + 1] = nc_f32_to_bf16_dev(s1);
+        } else {
+            C[row0 + 0] = s0;
+            C[row0 + 1] = s1;
+        }
+    }
+}
+
+template <typename OutT, int MAX_M = 8>
+__global__ void __launch_bounds__(128, 4)
+k_bf16_gemv_vec(const __nv_bfloat16* __restrict__ A,
+                const __nv_bfloat16* __restrict__ W,
+                OutT* __restrict__ C,
+                int M, int N, int K) {
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     const int row         = blockIdx.x * 4 + warp_in_blk;
@@ -807,7 +917,9 @@ __global__ void k_bf16_gemv_vec(const __nv_bfloat16* __restrict__ A,
     const int K8 = K >> 3;
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
 
-    float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
     for (int j = lane; j < K8; j += 32) {
         uint4 wv = __ldg(w_row + j);
         float2 w0 = nc_bf162_to_f32x2_dev(wv.x);
@@ -816,7 +928,7 @@ __global__ void k_bf16_gemv_vec(const __nv_bfloat16* __restrict__ A,
         float2 w3 = nc_bf162_to_f32x2_dev(wv.w);
 
         #pragma unroll
-        for (int m = 0; m < 6; ++m) {
+        for (int m = 0; m < MAX_M; ++m) {
             if (m >= M) break;
             const uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + j);
             float2 a0 = nc_bf162_to_f32x2_dev(av.x);
@@ -830,7 +942,7 @@ __global__ void k_bf16_gemv_vec(const __nv_bfloat16* __restrict__ A,
         }
     }
     #pragma unroll
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < MAX_M; ++m) {
         if (m >= M) break;
         float s = warp_reduce_sum(acc[m]);
         if (lane == 0) {
@@ -847,11 +959,21 @@ void nc_bf16_linear(cublasHandle_t handle,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
                     __nv_bfloat16* sm75_scratch) {
     if (M == 1 && (K & 7) == 0) {
-        k_bf16_gemv_m1<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
+        if ((N & 3) == 0 && N >= 2048) {
+            k_bf16_gemv_m1_4r<__nv_bfloat16><<<(N + 15) / 16, 128, 0, stream>>>(A, W, C, N, K);
+        } else if ((N & 1) == 0 && N >= 256) {
+            k_bf16_gemv_m1_2r<__nv_bfloat16><<<(N + 7) / 8, 128, 0, stream>>>(A, W, C, N, K);
+        } else {
+            k_bf16_gemv_m1<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
+        }
         return;
     }
-    if (M <= 6 && (K & 7) == 0) {
-        k_bf16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
+    if (M <= 8 && (K & 7) == 0) {
+        k_bf16_gemv_vec<__nv_bfloat16, 8><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
+        return;
+    }
+    if (M <= 16 && (K & 7) == 0) {
+        k_bf16_gemv_vec<__nv_bfloat16, 16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
         return;
     }
     cublasSetStream(handle, stream);
@@ -886,9 +1008,9 @@ void nc_bf16_linear(cublasHandle_t handle,
         k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, nc);
     } else {
         // Safe fallback if no sm_75 scratch supplied
-        for (int m = 0; m < M; m += 4) {
-            int mc = (M - m < 4) ? (M - m) : 4;
-            k_bf16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
+        for (int m = 0; m < M; m += 8) {
+            int mc = (M - m < 8) ? (M - m) : 8;
+            k_bf16_gemv_vec<__nv_bfloat16, 8><<<(N + 3) / 4, 128, 0, stream>>>(
                 A + (int64_t)m * K, W, C + (int64_t)m * N, mc, N, K);
         }
     }
@@ -899,11 +1021,21 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch) {
     if (M == 1 && (K & 7) == 0) {
-        k_bf16_gemv_m1<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
+        if ((N & 3) == 0 && N >= 2048) {
+            k_bf16_gemv_m1_4r<float><<<(N + 15) / 16, 128, 0, stream>>>(A, W, C, N, K);
+        } else if ((N & 1) == 0 && N >= 256) {
+            k_bf16_gemv_m1_2r<float><<<(N + 7) / 8, 128, 0, stream>>>(A, W, C, N, K);
+        } else {
+            k_bf16_gemv_m1<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, N, K);
+        }
         return;
     }
-    if (M <= 6 && (K & 7) == 0) {
-        k_bf16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
+    if (M <= 8 && (K & 7) == 0) {
+        k_bf16_gemv_vec<float, 8><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
+        return;
+    }
+    if (M <= 16 && (K & 7) == 0) {
+        k_bf16_gemv_vec<float, 16><<<(N + 3) / 4, 128, 0, stream>>>(A, W, C, M, N, K);
         return;
     }
     cublasSetStream(handle, stream);
@@ -934,9 +1066,9 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                      C, CUDA_R_32F, N,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     } else {
-        for (int m = 0; m < M; m += 4) {
-            int mc = (M - m < 4) ? (M - m) : 4;
-            k_bf16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
+        for (int m = 0; m < M; m += 8) {
+            int mc = (M - m < 8) ? (M - m) : 8;
+            k_bf16_gemv_vec<float, 8><<<(N + 3) / 4, 128, 0, stream>>>(
                 A + (int64_t)m * K, W, C + (int64_t)m * N, mc, N, K);
         }
     }
@@ -1210,12 +1342,13 @@ k_fp8_block32_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
     }
 }
 
-template <typename OutT>
-__global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
-                                       const uint8_t* __restrict__ W_fp8,
-                                       const uint8_t* __restrict__ W_e8m0,
-                                       OutT* __restrict__ C,
-                                       int M, int N, int K) {
+template <typename OutT, int MAX_M = 8>
+__global__ void __launch_bounds__(128, 4)
+k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
+                       const uint8_t* __restrict__ W_fp8,
+                       const uint8_t* __restrict__ W_e8m0,
+                       OutT* __restrict__ C,
+                       int M, int N, int K) {
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     const int row         = blockIdx.x * 4 + warp_in_blk;
@@ -1225,7 +1358,9 @@ __global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     const uint4* w_row = reinterpret_cast<const uint4*>(W_fp8 + (int64_t)row * K);
     const uint8_t* s_row = W_e8m0 + (int64_t)row * (K >> 5);
 
-    float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
     for (int j = lane; j < K16; j += 32) {
         uint4 wv = __ldg(w_row + j);
         float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1)));
@@ -1236,7 +1371,7 @@ __global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
 
         const int kbase = j << 4;
         #pragma unroll
-        for (int m = 0; m < 6; ++m) {
+        for (int m = 0; m < MAX_M; ++m) {
             if (m >= M) break;
             const uint4* a_ptr = reinterpret_cast<const uint4*>(A + (int64_t)m * K + kbase);
             uint4 av0 = __ldg(a_ptr + 0);
@@ -1256,7 +1391,7 @@ __global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
         }
     }
     #pragma unroll
-    for (int m = 0; m < 6; ++m) {
+    for (int m = 0; m < MAX_M; ++m) {
         if (m >= M) break;
         float s = warp_reduce_sum(acc[m]);
         if (lane == 0) {
@@ -1342,8 +1477,12 @@ void nc_linear(cublasHandle_t handle,
         }
         return;
     }
-    if (M <= 6 && (W.K & 15) == 0) {
-        k_fp8_block32_gemv_vec<__nv_bfloat16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+    if (M <= 8 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<__nv_bfloat16, 8><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+        return;
+    }
+    if (M <= 16 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<__nv_bfloat16, 16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
     int64_t total = (int64_t)W.N * W.K;
@@ -1394,8 +1533,12 @@ void nc_linear_f32(cublasHandle_t handle,
         }
         return;
     }
-    if (M <= 6 && (W.K & 15) == 0) {
-        k_fp8_block32_gemv_vec<float><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+    if (M <= 8 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<float, 8><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+        return;
+    }
+    if (M <= 16 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<float, 16><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
     int64_t total = (int64_t)W.N * W.K;
@@ -2793,8 +2936,8 @@ k_dsa_indexer_scores_tile8_fp8(const __nv_bfloat16* __restrict__ q_idx,
     const int hw = tid >> 4;
     const int slane = tid & 15;
 
-    __shared__ uint4 s_q[8][4][16];
-    __shared__ float s_w[8][4];
+    __shared__ uint4 s_q[8][8][16];
+    __shared__ float s_w[8][8];
     __shared__ float s_lut[256];
 
     for (int i = tid; i < 256; i += blockDim.x) {
@@ -2871,7 +3014,7 @@ void nc_dsa_indexer_topk_fp8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_
         dim3 grid((max_kv + 63) / 64, (T + 15) / 16);
         k_dsa_indexer_scores_fp8_tc<16><<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, idx_k_scale, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
-    } else if (T >= 4 && idx_heads <= 4) {
+    } else if (T >= 4 && idx_heads <= 8) {
         dim3 grid((max_kv + 7) / 8, (T + 7) / 8);
         k_dsa_indexer_scores_tile8_fp8<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, idx_k_scale, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
@@ -3247,6 +3390,7 @@ k_mqa_attn_mqa16_fp8_tc(const __nv_bfloat16* __restrict__ q,
                 sp_row += __shfl_xor_sync(0xFFFFFFFFu, sp_row, 1);
                 s_p[sr][c0]     = nc_f32_to_bf16_dev(p0);
                 s_p[sr][c0 + 1] = nc_f32_to_bf16_dev(p1);
+                __syncwarp();
                 if ((tid & 7) == 0) {
                     s_m[sr]     = new_max;
                     s_l[sr]     = fmaf(s_l[sr], alpha, sp_row);

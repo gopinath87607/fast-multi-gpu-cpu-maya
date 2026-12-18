@@ -110,6 +110,7 @@ private:
     std::condition_variable idle_cv_;
     std::atomic<int> idle_sleepers_{0};
     void wake_idle();
+    int spin_us_ = 800;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
@@ -138,9 +139,14 @@ private:
     std::vector<uint8_t> tls_touched_;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
+    int cur_active_ = 1;
+    bool cur_direct_t1_ = false;
 
     // Persistent async coordinator thread for GPU/CPU overlap
     std::thread async_thread_;
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
+    std::atomic<int> async_sleeping_{0};
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
     const CpuExpertGroup* async_groups_ = nullptr;
@@ -156,6 +162,8 @@ private:
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
                          const float* x, int K) noexcept;
+// Runtime-dispatched vectorized clamped ReLU^2 activation
+void nc_clamped_relu2_vec(float* y, int n, float clamp_scale) noexcept;
 
 // Internal AVX2+FMA hooks (compiled in nc_cpu_mxfp4_avx2.cpp, called only when nc_cpu_has_avx2())
 #if defined(NC_HAVE_AVX2_TU)
@@ -178,6 +186,7 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+void nc_clamped_relu2_vec_avx2_impl(float* y, int n, float clamp_scale) noexcept;
 #endif
 
 }  // namespace strata::nemochonk

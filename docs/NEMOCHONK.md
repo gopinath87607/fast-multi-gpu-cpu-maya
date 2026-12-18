@@ -152,7 +152,13 @@ Peak short/long-form highlights (`PL 280W`):
 Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x16)` + Dual Xeon E5-2680 v4 (`28` physical / `56` logical cores across NUMA nodes `0` and `1`, CUDA `13.x`):
 
 ### Architecture & Speed Optimizations
-- **Lend & Borrow 4-phase Union Workspace (`nc_borrow.hpp`)**: Aliases non-overlapping Phase 1 (GDP), Phase 2 (DSA + Indexer), Phase 3 (Dense), and Phase 4 (MoE) scratch into a single union arena (`~0.97–1.00 GiB/GPU` borrowed from slot-major MoE tail only during multi-token prefill), restoring hot tail experts sorted descending by `expert_hits` (`borrow_end_all()`) and holding **`8,459/14,336` (`59.0%`)** experts resident in VRAM for decode at `1M` context (`--ctx 1048576`).
+- **Zero-Wait Decode Graphs, Aged-LFU Pinned-DMA Promo & Project-Maya `v1.2.24` Speedups (`nc_engine.cu`, `nc_cpu_mxfp4*.cpp`, `nc_kernels.cu`)**:
+  - **`T=1` CUDA Graphs (`STRATA_NC_GRAPHS=1`)**: Captures per-block sub-graphs (`graph_router_t1`, `graph_gdp_shared_t1`, `graph_dense_t1`, `graph_moe_up_t1`) across all 40 blocks, trimming host kernel-launch overhead between CPU/GPU waits.
+  - **Pinned Direct-DMA + Aged-LFU + `T<32` Rate Limit**: Skips the 4.8 MB `memcpy` staging ring whenever `host_arena.cuda_pinned` is active, applies periodic `>>= 1` Aged-LFU decay (`token_tick >> 8`), and caps decode/verify promotions (`STRATA_NC_PROMO_BUDGET`, default `2/step` for `T < 32`) so PCIe Gen3 x8 links never choke `ev_router` / `bridge` traffic (raising Base `--promote 4` from `33.47` -> `47.19 tok/s`).
+  - **Disjoint Static AVX2 + SIMD `clamped_relu2` + Zero-Spin**: Separated `async_cv_` / `idle_cv_` removes thundering-herd futex wakes on `start_groups_async`; `cur_direct_t1_` statically partitions `W1` and assigns disjoint output rows per thread on `W2` (`0` atomics, `0` `tls_out_` reduction); `nc_clamped_relu2_vec_avx2_impl` vectorizes `clamped_relu2` with bit-exact BF16 rounding (`max_rel=0.00e+00`); and `STRATA_NC_CPU_SPIN_US=800` drops idle `%CPU` to **`0.0%`**.
+  - **`.nc_eprof` Hot-Expert Preloading (`--eprof 1`, Project-Maya `NCEPROF1` format)**: Automatically saves and reloads per-layer `NCEPROF1` hit counts (`80% recent / 20% historical` blend atomic write), preloading the hottest ~59% experts straight into VRAM from token #1 (`92.0%` hit -> **`49.86 tok/s`** Base `--promote 4`, `139.89 tok/s` `pp256`, **`55.13 tok/s`** Spec code chat).
+  - **Lookup-16 TensorCore Verify & `Flash-422B` Readiness**: Templated `k_bf16_gemv_vec<8/16>` + `k_fp8_block32_gemv_vec<8/16>` support zero-scratch verification up to `--lookup-max-t 16` (`min_cos=1.0000000`), `--head-fp8 -1|0|1` cuts RTX 3060 LM-head time `4.80 -> 2.50 ms`, `k_mqa_attn_mqa16_fp8_tc` passes `compute-sanitizer --tool racecheck` with `0` hazards after adding `__syncwarp()`, and `nc_safetensors.hpp` + `nc_kernels.cu` handle `NemoChonk-Flash-422B` (`52` blocks, `FfnKind::NONE` block 2, `idx_heads=8`, `POSIX_FADV_DONTNEED` streaming load).
+- **Lend & Borrow 4-phase Union Workspace (`nc_borrow.hpp`)**: Aliases non-overlapping Phase 1 (GDP), Phase 2 (DSA + Indexer), Phase 3 (Dense), and Phase 4 (MoE) scratch into a single union arena (`~0.97–1.00 GiB/GPU` borrowed from slot-major MoE tail only during multi-token prefill), restoring hot tail experts sorted descending by `expert_hits` (`borrow_end_all()`) and holding **`8,451/14,336` (`58.9%`)** experts resident in VRAM for decode at `1M` context (`--ctx 1048576`).
 - **TensorCore MXFP4 + BF16-TC DSA Indexer (`nc_kernels.cu`)**: `M_tile=64` WMMA MXFP4 prefill (`cos=1.0000000`), `M_Q=32` BF16 WMMA Lightning Indexer + batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`, zero spills), 128-thread parallel softmax in `k_mqa_attn_mqa16_fp8_tc`, and `N>=2048` 4-row FP8 decode GEMV (`k_fp8_block32_gemv_m1_4r`).
 - **Heterogeneous 4-GPU Auto-Balancer (`{10, 9, 10, 11}`)**: Balances 40 blocks cleanly across mixed 8 GB + 12 GB cards (accounting for DSA KV cache + `output.weight` on GPU 3 and synchronizing `ev_mixer_done` before `copy_stream` prefill expert staging).
 - **Per-NUMA-Node RAM Split & Zero-Spin CPU Pools (`nc_engine.cu`, `nc_cpu_mxfp4.cpp`)**: Binds each MoE layer's `HostArena` (`MPOL_BIND` with 85% node-avail headroom guard) and per-GPU `cudaMallocHost` staging buffers (`ScopedNumaBind`) to each GPU's local PCIe NUMA node (`CUDA 0, 2 -> node 0`; `CUDA 1, 3 -> node 1`), paired with core-pinned `CpuMxfp4Pool` per-socket pools (`node0=22.31 GiB/13t`, `node1=22.31 GiB/13t`, reserving Core 0 (`CPU 0,28` & `CPU 14,42`) for CUDA dispatch + HTTP and parking HT siblings cleanly by default (`STRATA_NC_CPU_HT=1` to opt in)). Removing the 8M-iteration spin + `sched_yield()` burn dropped host CPU usage from `95.7% usr + 4.3% sys` (`0%` idle) to **`0.13%` usr (`99.80%` idle)** idle and **`4.3%–8.4%` usr (`91.3%–95.5%` idle)** during live multi-GPU decode (`VmSwap: 0 kB`).
@@ -164,7 +170,9 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 
 | Benchmark (`--vram-reserve-gb 0.35`) | Prompt (tok) | Gen (tok) | Prefill (`pp`) | Decode (`tg`) | VRAM Hit% | Host / Swap |
 |---|---:|---:|---:|---:|---:|---|
-| Short Warmup (`--repeats 2`) | 512 | 256 | 189.96 / 280.51 tok/s | 36.64 / 37.79 tok/s | 90.5% / 91.7% | `44.62 GiB` (`22.31+22.31`) |
+| Base `STRATA_NC_GRAPHS` + `.nc_eprof` warm (`--promote 4 --spec none`) | 256 / 2K / 4K | 128 | **139.89 / 674.29 / 869.25 tok/s** | **49.86 / 48.21 / 47.91 tok/s** | **92.0% / 91.7% / 90.2%** | `2.75 ms` `cpu_wait` (`0.0%` idle CPU) |
+| Speculative code chat (`--promote 4 --eprof 1 --spec auto --lookup-max-t 12`) | 535 | 256 | **209.10 tok/s** | **55.13 tok/s** (`58.0%` accept, `2.95 tok/step`) | **87.5%** | `358` promos (`T<32` rate limit) |
+| Short Warmup (`--repeats 2`, pre-eprof) | 512 | 256 | 189.96 / 280.51 tok/s | 36.64 / 37.79 tok/s | 90.5% / 91.7% | `44.62 GiB` (`22.31+22.31`) |
 | Medium Context (`10K + 3K`) | 10,000 | 3,000 | **1,403.04 tok/s** | **42.05 tok/s** | 95.5% | `VmSwap: 0 kB`, `25.3 / 25.0 GB` |
 | Long Prompt (`64K`) | 65,536 | 16 | **2,999.80 tok/s** | 32.51 tok/s | 82.3% | `borrow=0.97–1.00 GiB/GPU` |
 | Stress Test (`300K + 10K`) | 300,000 | 10,000 | **3,342.49 tok/s** | **43.76 tok/s** | **98.7%** | `VmSwap: 0 kB`, `26.6 / 23.7 GB` |
@@ -186,7 +194,21 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
   --model "/path/to/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
-  --promote 4 --kv-fp8 1 --dense-fp8 1 --borrow 1 --mtp 0 --spec auto --vision 1 \
+  --promote 4 --eprof 1 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
+  --mtp 0 --spec auto --lookup-max-t 12 --vision 1 \
+  --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
+  --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
+```
+
+And for `NemoChonk-Flash-422B-A24B-Preview` (`52` blocks, `idx_heads=8`, `FfnKind::NONE` block 2, `POSIX_FADV_DONTNEED` streaming load; `258.31 GB` native safetensors or `RTorney/NemoChonk-Flash-422B-A24B-Strata-Q148` `S4_K`/`S3_K`/`S2_K`, use `--promote 0` on 256 GiB host RAM to avoid duplicate host/VRAM expert copies):
+
+```sh
+cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
+  --model "/path/to/NemoChonk-Flash-422B-A24B-Preview" \
+  --gpu-ids 0,1,2,3 --ctx 131072 --chunk 4096 --vram-reserve-gb 0.40 \
+  --promote 0 --eprof 1 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
+  --mtp 0 --spec auto --lookup-max-t 12 --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```

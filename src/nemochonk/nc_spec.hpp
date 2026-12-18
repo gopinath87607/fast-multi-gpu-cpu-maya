@@ -29,12 +29,13 @@ public:
           mode_(opts.spec_mode),
           mtp_loaded_(eng.placement().mtp_loaded),
           mtp_depth_(std::clamp(opts.mtp_depth, 1, 5)),
-          max_draft_(std::min(eng.spec_verify_max(), std::max(0, opts.spec_max_draft))) {
+          max_draft_(eng.spec_verify_max()) {
         buf_.resize((size_t)std::max(1, max_draft_));
         if (mode_ != "auto" && mode_ != "suffix" && mode_ != "mtp" && mode_ != "none") {
             mode_ = "auto";
         }
         if (mode_ == "mtp" && !mtp_loaded_) mode_ = "none";
+        if (mode_ == "mtp") max_draft_ = std::min(max_draft_, std::max(0, opts.spec_max_draft));
     }
 
     bool active() const { return mode_ != "none" && max_draft_ > 0 && (mode_ != "mtp" || mtp_loaded_); }

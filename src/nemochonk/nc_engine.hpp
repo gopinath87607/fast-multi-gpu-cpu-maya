@@ -34,15 +34,18 @@ struct NcEngineOpts {
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 4;             // dynamic LRU promote threshold during decode (0 = off/static)
+    bool eprof = true;                  // load/save NCEPROF1 hot-expert profile (.nc_eprof) for warm token-1 VRAM hits
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool kv_fp8 = true;                 // per-token scaled FP8-E4M3 KV + indexer cache (2x smaller/faster @ 1M ctx)
     bool dense_fp8 = false;             // quantize BF16 dense linear weights -> FP8_B32 on load
+    int  head_fp8 = -1;                 // LM head output.weight FP8_B32 (-1=auto/follow dense_fp8, 0=BF16, 1=FP8_B32)
     bool borrow = true;                 // borrow expert-pool tail slots for T>1 prefill workspace (keeps T=1 scratch tiny)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     std::string spec_mode = "auto";     // "auto" (suffix + mtp), "suffix", "mtp", "none"
-    int spec_max_draft = 5;             // 1..5 max draft tokens per verify round (perm_T = 1 + spec_max_draft)
+    int spec_max_draft = 5;             // 1..15 max draft tokens for general spec
+    int lookup_max_t = 12;              // 1..16 max verification window for Suffix Lookup (PR #4040 TensorCore verify)
     bool enable_vision = true;          // load multimodal vision encoder if checkpoint contains vision weights
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;

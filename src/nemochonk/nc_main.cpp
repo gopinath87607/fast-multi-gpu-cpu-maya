@@ -71,9 +71,11 @@ void print_usage() {
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.40)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 4, 0 = off)\n"
+        "  --eprof 0|1            Load/save .nc_eprof hot-expert cache placement profile (default: 1)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --kv-fp8 0|1           Scaled FP8-E4M3 KV + indexer cache (default: 1 = 2x smaller/faster @ 1M ctx)\n"
         "  --dense-fp8 0|1        Quantize BF16 dense linear weights -> FP8 block-32 on load (default: 0)\n"
+        "  --head-fp8 -1|0|1      Quantize BF16 LM-head output.weight -> FP8 block-32 (-1=follow --dense-fp8, default: -1)\n"
         "  --borrow 0|1           Lend expert-pool tail slots for T>1 prefill workspace (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
         "  --temp F               Sampling temperature (default: 1.0; 0.0 greedy)\n"
@@ -81,7 +83,8 @@ void print_usage() {
         "  --min-p F              Min-p threshold (default: 0.005)\n"
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --spec MODE            Lossless speculative decoding: auto | suffix | mtp | none (default: auto)\n"
-        "  --spec-max N           Max draft tokens per verify step 1..5 (default: 5)\n"
+        "  --spec-max N           Max draft tokens per verify step 1..15 (default: 5)\n"
+        "  --lookup-max-t N       Max Suffix lookup verify window 1..16 (default: 12; TensorCore verify)\n"
         "  --vision 0|1           Load Pixtral/Mistral-5 vision encoder if present (default: 1)\n"
         "  --image PATH           Attach image file (PNG/JPG/BMP/GIF) for --chat (repeatable)\n"
         "  --seed N               RNG seed (default: 42)\n"
@@ -318,9 +321,11 @@ int main(int argc, char** argv) {
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+        else if (a == "--eprof") opts.eprof = (std::atoi(nx().c_str()) != 0);
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--kv-fp8") opts.kv_fp8 = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dense-fp8") opts.dense_fp8 = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--head-fp8") { int v = std::atoi(nx().c_str()); opts.head_fp8 = (v < 0) ? -1 : (v ? 1 : 0); }
         else if (a == "--borrow") opts.borrow = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
@@ -332,7 +337,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--spec") opts.spec_mode = nx();
-        else if (a == "--spec-max") opts.spec_max_draft = std::max(0, std::min(5, std::atoi(nx().c_str())));
+        else if (a == "--spec-max") opts.spec_max_draft = std::max(0, std::min(15, std::atoi(nx().c_str())));
+        else if (a == "--lookup-max-t") opts.lookup_max_t = std::max(1, std::min(16, std::atoi(nx().c_str())));
         else if (a == "--vision") opts.enable_vision = (std::atoi(nx().c_str()) != 0);
         else if (a == "--image") chat_images.push_back(nx());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();

@@ -2,6 +2,7 @@
 #include "nc_cpu_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,22 @@ static inline float clamped_relu2_scalar(float x, float clamp_scale) noexcept {
     float c = clamp_scale * std::tanh(x / clamp_scale);
     c = bf16_round_f32(c);
     return c > 0.0f ? bf16_round_f32(c * c) : 0.0f;
+}
+
+static inline void clamped_relu2_vec(bool use_avx2, float* y, int n, float clamp_scale) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (use_avx2 && n >= 8) {
+        nc_clamped_relu2_vec_avx2_impl(y, n, clamp_scale);
+        return;
+    }
+#else
+    (void)use_avx2;
+#endif
+    for (int i = 0; i < n; ++i) y[i] = clamped_relu2_scalar(y[i], clamp_scale);
+}
+
+void nc_clamped_relu2_vec(float* y, int n, float clamp_scale) noexcept {
+    clamped_relu2_vec(nc_cpu_has_avx2(), y, n, clamp_scale);
 }
 
 static inline strata::quant::sk::SkCode fmt_to_sk(ExpertFmt f) noexcept {
@@ -557,6 +574,9 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, int numa_node) : numa_node_(numa_nod
         int pf = std::atoi(env_pf);
         if (pf > 0) prefill_threads_ = std::min(num_threads_, pf);
     }
+    if (const char* env_spin = std::getenv("STRATA_NC_CPU_SPIN_US")) {
+        spin_us_ = std::max(0, std::atoi(env_spin));
+    }
 #if defined(__linux__)
     const bool use_node_pin = (numa_node_ >= 0 && !ordered_cpus.empty());
     const bool apply_phys_mask = (!use_node_pin && auto_thr && !phys_cpus.empty() && prefill_threads_ < num_threads_);
@@ -618,6 +638,10 @@ CpuMxfp4Pool::~CpuMxfp4Pool() {
         std::lock_guard<std::mutex> lk(idle_mu_);
         idle_cv_.notify_all();
     }
+    {
+        std::lock_guard<std::mutex> alk(async_mu_);
+        async_cv_.notify_all();
+    }
     if (async_thread_.joinable()) async_thread_.join();
     for (auto& w : workers_) if (w.joinable()) w.join();
 }
@@ -645,19 +669,25 @@ void CpuMxfp4Pool::async_loop() {
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            for (int spin = 0; spin < 128; ++spin) {
-                cur = async_epoch_.load(std::memory_order_acquire);
-                if (cur != seen || stop_.load(std::memory_order_acquire)) break;
-                cpu_relax();
+            if (seen > 0 && spin_us_ > 0) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us_);
+                do {
+                    for (int s = 0; s < 64; ++s) {
+                        cur = async_epoch_.load(std::memory_order_acquire);
+                        if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                        cpu_relax();
+                    }
+                    if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                } while (std::chrono::steady_clock::now() < deadline);
             }
             if (cur == seen && !stop_.load(std::memory_order_acquire)) {
-                std::unique_lock<std::mutex> lk(idle_mu_);
-                idle_sleepers_.fetch_add(1, std::memory_order_seq_cst);
-                idle_cv_.wait(lk, [&]() {
+                std::unique_lock<std::mutex> lk(async_mu_);
+                async_sleeping_.store(1, std::memory_order_seq_cst);
+                async_cv_.wait(lk, [&]() {
                     return stop_.load(std::memory_order_acquire) ||
                            async_epoch_.load(std::memory_order_seq_cst) != seen;
                 });
-                idle_sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                async_sleeping_.store(0, std::memory_order_relaxed);
                 cur = async_epoch_.load(std::memory_order_acquire);
             }
         }
@@ -686,7 +716,10 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     async_clamp_ = clamp_scale;
     async_done_.store(false, std::memory_order_release);
     async_epoch_.fetch_add(1, std::memory_order_seq_cst);
-    wake_idle();
+    if (async_sleeping_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        async_cv_.notify_one();
+    }
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
@@ -704,13 +737,23 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            // Brief spin only while transitioning between phases inside an active run_groups() call.
-            // When run_groups() completes (phase_ < 0), sleep immediately on idle_cv_ (zero idle CPU burn).
-            for (int spin = 0; spin < 1024; ++spin) {
-                cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen || stop_.load(std::memory_order_acquire)) break;
-                if (phase_.load(std::memory_order_acquire) < 0) break;
-                cpu_relax();
+            if (phase_.load(std::memory_order_acquire) >= 0) {
+                for (int spin = 0; spin < 1024; ++spin) {
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                    if (phase_.load(std::memory_order_acquire) < 0) break;
+                    cpu_relax();
+                }
+            } else if (seen > 0 && spin_us_ > 0) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us_);
+                do {
+                    for (int s = 0; s < 64; ++s) {
+                        cur = epoch_.load(std::memory_order_acquire);
+                        if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                        cpu_relax();
+                    }
+                    if (cur != seen || stop_.load(std::memory_order_acquire)) break;
+                } while (std::chrono::steady_clock::now() < deadline);
             }
             if (cur == seen && !stop_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(idle_mu_);
@@ -754,11 +797,34 @@ void CpuMxfp4Pool::run_single_range(int tid) {
     const size_t q8_per_I = static_cast<size_t>(I >> 6);
 
     if (p == 0) {
+        if (cur_direct_t1_) {
+            const int q_per_g = I >> 2;
+            const int total_q = n_groups * q_per_g;
+            const int q0 = (int)((int64_t)tid * total_q / cur_active_);
+            const int q1 = (int)((int64_t)(tid + 1) * total_q / cur_active_);
+            for (int q = q0; q < q1; ) {
+                const int g_i = q / q_per_g;
+                const int rq0 = q % q_per_g;
+                const int rq1 = std::min(q_per_g, rq0 + (q1 - q));
+                const auto& grp = cur_groups_[g_i];
+                const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                float* dst = inter_buf_.data() + static_cast<size_t>(grp_inter_off_[g_i]) * I;
+                for (int rq = rq0; rq < rq1; ++rq) {
+                    const int r = rq << 2;
+                    mxfp4_gemv_4rows(
+                        use_avx2_,
+                        grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                        grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                        x, H, dst + r);
+                }
+                clamped_relu2_vec(use_avx2_, dst + (rq0 << 2), (rq1 - rq0) << 2, cur_clamp_);
+                q += (rq1 - rq0);
+            }
+            return;
+        }
         constexpr int TILE = 64;
         const int tiles_per_grp = (I + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
-        std::vector<strata::quant::sk::BlockQ8_1_G64> qx_grp;
-        std::vector<float> sk_tile_out;
         while (true) {
             int w = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (w >= total_work) break;
@@ -775,23 +841,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     int r = r0;
                     for (; r + 3 < r1; r += 4) {
-                        float o4[4];
                         mxfp4_gemv_4rows(
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
-                            x, H, o4);
-                        dst[r + 0] = clamped_relu2_scalar(o4[0], cur_clamp_);
-                        dst[r + 1] = clamped_relu2_scalar(o4[1], cur_clamp_);
-                        dst[r + 2] = clamped_relu2_scalar(o4[2], cur_clamp_);
-                        dst[r + 3] = clamped_relu2_scalar(o4[3], cur_clamp_);
+                            x, H, dst + r);
                     }
                     for (; r < r1; ++r) {
-                        dst[r] = clamped_relu2_scalar(
-                            mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
-                                               grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H),
-                            cur_clamp_);
+                        dst[r] = mxfp4_dot_f32_avx2(grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                                    grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, x, H);
                     }
+                    clamped_relu2_vec(use_avx2_, dst + r0, r1 - r0, cur_clamp_);
                 } else {
                     const float* x_ptrs[8];
                     for (int m = 0; m < cnt; ++m) x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
@@ -823,6 +883,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 }
             } else {
                 // Strata native S4_K / S3_K / S2_K with fwht64 + Q8_1_G64 (uses multi-token gemm_sk_q8_1 for cnt>1!)
+                thread_local std::vector<strata::quant::sk::BlockQ8_1_G64> qx_grp;
+                thread_local std::vector<float> sk_tile_out;
                 auto code = fmt_to_sk(grp.fmt);
                 const size_t row_bytes = static_cast<size_t>(H / strata::quant::sk::QK_S) * strata::quant::sk::superblock_bytes(code);
                 const int nrows = r1 - r0;
@@ -830,10 +892,10 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     const auto* qx = sk_x_q8_.data() + static_cast<size_t>(grp.token_idx[0]) * q8_per_H;
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     for (int r = r0; r < r1; ++r) {
-                        float v = strata::quant::sk::dot_sk_q8_1_row(
+                        dst[r] = strata::quant::sk::dot_sk_q8_1_row(
                             grp.w1_packed + static_cast<size_t>(r) * row_bytes, code, qx, static_cast<size_t>(H));
-                        dst[r] = clamped_relu2_scalar(v, cur_clamp_);
                     }
+                    clamped_relu2_vec(use_avx2_, dst + r0, nrows, cur_clamp_);
                 } else {
                     qx_grp.resize(static_cast<size_t>(cnt) * q8_per_H);
                     for (int m = 0; m < cnt; ++m) {
@@ -846,10 +908,11 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         grp.w1_packed + static_cast<size_t>(r0) * row_bytes,
                         code, qx_grp.data(), sk_tile_out.data(),
                         static_cast<size_t>(nrows), static_cast<size_t>(H), static_cast<size_t>(cnt));
+                    clamped_relu2_vec(use_avx2_, sk_tile_out.data(), cnt * nrows, cur_clamp_);
                     for (int m = 0; m < cnt; ++m) {
                         float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
                         const float* src = sk_tile_out.data() + static_cast<size_t>(m) * nrows;
-                        for (int j = 0; j < nrows; ++j) dst[j] = clamped_relu2_scalar(src[j], cur_clamp_);
+                        std::memcpy(dst, src, static_cast<size_t>(nrows) * sizeof(float));
                     }
                 }
             }
@@ -864,15 +927,40 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
         }
     } else {
+        if (cur_direct_t1_) {
+            const int quads_H = H >> 2;
+            const int r0 = ((int)((int64_t)tid * quads_H / cur_active_)) << 2;
+            const int r1 = ((int)((int64_t)(tid + 1) * quads_H / cur_active_)) << 2;
+            if (r0 >= r1) return;
+            for (int g_i = 0; g_i < n_groups; ++g_i) {
+                const auto& grp = cur_groups_[g_i];
+                const float* x = inter_buf_.data() + static_cast<size_t>(grp_inter_off_[g_i]) * I;
+                float* dst = cur_out_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                const float wt = grp.weight[0];
+                for (int r = r0; r < r1; r += 4) {
+                    float o4[4];
+                    mxfp4_gemv_4rows(
+                        use_avx2_,
+                        grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
+                        grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
+                        x, I, o4);
+                    dst[r + 0] += o4[0] * wt;
+                    dst[r + 1] += o4[1] * wt;
+                    dst[r + 2] += o4[2] * wt;
+                    dst[r + 3] += o4[3] * wt;
+                }
+            }
+            return;
+        }
         const int TILE = (n_groups <= 2) ? 16 : 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
         bool touched = false;
 
-        std::vector<float> rot_tmp;
-        std::vector<strata::quant::sk::BlockQ8_1_G64> qi_tmp;
-        std::vector<float> sk_tile_out;
+        thread_local std::vector<float> rot_tmp;
+        thread_local std::vector<strata::quant::sk::BlockQ8_1_G64> qi_tmp;
+        thread_local std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
 
         while (true) {
@@ -1030,9 +1118,6 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     const size_t need_inter = static_cast<size_t>(total_toks) * static_cast<size_t>(inter_dim);
     if (inter_buf_.size() < need_inter) inter_buf_.resize(need_inter);
-    const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
-    tls_touched_.assign(static_cast<size_t>(num_threads_), 0);
 
     // Keep HT sibling threads parked in kernel sleep unless explicitly enabled with STRATA_NC_CPU_HT=1:
     // physical cores alone saturate DDR4 bandwidth without L1/FMA thrashing or starving CUDA dispatch.
@@ -1040,6 +1125,14 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const bool need_ht = (env_ht && total_toks < 32) || (prefill_threads_ >= num_threads_);
     const int active = need_ht ? num_threads_ : prefill_threads_;
     const int n_ht = num_threads_ - prefill_threads_;
+    cur_active_ = std::max(1, active);
+    cur_direct_t1_ = (!has_kq_groups_ && !has_sk_groups_ && n_tokens == 1 && total_toks == n_groups &&
+                      (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
+    if (!cur_direct_t1_) {
+        const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+        if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
+        tls_touched_.assign(static_cast<size_t>(num_threads_), 0);
+    }
 
     if (n_ht > 0) {
         if (need_ht && !ht_awake_) {
@@ -1094,12 +1187,14 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     run_phase(1);
     phase_.store(-1, std::memory_order_release);
 
-    const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
-    float* __restrict__ oa = out_accum;
-    for (int t = 0; t < active; ++t) {
-        if (!tls_touched_[static_cast<size_t>(t)]) continue;
-        const float* __restrict__ src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
-        for (size_t i = 0; i < out_elems; ++i) oa[i] += src[i];
+    if (!cur_direct_t1_) {
+        const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+        float* __restrict__ oa = out_accum;
+        for (int t = 0; t < active; ++t) {
+            if (!tls_touched_[static_cast<size_t>(t)]) continue;
+            const float* __restrict__ src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+            for (size_t i = 0; i < out_elems; ++i) oa[i] += src[i];
+        }
     }
 }
 

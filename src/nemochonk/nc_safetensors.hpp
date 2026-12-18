@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -31,22 +32,35 @@ struct SafetensorsDir {
     std::string dir;
     std::vector<std::string> shard_paths;
     std::vector<int> shard_fds;  // persistent read-only fds for fast thread-safe pread()
+    std::vector<uint64_t> shard_sizes;
     std::unordered_map<std::string, TensorLoc> tensors;
+    bool auto_dontneed = false;
 
     SafetensorsDir() = default;
     ~SafetensorsDir() { close(); }
     SafetensorsDir(const SafetensorsDir&) = delete;
     SafetensorsDir& operator=(const SafetensorsDir&) = delete;
 
+    void drop_page_cache() const {
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+        for (int fd : shard_fds) {
+            if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+
     void close() {
+        if (auto_dontneed) drop_page_cache();
 #if !defined(_WIN32)
         for (int fd : shard_fds) {
             if (fd >= 0) ::close(fd);
         }
 #endif
         shard_fds.clear();
+        shard_sizes.clear();
         shard_paths.clear();
         tensors.clear();
+        auto_dontneed = false;
     }
 
     bool open(const std::string& model_dir, std::string& err) {
@@ -73,9 +87,17 @@ struct SafetensorsDir {
         std::sort(files.begin(), files.end());
         shard_paths = std::move(files);
         shard_fds.assign(shard_paths.size(), -1);
-        tensors.reserve(65536);
+        shard_sizes.assign(shard_paths.size(), 0);
+        tensors.reserve(80000);
+        uint64_t total_shard_bytes = 0;
 
         for (size_t s = 0; s < shard_paths.size(); ++s) {
+            std::error_code sz_ec;
+            uint64_t fsz = fs::file_size(shard_paths[s], sz_ec);
+            if (!sz_ec) {
+                shard_sizes[s] = fsz;
+                total_shard_bytes += fsz;
+            }
             strata::image::StFile st;
             std::string serr = strata::image::st_read_header(shard_paths[s], st);
             if (!serr.empty()) {
@@ -102,6 +124,17 @@ struct SafetensorsDir {
                 tensors.emplace(kv.first, std::move(loc));
             }
         }
+#if !defined(_WIN32)
+        const char* dn_env = std::getenv("STRATA_NC_DONTNEED");
+        if (dn_env != nullptr) {
+            auto_dontneed = (std::atoi(dn_env) != 0);
+        } else {
+            long pages = ::sysconf(_SC_PHYS_PAGES);
+            long pg_sz = ::sysconf(_SC_PAGESIZE);
+            uint64_t phys_bytes = (pages > 0 && pg_sz > 0) ? (uint64_t)pages * (uint64_t)pg_sz : 0ULL;
+            auto_dontneed = (phys_bytes > 0ULL && total_shard_bytes * 2ULL > phys_bytes);
+        }
+#endif
         return true;
     }
 
@@ -130,6 +163,11 @@ struct SafetensorsDir {
             off += (uint64_t)r;
             rem -= (size_t)r;
         }
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+        if (auto_dontneed && expected_bytes >= (1u << 20)) {
+            (void)::posix_fadvise(fd, (off_t)loc.abs_offset, (off_t)expected_bytes, POSIX_FADV_DONTNEED);
+        }
+#endif
         return true;
 #else
         FILE* f = std::fopen(shard_paths[(size_t)loc.shard_idx].c_str(), "rb");

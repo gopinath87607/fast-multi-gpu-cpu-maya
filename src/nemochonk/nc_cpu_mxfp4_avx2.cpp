@@ -138,12 +138,20 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
     const uint8_t* s0 = scale_base,  *s1 = s0 + scale_stride,  *s2 = s1 + scale_stride,  *s3 = s2 + scale_stride;
 
     for (int b = 0; b < n_blocks; ++b) {
+        if (b + 2 < n_blocks) {
+            const int p_off = (b + 2) << 4;
+            _mm_prefetch(reinterpret_cast<const char*>(p0 + p_off), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p1 + p_off), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p2 + p_off), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p3 + p_off), _MM_HINT_T0);
+        }
         const float* xb = x + (b << 5);
         const __m256 x0 = _mm256_loadu_ps(xb + 0),  x1 = _mm256_loadu_ps(xb + 8);
         const __m256 x2 = _mm256_loadu_ps(xb + 16), x3 = _mm256_loadu_ps(xb + 24);
         auto do_row = [&](const uint8_t* pr, uint8_t e, __m256& acc) {
-            if (e == 0) return;
-            const __m256 vs = _mm256_set1_ps(0.5f * e8m0_to_f32_avx2(e));
+            uint32_t sbits = static_cast<uint32_t>(e) << 23;
+            float sc; std::memcpy(&sc, &sbits, sizeof(sc));
+            const __m256 vs = _mm256_set1_ps(0.5f * sc);
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + (b << 4)));
             const __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
             const __m128i hi = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
@@ -464,6 +472,105 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
 #else
     (void)row; (void)act_ptrs; (void)K;
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+void nc_clamped_relu2_vec_avx2_impl(float* y, int n, float clamp_scale) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const __m256 v_zero   = _mm256_setzero_ps();
+    const __m256 v_one    = _mm256_set1_ps(1.0f);
+    const __m256 v_inv_c  = _mm256_set1_ps(clamp_scale > 0.0f ? (1.0f / clamp_scale) : 0.0f);
+    const __m256 v_clamp  = _mm256_set1_ps(clamp_scale);
+    const __m256 v_u_max  = _mm256_set1_ps(9.0f);
+    const __m256 v_u_sm   = _mm256_set1_ps(0.0625f);
+    const __m256 v_m2     = _mm256_set1_ps(-2.0f);
+    const __m256 v_log2e  = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 v_ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 v_ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 v_c5     = _mm256_set1_ps(8.33333333e-3f);
+    const __m256 v_c4     = _mm256_set1_ps(4.16666667e-2f);
+    const __m256 v_c3     = _mm256_set1_ps(1.66666667e-1f);
+    const __m256 v_c2     = _mm256_set1_ps(0.5f);
+    const __m256 v_t3     = _mm256_set1_ps(-0.3333333333f);
+    const __m256 v_t5     = _mm256_set1_ps(0.1333333333f);
+    const __m256i v_127   = _mm256_set1_epi32(127);
+    const __m256i v_1     = _mm256_set1_epi32(1);
+    const __m256i v_7fff  = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_hi16  = _mm256_set1_epi32((int)0xFFFF0000u);
+    auto bf16_round8 = [&](__m256 x) -> __m256 {
+        __m256i u = _mm256_castps_si256(x);
+        __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), v_1);
+        u = _mm256_add_epi32(u, _mm256_add_epi32(v_7fff, lsb));
+        return _mm256_castsi256_ps(_mm256_and_si256(u, v_hi16));
+    };
+    auto bf16_round1 = [](float x) -> float {
+        uint32_t u; std::memcpy(&u, &x, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        u &= 0xFFFF0000u;
+        std::memcpy(&x, &u, 4);
+        return x;
+    };
+
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v   = _mm256_loadu_ps(y + i);
+        const __m256 pos = _mm256_cmp_ps(v, v_zero, _CMP_GT_OQ);
+        if (_mm256_testz_ps(pos, pos)) {
+            _mm256_storeu_ps(y + i, v_zero);
+            continue;
+        }
+        const __m256 u    = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v, v_inv_c), v_zero), v_u_max);
+        const __m256 z    = _mm256_mul_ps(u, v_m2);
+        const __m256 nf   = _mm256_round_ps(_mm256_mul_ps(z, v_log2e),
+                                            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256 r          = _mm256_fnmadd_ps(nf, v_ln2_hi, z);
+        r                 = _mm256_fnmadd_ps(nf, v_ln2_lo, r);
+        __m256 p          = _mm256_fmadd_ps(v_c5, r, v_c4);
+        p                 = _mm256_fmadd_ps(p, r, v_c3);
+        p                 = _mm256_fmadd_ps(p, r, v_c2);
+        p                 = _mm256_fmadd_ps(p, r, v_one);
+        p                 = _mm256_fmadd_ps(p, r, v_one);
+        const __m256i ni  = _mm256_cvtps_epi32(nf);
+        const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, v_127), 23));
+        const __m256 e    = _mm256_mul_ps(p, pow2);
+        const __m256 th_e = _mm256_div_ps(_mm256_sub_ps(v_one, e), _mm256_add_ps(v_one, e));
+
+        const __m256 u2   = _mm256_mul_ps(u, u);
+        const __m256 th_s = _mm256_mul_ps(u, _mm256_fmadd_ps(u2, _mm256_fmadd_ps(u2, v_t5, v_t3), v_one));
+        const __m256 sm   = _mm256_cmp_ps(u, v_u_sm, _CMP_LT_OQ);
+        const __m256 th   = _mm256_blendv_ps(th_e, th_s, sm);
+        const __m256 t    = bf16_round8(_mm256_mul_ps(v_clamp, th));
+        const __m256 sq   = bf16_round8(_mm256_mul_ps(t, t));
+        const __m256 out  = _mm256_and_ps(sq, pos);
+        _mm256_storeu_ps(y + i, out);
+    }
+    for (; i < n; ++i) {
+        float x = y[i];
+        if (x <= 0.0f) {
+            y[i] = 0.0f;
+        } else {
+            float c = bf16_round1(clamp_scale * std::tanh(x / clamp_scale));
+            y[i] = c > 0.0f ? bf16_round1(c * c) : 0.0f;
+        }
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        float x = y[i];
+        if (x <= 0.0f) {
+            y[i] = 0.0f;
+        } else {
+            uint32_t u;
+            float c = clamp_scale * std::tanh(x / clamp_scale);
+            std::memcpy(&u, &c, 4); u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u; std::memcpy(&c, &u, 4);
+            if (c > 0.0f) {
+                float c2 = c * c;
+                std::memcpy(&u, &c2, 4); u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u; std::memcpy(&c2, &u, 4);
+                y[i] = c2;
+            } else {
+                y[i] = 0.0f;
+            }
+        }
+    }
 #endif
 }
 

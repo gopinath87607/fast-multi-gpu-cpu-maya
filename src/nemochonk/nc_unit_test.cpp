@@ -2068,6 +2068,219 @@ static bool test_vision_preprocess_and_kv_hashes() {
     return ok;
 }
 
+static bool test_flash422_and_lookup16_kernels() {
+    bool ok = true;
+    auto fp8_to_f32_loc = [](uint8_t b) -> float {
+        uint32_t s = (b >> 7) & 1u, e = (b >> 3) & 0xFu, m = b & 7u;
+        if (e == 0u) return (s ? -1.0f : 1.0f) * std::ldexp((float)m / 8.0f, -6);
+        return (s ? -1.0f : 1.0f) * std::ldexp(1.0f + (float)m / 8.0f, (int)e - 7);
+    };
+    auto rand_fp8 = [](std::mt19937& g) -> uint8_t {
+        uint8_t c = (uint8_t)(g() & 0xFF);
+        if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;
+        return c;
+    };
+
+    // 1. Flash-422B params.json parse (FfnKind::NONE block 2, idx_heads=8, H=5632, L=1536, I=7168, router_bias logit)
+    {
+        const std::string tmp_p = "/tmp/nc_flash422_unit_params.json";
+        {
+            std::ofstream ofs(tmp_p);
+            ofs << R"({
+              "dim": 5632, "n_layers": 92, "head_dim": 256, "hidden_dim": 22528,
+              "n_heads": 32, "n_kv_heads": 1, "vocab_size": 262144, "norm_eps": 1e-5,
+              "max_position_embeddings": 1048576,
+              "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+              "squared_relu_tanh_clamp_scale": 16.0,
+              "dsa": { "topk": 2048, "n_heads": 8, "head_dim": 128, "norm_eps": 1e-6,
+                       "sharing": "off,off,off,off,off,full" },
+              "moe": { "num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16,
+                       "expert_hidden_dim": 7168, "expert_latent_dim": 1536, "router_bias_space": "logit" },
+              "gdp": { "n_qk_heads": 40, "n_v_heads": 40, "qk_head_dim": 128, "v_head_dim": 64,
+                       "num_householder": 3, "decay": { "lower_bound": -20.0 } },
+              "residual": { "wide_residual": { "num_residuals": 3, "retention": { "max_forget": 0.1 } } },
+              "mtp": { "n_layers": 1, "depth": 3, "is_moe": true, "shortcut_moe": true }
+            })";
+        }
+        NcConfig fcfg;
+        std::string perr;
+        bool p_ok = parse_nc_config(tmp_p, fcfg, perr);
+        std::remove(tmp_p.c_str());
+        bool shape_ok = p_ok && fcfg.num_blocks() == 52 && fcfg.num_gdp_layers == 40 && fcfg.num_dsa_layers == 12 &&
+                        fcfg.num_dense_layers == 4 && fcfg.num_moe_layers == 36 &&
+                        fcfg.blocks[2].ffn == FfnKind::NONE && fcfg.blocks[3].has_dsa_indexer &&
+                        !fcfg.router_bias_in_score_space && fcfg.dsa_n_heads == 8 && fcfg.expert_latent_dim == 1536;
+        NcWorkspaceLayout flay = compute_nc_workspace_layout(fcfg, 16, 131072, false, true, true, 0, 0);
+        if (!shape_ok || flay.total_bytes == 0) ok = false;
+        std::printf("[PASS/CHECK] Flash-422B config+layout (blocks=%d, blk2_ffn=%d, idx_h=%d, L=%d): %s\n",
+                    fcfg.num_blocks(), (int)fcfg.blocks[2].ffn, fcfg.dsa_n_heads, fcfg.expert_latent_dim,
+                    (shape_ok && flay.total_bytes > 0) ? "PASS" : "FAIL");
+    }
+
+    // 2. Zero-scratch BF16 GEMV M=1 (4r/2r) + M=8,12,16 & FP8-B32 GEMV M=12,16 parity
+    {
+        const int N = 2048, K = 512;
+        std::mt19937 rng(4040);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<uint16_t> h_w((size_t)N * K);
+        for (auto& x : h_w) x = f32_to_bf16(nd(rng));
+        std::vector<uint8_t> h_fp8((size_t)N * K), h_e8((size_t)N * (K / 32));
+        for (size_t i = 0; i < h_e8.size(); ++i) h_e8[i] = 127;
+        for (size_t i = 0; i < h_fp8.size(); ++i) h_fp8[i] = rand_fp8(rng);
+
+        NcLinearWeight Wb{}; Wb.qtype = NcQuantType::BF16; Wb.N = N; Wb.K = K;
+        NcLinearWeight Wf{}; Wf.qtype = NcQuantType::FP8_B32; Wf.is_fp8 = true; Wf.N = N; Wf.K = K;
+        cudaMalloc(&Wb.bf16, h_w.size() * 2);
+        cudaMemcpy(Wb.bf16, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&Wf.fp8, h_fp8.size());
+        cudaMalloc(&Wf.e8m0, h_e8.size());
+        cudaMemcpy(Wf.fp8, h_fp8.data(), h_fp8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(Wf.e8m0, h_e8.data(), h_e8.size(), cudaMemcpyHostToDevice);
+
+        double min_cos = 1.0;
+        for (int M : {1, 8, 12, 16}) {
+            std::vector<uint16_t> h_a((size_t)M * K);
+            for (auto& x : h_a) x = f32_to_bf16(nd(rng));
+            __nv_bfloat16* d_a = nullptr; float* d_c = nullptr;
+            cudaMalloc(&d_a, h_a.size() * 2); cudaMalloc(&d_c, (size_t)M * N * 4);
+            cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+            // BF16 zero-scratch
+            nc_linear_f32(nullptr, d_a, Wb, d_c, M, nullptr, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> out((size_t)M * N);
+            cudaMemcpy(out.data(), d_c, out.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0, ng = 0, nr = 0;
+            for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+                double ref = 0;
+                for (int k = 0; k < K; ++k) ref += (double)bf16_to_f32(h_a[(size_t)m * K + k]) * bf16_to_f32(h_w[(size_t)n * K + k]);
+                double g = out[(size_t)m * N + n];
+                dot += g * ref; ng += g * g; nr += ref * ref;
+            }
+            min_cos = std::min(min_cos, dot / (std::sqrt(ng * nr) + 1e-12));
+
+            // FP8 zero-scratch
+            nc_linear_f32(nullptr, d_a, Wf, d_c, M, nullptr, nullptr);
+            cudaDeviceSynchronize();
+            cudaMemcpy(out.data(), d_c, out.size() * 4, cudaMemcpyDeviceToHost);
+            dot = ng = nr = 0;
+            for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+                double ref = 0;
+                for (int k = 0; k < K; ++k) ref += (double)bf16_to_f32(h_a[(size_t)m * K + k]) * fp8_to_f32_loc(h_fp8[(size_t)n * K + k]);
+                double g = out[(size_t)m * N + n];
+                dot += g * ref; ng += g * g; nr += ref * ref;
+            }
+            min_cos = std::min(min_cos, dot / (std::sqrt(ng * nr) + 1e-12));
+            cudaFree(d_a); cudaFree(d_c);
+        }
+        cudaFree(Wb.bf16); cudaFree(Wf.fp8); cudaFree(Wf.e8m0);
+        bool gemv16_ok = (min_cos > 0.99999);
+        if (!gemv16_ok) ok = false;
+        std::printf("[PASS/CHECK] Zero-scratch BF16(4r)+FP8 GEMV M=1,8,12,16: min_cos=%.7f (%s)\n",
+                    min_cos, gemv16_ok ? "PASS" : "FAIL");
+    }
+
+    // 3. Flash-422B DSA Indexer (idx_heads=8, T=4 tile8_fp8 & T=16 TC) + WideNorm (H=5632) + Lookup16 Policy
+    {
+        const int idx_heads = 8, idx_dim = 128, topk = 64, pos_start = 4000;
+        bool dsa8_ok = true;
+        for (int T : {4, 16}) {
+            const int max_kv = pos_start + T;
+            std::mt19937 rng(422 + T);
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            std::vector<uint16_t> hq((size_t)T * idx_heads * idx_dim), hw((size_t)T * idx_heads);
+            std::vector<uint8_t> hkf((size_t)max_kv * idx_dim);
+            std::vector<float> hks((size_t)max_kv, 1.0f);
+            for (auto& v : hq) v = f32_to_bf16(nd(rng));
+            for (auto& v : hw) v = f32_to_bf16(0.5f + 0.1f * nd(rng));
+            for (auto& v : hkf) v = rand_fp8(rng);
+
+            __nv_bfloat16 *dq = nullptr, *dw = nullptr;
+            uint8_t* dk = nullptr;
+            float *dks = nullptr, *dsc = nullptr;
+            int32_t* dout = nullptr;
+            uint32_t* dscr = nullptr;
+            cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2);
+            cudaMalloc(&dk, hkf.size()); cudaMalloc(&dks, hks.size() * 4);
+            cudaMalloc(&dsc, (size_t)T * max_kv * 4); cudaMalloc(&dout, (size_t)T * topk * 4);
+            cudaMalloc(&dscr, (size_t)2052 * 4);
+            cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dk, hkf.data(), hkf.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dks, hks.data(), hks.size() * 4, cudaMemcpyHostToDevice);
+            nc_dsa_indexer_topk_fp8(dq, dw, dk, dks, dsc, dout, pos_start, T, idx_heads, idx_dim, topk, nullptr, dscr);
+            if (cudaDeviceSynchronize() != cudaSuccess) dsa8_ok = false;
+
+            std::vector<float> gsc((size_t)T * max_kv);
+            cudaMemcpy(gsc.data(), dsc, gsc.size() * 4, cudaMemcpyDeviceToHost);
+            const float w_sc = 1.0f / std::sqrt((float)(idx_dim * idx_heads));
+            double max_diff = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int j : {0, 17, 1000, pos_start + t}) {
+                    float ref = 0.0f;
+                    for (int h = 0; h < idx_heads; ++h) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < idx_dim; ++d) {
+                            dot += bf16_to_f32(hq[((size_t)t * idx_heads + h) * idx_dim + d]) *
+                                   fp8_to_f32_loc(hkf[(size_t)j * idx_dim + d]);
+                        }
+                        ref += (bf16_to_f32(hw[(size_t)t * idx_heads + h]) * w_sc) * std::max(0.0f, dot);
+                    }
+                    max_diff = std::max(max_diff, (double)std::abs(ref * hks[(size_t)j] - gsc[(size_t)t * max_kv + j]));
+                }
+            }
+            if (max_diff > 0.25) dsa8_ok = false;
+            cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dks); cudaFree(dsc); cudaFree(dout); cudaFree(dscr);
+        }
+
+        // Verify SuffixDrafter + DraftPolicy(16) chooses lookup window > 6 (up to 15 drafts!) on repeating sequence
+        maya::spec::SuffixDrafter sfx(3, 64, 8192);
+        maya::spec::DraftPolicy pol(16);
+        std::vector<int32_t> seq(100);
+        for (int i = 0; i < 100; ++i) seq[(size_t)i] = 1000 + (i % 40);
+        sfx.append(seq.data(), seq.size());
+        std::vector<int32_t> prop(15);
+        int k = sfx.propose(15, prop.data());
+        for (int r = 0; r < 6; ++r) pol.observe(true, 12, 11, sfx.last_match(), 42.0);
+        auto pk = pol.choose(1, k, sfx.last_match());
+        bool l16_ok = (k == 15 && pk.lookup && pk.t >= 12);
+        if (!dsa8_ok || !l16_ok) ok = false;
+        std::printf("[PASS/CHECK] Flash-422B 8-head DSA Indexer (T=4,16) + Lookup16 Policy (k=%d, t=%d): %s\n",
+                    k, pk.t, (dsa8_ok && l16_ok) ? "PASS" : "FAIL");
+    }
+
+    // 4. Verify vectorized AVX2 clamped_relu2 matches exact scalar reference across [-250, +250]
+    {
+        std::vector<float> v = {-250.0f, -1.0f, 0.0f, 1e-4f, 0.05f, 0.5f, 1.0f, 4.0f, 8.0f, 16.0f, 40.0f, 100.0f, 144.0f, 200.0f, 250.0f, 15.9f};
+        std::vector<float> ref = v;
+        for (float& x : ref) {
+            if (x <= 0.0f) x = 0.0f;
+            else {
+                auto bfr = [](float f) -> float {
+                    uint32_t u; std::memcpy(&u, &f, 4);
+                    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+                    std::memcpy(&f, &u, 4);
+                    return f;
+                };
+                float c = bfr(16.0f * std::tanh(x / 16.0f));
+                x = c > 0.0f ? bfr(c * c) : 0.0f;
+            }
+        }
+        nc_clamped_relu2_vec(v.data(), (int)v.size(), 16.0f);
+        double max_rel = 0.0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            double denom = std::max(1.0, (double)std::abs(ref[i]));
+            max_rel = std::max(max_rel, (double)std::abs(v[i] - ref[i]) / denom);
+        }
+        bool r2_ok = (max_rel < 1e-2);
+        if (!r2_ok) ok = false;
+        std::printf("[PASS/CHECK] AVX2 clamped_relu2_vec parity (n=%zu, max_rel=%.2e): %s\n",
+                    v.size(), max_rel, r2_ok ? "PASS" : "FAIL");
+    }
+
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2090,6 +2303,7 @@ int main() {
     ok &= test_tc_moe_and_fp8_lut_parity();
     ok &= test_gpu_sampler_and_lossless_spec();
     ok &= test_vision_preprocess_and_kv_hashes();
+    ok &= test_flash422_and_lookup16_kernels();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
