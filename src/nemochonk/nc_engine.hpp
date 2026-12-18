@@ -118,6 +118,20 @@ struct NcBatchStepItem {
     std::mt19937_64* rng = nullptr;
 };
 
+struct NcMixedPrefillSlice {
+    int slot_id = -1;
+    const int* token_ids = nullptr;                  // length P
+    int P = 0;
+    bool need_logit = false;                         // sample final token logit when true
+    float temp = 1.0f;
+    float top_p = 1.0f;
+    float min_p = 0.005f;
+    int top_k = 0;
+    std::mt19937_64* rng = nullptr;
+    const uint64_t* token_hashes = nullptr;          // optional length P
+    const uint16_t* const* emb_overrides = nullptr;  // optional length P
+};
+
 class NcEngine {
 public:
     NcEngine();
@@ -213,6 +227,11 @@ public:
                                      std::mt19937_64& rng, int& out_token, std::string& err);
     bool step_batch_slots(const std::vector<NcBatchStepItem>& items,
                           std::vector<int>& out_next_tokens,
+                          std::string& err);
+    bool step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items,
+                          const NcMixedPrefillSlice* prefill_slice,
+                          std::vector<int>& out_decode_next_tokens,
+                          int* out_prefill_next_token,
                           std::string& err);
 
 private:

@@ -2655,6 +2655,268 @@ static bool test_paged_dsa_and_mixed_batch_parity() {
     return ok;
 }
 
+static bool test_sarathi_mixed_prefill_decode_parity() {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    bool ok = true;
+
+    // 1. Mixed GDP parity: D=4 distinct decode slots + P=28 contiguous prefill tokens on slot 3 (total B=32)
+    {
+        const int n_slots = 8, D = 4, P = 28, B = D + P;
+        const std::vector<int32_t> dec_slots = {5, 1, 7, 0};
+        const int pf_slot = 3;
+        const int n_heads = 16, dk = 128, dv = 64, n_hh = 3;
+        const int dq = n_heads * dk, dkk = n_heads * n_hh * dk, dvv = n_heads * n_hh * dv, dov = n_heads * dv;
+        const size_t s_elems = (size_t)n_heads * dv * dk;
+
+        std::vector<uint16_t> qw(dq * 4), kw(dkk * 4), vw(dvv * 4);
+        for (auto& x : qw) x = f32_to_bf16(nd(rng));
+        for (auto& x : kw) x = f32_to_bf16(nd(rng));
+        for (auto& x : vw) x = f32_to_bf16(nd(rng));
+        std::vector<float> alog(n_heads), dtb(n_heads);
+        for (int h = 0; h < n_heads; ++h) { alog[(size_t)h] = -0.3f - 0.1f * (h % 4); dtb[(size_t)h] = 0.05f * ((h % 3) - 1); }
+
+        __nv_bfloat16 *d_qw, *d_kw, *d_vw;
+        float *d_alog, *d_dtb;
+        cudaMalloc(&d_qw, qw.size() * 2); cudaMalloc(&d_kw, kw.size() * 2); cudaMalloc(&d_vw, vw.size() * 2);
+        cudaMalloc(&d_alog, n_heads * 4); cudaMalloc(&d_dtb, n_heads * 4);
+        cudaMemcpy(d_qw, qw.data(), qw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kw, kw.data(), kw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_vw, vw.data(), vw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_alog, alog.data(), n_heads * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dtb, dtb.data(), n_heads * 4, cudaMemcpyHostToDevice);
+
+        const int ref_slots = D + 1;
+        __nv_bfloat16 *d_qc_all, *d_kc_all, *d_vc_all, *d_qc_ref, *d_kc_ref, *d_vc_ref;
+        float *d_ssm_all, *d_ssm_ref;
+        cudaMalloc(&d_qc_all, (size_t)n_slots * dq * 3 * 2);
+        cudaMalloc(&d_kc_all, (size_t)n_slots * dkk * 3 * 2);
+        cudaMalloc(&d_vc_all, (size_t)n_slots * dvv * 3 * 2);
+        cudaMalloc(&d_ssm_all, (size_t)n_slots * s_elems * 4);
+        cudaMemset(d_qc_all, 0, (size_t)n_slots * dq * 3 * 2);
+        cudaMemset(d_kc_all, 0, (size_t)n_slots * dkk * 3 * 2);
+        cudaMemset(d_vc_all, 0, (size_t)n_slots * dvv * 3 * 2);
+        cudaMemset(d_ssm_all, 0, (size_t)n_slots * s_elems * 4);
+
+        cudaMalloc(&d_qc_ref, (size_t)ref_slots * dq * 3 * 2);
+        cudaMalloc(&d_kc_ref, (size_t)ref_slots * dkk * 3 * 2);
+        cudaMalloc(&d_vc_ref, (size_t)ref_slots * dvv * 3 * 2);
+        cudaMalloc(&d_ssm_ref, (size_t)ref_slots * s_elems * 4);
+        cudaMemset(d_qc_ref, 0, (size_t)ref_slots * dq * 3 * 2);
+        cudaMemset(d_kc_ref, 0, (size_t)ref_slots * dkk * 3 * 2);
+        cudaMemset(d_vc_ref, 0, (size_t)ref_slots * dvv * 3 * 2);
+        cudaMemset(d_ssm_ref, 0, (size_t)ref_slots * s_elems * 4);
+
+        __nv_bfloat16 *d_qi, *d_ki, *d_vi, *d_dec, *d_bet, *d_qc, *d_kc, *d_vc, *d_ob, *d_or;
+        int32_t* d_bs;
+        cudaMalloc(&d_qi, (size_t)B * dq * 2);  cudaMalloc(&d_ki, (size_t)B * dkk * 2); cudaMalloc(&d_vi, (size_t)B * dvv * 2);
+        cudaMalloc(&d_qc, (size_t)B * dq * 2);  cudaMalloc(&d_kc, (size_t)B * dkk * 2); cudaMalloc(&d_vc, (size_t)B * dvv * 2);
+        cudaMalloc(&d_dec, (size_t)B * n_heads * 2); cudaMalloc(&d_bet, (size_t)B * n_heads * n_hh * 2);
+        cudaMalloc(&d_ob, (size_t)B * dov * 2); cudaMalloc(&d_or, (size_t)B * dov * 2);
+        cudaMalloc(&d_bs, (size_t)D * 4);
+        cudaMemcpy(d_bs, dec_slots.data(), (size_t)D * 4, cudaMemcpyHostToDevice);
+
+        double max_err = 0.0;
+        for (int step = 0; step < 2; ++step) {
+            std::vector<uint16_t> hq((size_t)B * dq), hk((size_t)B * dkk), hv((size_t)B * dvv);
+            std::vector<uint16_t> hd((size_t)B * n_heads), hb((size_t)B * n_heads * n_hh);
+            for (auto& x : hq) x = f32_to_bf16(nd(rng));
+            for (auto& x : hk) x = f32_to_bf16(nd(rng));
+            for (auto& x : hv) x = f32_to_bf16(nd(rng));
+            for (auto& x : hd) x = f32_to_bf16(nd(rng) * 0.5f);
+            for (auto& x : hb) x = f32_to_bf16(nd(rng) * 0.5f);
+            cudaMemcpy(d_qi, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ki, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_vi, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_dec, hd.data(), hd.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_bet, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+
+            // Exact step_mixed_batch GDP path: D batched distinct slots + P sequential prefill on pf_slot
+            nc_gdp_conv1d_silu_qkv_batch(d_qi, d_qc, d_qc_all, d_qw, dq,
+                                         d_ki, d_kc, d_kc_all, d_kw, dkk,
+                                         d_vi, d_vc, d_vc_all, d_vw, dvv,
+                                         d_bs, D, nullptr);
+            nc_gdp_recurrence_batch(d_qc, d_kc, d_vc, d_dec, d_bet, d_alog, d_dtb,
+                                    d_ssm_all, (int64_t)s_elems, d_ob,
+                                    d_bs, D, n_heads, dk, dv, n_hh, -20.0f, nullptr, false, false);
+
+            nc_gdp_conv1d_silu_qkv(d_qi + (size_t)D * dq, d_qc + (size_t)D * dq, d_qc_all + (size_t)pf_slot * dq * 3, d_qw, dq,
+                                   d_ki + (size_t)D * dkk, d_kc + (size_t)D * dkk, d_kc_all + (size_t)pf_slot * dkk * 3, d_kw, dkk,
+                                   d_vi + (size_t)D * dvv, d_vc + (size_t)D * dvv, d_vc_all + (size_t)pf_slot * dvv * 3, d_vw, dvv,
+                                   P, nullptr);
+            nc_gdp_recurrence(d_qc + (size_t)D * dq, d_kc + (size_t)D * dkk, d_vc + (size_t)D * dvv,
+                              d_dec + (size_t)D * n_heads, d_bet + (size_t)D * n_heads * n_hh,
+                              d_alog, d_dtb, d_ssm_all + (size_t)pf_slot * s_elems, d_ob + (size_t)D * dov,
+                              P, n_heads, dk, dv, n_hh, -20.0f, nullptr, nullptr, false, false);
+
+            // Reference: step each token individually in chronological slot order
+            for (int t = 0; t < B; ++t) {
+                int rs = (t < D) ? t : D;
+                nc_gdp_conv1d_silu_qkv(d_qi + (size_t)t * dq, d_qc + (size_t)t * dq, d_qc_ref + (size_t)rs * dq * 3, d_qw, dq,
+                                       d_ki + (size_t)t * dkk, d_kc + (size_t)t * dkk, d_kc_ref + (size_t)rs * dkk * 3, d_kw, dkk,
+                                       d_vi + (size_t)t * dvv, d_vc + (size_t)t * dvv, d_vc_ref + (size_t)rs * dvv * 3, d_vw, dvv,
+                                       1, nullptr);
+                nc_gdp_recurrence(d_qc + (size_t)t * dq, d_kc + (size_t)t * dkk, d_vc + (size_t)t * dvv,
+                                  d_dec + (size_t)t * n_heads, d_bet + (size_t)t * n_heads * n_hh,
+                                  d_alog, d_dtb, d_ssm_ref + (size_t)rs * s_elems, d_or + (size_t)t * dov,
+                                  1, n_heads, dk, dv, n_hh, -20.0f, nullptr, nullptr, false, false);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> hob((size_t)B * dov), hor((size_t)B * dov);
+            cudaMemcpy(hob.data(), d_ob, hob.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hor.data(), d_or, hor.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < hob.size(); ++i) {
+                max_err = std::max(max_err, (double)std::abs(bf16_to_f32(hob[i]) - bf16_to_f32(hor[i])));
+            }
+        }
+        bool gdp_ok = (cudaDeviceSynchronize() == cudaSuccess) && (max_err < 1e-4);
+        if (!gdp_ok) ok = false;
+        std::printf("[PASS/CHECK] Mixed Prefill+Decode GDP Parity (D=%d + P=%d, 2 steps, max_err=%.2e): %s\n",
+                    D, P, max_err, gdp_ok ? "PASS" : "FAIL");
+        cudaFree(d_qw); cudaFree(d_kw); cudaFree(d_vw); cudaFree(d_alog); cudaFree(d_dtb);
+        cudaFree(d_qc_all); cudaFree(d_kc_all); cudaFree(d_vc_all); cudaFree(d_ssm_all);
+        cudaFree(d_qc_ref); cudaFree(d_kc_ref); cudaFree(d_vc_ref); cudaFree(d_ssm_ref);
+        cudaFree(d_qi); cudaFree(d_ki); cudaFree(d_vi); cudaFree(d_qc); cudaFree(d_kc); cudaFree(d_vc);
+        cudaFree(d_dec); cudaFree(d_bet); cudaFree(d_ob); cudaFree(d_or); cudaFree(d_bs);
+    }
+
+    // 2. Mixed Prefill+Decode Paged DSA parity: D=4 decode slots ({120, 3500, 9000, 420}) + P=28 sequential
+    //    prefill tokens on slot 5 crossing page boundary (pos=2035..2062 -> crosses topk=2048 & 256-tok page!)
+    {
+        const int n_heads = 16, hd = 256, idx_heads = 4, idx_dim = 128, topk = 2048, PGSZ = NC_KV_PAGE_SIZE;
+        const int n_slots = 8, D = 4, P = 28, B = D + P;
+        const std::vector<int> dec_lens = {120, 3500, 9000, 420};
+        const std::vector<int32_t> dec_slots = {6, 1, 4, 0};
+        const int pf_slot = 5;
+        const int pf_pos0 = 2035; // P=28 spans 2035..2062 (crosses 2048 topk threshold AND page 7->8 boundary!)
+        const int pf_len_after = pf_pos0 + P;
+        const int max_kv_all = 9000;
+        const int max_pages_slot = (max_kv_all + PGSZ - 1) / PGSZ;
+
+        std::vector<int> slot_tot_lens((size_t)n_slots, 0);
+        for (int i = 0; i < D; ++i) slot_tot_lens[(size_t)dec_slots[(size_t)i]] = dec_lens[(size_t)i];
+        slot_tot_lens[(size_t)pf_slot] = pf_len_after;
+
+        int total_pages = 0;
+        for (int l : slot_tot_lens) total_pages += (l + PGSZ - 1) / PGSZ;
+        std::vector<int32_t> free_pgs((size_t)total_pages);
+        std::iota(free_pgs.begin(), free_pgs.end(), 0);
+        std::shuffle(free_pgs.begin(), free_pgs.end(), rng);
+
+        std::vector<int32_t> h_bt_all((size_t)n_slots * max_pages_slot, -1);
+        int pg_cur = 0;
+        for (int s = 0; s < n_slots; ++s) {
+            int np = (slot_tot_lens[(size_t)s] + PGSZ - 1) / PGSZ;
+            for (int lp = 0; lp < np; ++lp) h_bt_all[(size_t)s * max_pages_slot + lp] = free_pgs[(size_t)pg_cur++];
+        }
+
+        std::vector<int32_t> h_bs((size_t)B), h_pos((size_t)B), h_phys((size_t)B);
+        for (int i = 0; i < D; ++i) {
+            int s = dec_slots[(size_t)i];
+            int p = dec_lens[(size_t)i] - 1;
+            h_bs[(size_t)i] = s;
+            h_pos[(size_t)i] = p;
+            h_phys[(size_t)i] = h_bt_all[(size_t)s * max_pages_slot + (p >> 8)] * PGSZ + (p & 255);
+        }
+        for (int j = 0; j < P; ++j) {
+            int t = D + j;
+            int p = pf_pos0 + j;
+            h_bs[(size_t)t] = pf_slot;
+            h_pos[(size_t)t] = p;
+            h_phys[(size_t)t] = h_bt_all[(size_t)pf_slot * max_pages_slot + (p >> 8)] * PGSZ + (p & 255);
+        }
+
+        const int pool_toks = total_pages * PGSZ;
+        std::vector<uint16_t> hq((size_t)B * n_heads * hd), hk_new((size_t)B * hd), hv_new((size_t)B * hd);
+        std::vector<uint16_t> hqi((size_t)B * idx_heads * idx_dim), hwi((size_t)B * idx_heads), hik_new((size_t)B * idx_dim);
+        for (auto& x : hq) x = f32_to_bf16(nd(rng));
+        for (auto& x : hk_new) x = f32_to_bf16(nd(rng));
+        for (auto& x : hv_new) x = f32_to_bf16(nd(rng));
+        for (auto& x : hqi) x = f32_to_bf16(std::abs(nd(rng)) + 0.05f);
+        for (auto& x : hwi) x = f32_to_bf16(std::abs(nd(rng)) + 0.05f);
+        for (auto& x : hik_new) x = f32_to_bf16(nd(rng) + 0.15f);
+
+        std::vector<uint16_t> hkp((size_t)pool_toks * hd, 0), hvp((size_t)pool_toks * hd, 0), hikp((size_t)pool_toks * idx_dim, 0);
+        for (int p = 0; p < pool_toks; ++p) {
+            for (int d = 0; d < hd; ++d) { hkp[(size_t)p * hd + d] = f32_to_bf16(nd(rng)); hvp[(size_t)p * hd + d] = f32_to_bf16(nd(rng)); }
+            for (int d = 0; d < idx_dim; ++d) hikp[(size_t)p * idx_dim + d] = f32_to_bf16(nd(rng) + 0.15f);
+        }
+
+        __nv_bfloat16 *dq, *dkn, *dvn, *dqi, *dwi, *dikn, *dkp, *dvp, *dikp, *dob, *dor;
+        int32_t *dbt, *dbs, *dpos, *dphys, *deff, *dtk;
+        float *dsc, *dso, *dsml; uint32_t *dscr;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dkn, hk_new.size() * 2); cudaMalloc(&dvn, hv_new.size() * 2);
+        cudaMalloc(&dqi, hqi.size() * 2); cudaMalloc(&dwi, hwi.size() * 2); cudaMalloc(&dikn, hik_new.size() * 2);
+        cudaMalloc(&dkp, hkp.size() * 2); cudaMalloc(&dvp, hvp.size() * 2); cudaMalloc(&dikp, hikp.size() * 2);
+        cudaMalloc(&dob, hq.size() * 2); cudaMalloc(&dor, (size_t)n_heads * hd * 2);
+        cudaMalloc(&dbt, h_bt_all.size() * 4); cudaMalloc(&dbs, (size_t)B * 4); cudaMalloc(&dpos, (size_t)B * 4);
+        cudaMalloc(&dphys, (size_t)B * 4); cudaMalloc(&deff, (size_t)B * 4); cudaMalloc(&dtk, (size_t)B * topk * 4);
+        cudaMalloc(&dsc, (size_t)B * max_kv_all * 4);
+        cudaMalloc(&dscr, std::max((size_t)B * 260, (size_t)(2052 + max_kv_all)) * 4);
+        cudaMalloc(&dso, (size_t)64 * n_heads * hd * 4); cudaMalloc(&dsml, (size_t)64 * n_heads * 2 * 4);
+
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkn, hk_new.data(), hk_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvn, hv_new.data(), hv_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dqi, hqi.data(), hqi.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwi, hwi.data(), hwi.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikn, hik_new.data(), hik_new.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dkp, hkp.data(), hkp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dvp, hvp.data(), hvp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dikp, hikp.data(), hikp.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbt, h_bt_all.data(), h_bt_all.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbs, h_bs.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dpos, h_pos.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dphys, h_phys.data(), (size_t)B * 4, cudaMemcpyHostToDevice);
+
+        nc_kv_cache_append(dkn, dvn, dkp, dvp, 0, B, hd, nullptr, nullptr, dphys);
+        nc_idx_k_cache_append(dikn, dikp, 0, B, idx_dim, nullptr, nullptr, dphys);
+        nc_dsa_indexer_topk_batch_paged(dqi, dwi, dikp, dbt, max_pages_slot, dbs, dpos, max_kv_all, deff,
+                                        dsc, dtk, B, idx_heads, idx_dim, topk, nullptr, dscr);
+        nc_mqa_attention(dq, dkp, dvp, dtk, topk, dob, dso, dsml, 0, B, n_heads, hd, nullptr, nullptr, nullptr, deff, topk);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hob(hq.size());
+        cudaMemcpy(hob.data(), dob, hob.size() * 2, cudaMemcpyDeviceToHost);
+
+        double max_mdiff = 0.0, dot_p = 0.0, n_a = 0.0, n_b = 0.0;
+        int worst_b = -1;
+        for (int b = 0; b < B; ++b) {
+            const int s = h_bs[(size_t)b];
+            const int32_t* bt_s = dbt + (size_t)s * max_pages_slot;
+            if (h_pos[(size_t)b] + 1 > topk) {
+                nc_dsa_indexer_topk(dqi + (size_t)b * idx_heads * idx_dim, dwi + (size_t)b * idx_heads,
+                                    dikp, dsc, dtk, h_pos[(size_t)b], 1, idx_heads, idx_dim, topk, nullptr, dscr, bt_s);
+                nc_mqa_attention(dq + (size_t)b * n_heads * hd, dkp, dvp, dtk, topk, dor, dso, dsml,
+                                 h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            } else {
+                nc_mqa_attention(dq + (size_t)b * n_heads * hd, dkp, dvp, nullptr, topk, dor, dso, dsml,
+                                 h_pos[(size_t)b], 1, n_heads, hd, nullptr, nullptr, bt_s, nullptr, 0);
+            }
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> hor((size_t)n_heads * hd);
+            cudaMemcpy(hor.data(), dor, hor.size() * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < hor.size(); ++i) {
+                double va = bf16_to_f32(hob[(size_t)b * n_heads * hd + i]);
+                double vb = bf16_to_f32(hor[i]);
+                dot_p += va * vb; n_a += va * va; n_b += vb * vb;
+                double d = std::abs(va - vb);
+                if (d > max_mdiff) { max_mdiff = d; worst_b = b; }
+            }
+        }
+        double cos_m = (n_a > 0 && n_b > 0) ? (dot_p / (std::sqrt(n_a) * std::sqrt(n_b))) : 0.0;
+        bool dsa_ok = (cudaDeviceSynchronize() == cudaSuccess) && (cos_m > 0.99999) && (max_mdiff < 2e-4);
+        if (!dsa_ok) ok = false;
+        std::printf("[PASS/CHECK] Mixed Prefill+Decode Paged DSA BF16 (D=%d + P=%d across topk=2048 & page, worst_b=%d pos=%d cos=%.7f max_diff=%.2e): %s\n",
+                    D, P, worst_b, worst_b >= 0 ? h_pos[(size_t)worst_b] : -1, cos_m, max_mdiff, dsa_ok ? "PASS" : "FAIL");
+
+        cudaFree(dq); cudaFree(dkn); cudaFree(dvn); cudaFree(dqi); cudaFree(dwi); cudaFree(dikn);
+        cudaFree(dkp); cudaFree(dvp); cudaFree(dikp); cudaFree(dob); cudaFree(dor);
+        cudaFree(dbt); cudaFree(dbs); cudaFree(dpos); cudaFree(dphys); cudaFree(deff); cudaFree(dtk);
+        cudaFree(dsc); cudaFree(dscr); cudaFree(dso); cudaFree(dsml);
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool paged_only = (argc > 1 && std::string(argv[1]) == "--paged-only");
@@ -2683,6 +2945,7 @@ int main(int argc, char** argv) {
     }
     ok &= test_batched_gdp_paged_parity();
     ok &= test_paged_dsa_and_mixed_batch_parity();
+    ok &= test_sarathi_mixed_prefill_decode_parity();
     std::printf("%s: %s\n", paged_only ? "PAGED SANITIZER TESTS" : "ALL UNIT TESTS", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

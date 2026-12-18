@@ -1175,6 +1175,7 @@ inline int run_openai_http_server(NcEngine& eng,
             int gen_cnt = 0;
             bool prefilling = true;
             std::vector<NcEncodedImage> rem_images;
+            size_t img_tok_cursor = 0;
             std::chrono::steady_clock::time_point t_pp0, t_tg0, last_tok_tp, last_log_tp;
             double pp_ms = 0.0;
             double pp_tok_s_cur = 0.0;
@@ -1186,12 +1187,10 @@ inline int run_openai_http_server(NcEngine& eng,
         };
         std::vector<std::unique_ptr<ActiveSlot>> slots((size_t)S);
         std::vector<bool> slot_busy((size_t)S, false);
-        bool pref_turn = true;
         auto win_t0 = std::chrono::steady_clock::now();
         auto last_hb_tp = win_t0;
         int win_toks = 0;
         double win_dec_ms = 0.0;
-        double last_pp_chunk_ms = 1200.0;
         bool win_had_prefill = false;
         double last_tok_s = 0.0;
         double last_ms_tok = 0.0;
@@ -1320,7 +1319,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 slot_snaps.push_back(std::move(sp));
             }
             const double win_el = std::chrono::duration<double>(now - win_t0).count();
-            if ((!win_had_prefill && win_dec_ms >= 200.0) || win_el >= 1.0 || (wrt_cnt == 0 && act_cnt == 0)) {
+            if ((!win_had_prefill && win_dec_ms >= 200.0) || (win_had_prefill && win_el >= 0.6) || win_el >= 1.0 || (wrt_cnt == 0 && act_cnt == 0)) {
                 double denom_s = win_had_prefill ? std::max(win_el, 1e-6) : std::max(win_dec_ms / 1000.0, 1e-6);
                 if (wrt_cnt > 0 && win_toks > 0) {
                     last_tok_s = (double)win_toks / denom_s;
@@ -1342,7 +1341,6 @@ inline int run_openai_http_server(NcEngine& eng,
                 win_had_prefill = (pf_cnt > 0);
                 win_t0 = now;
             }
-            if (pf_cnt == 0) last_pp_chunk_ms = 1200.0;
             if (wrt_cnt == 0 && act_cnt == 0) last_tok_s = 0.0;
             const auto& lst = eng.stats();
             double hit_now = lst.total_expert_lookups > 0
@@ -1543,19 +1541,230 @@ inline int run_openai_http_server(NcEngine& eng,
                 continue;
             }
 
-            // 3. Interleave prefill chunk or execute decode burst
-            const bool run_prefill = (prefill_s >= 0) && (dec_slots.empty() || pref_turn);
-            if (run_prefill) {
-                pref_turn = false;
+            // 3. Zero-pause mixed prefill+decode scheduling:
+            // - Prefill + active decode(s) -> run BOTH in one lockstep mixed batch (no stop-the-world pauses!)
+            // - Prefill alone              -> full-speed chunked forward_slot_tokens (up to 4K)
+            // - Decode alone               -> release held borrow once, then pure batched/speculative decode
+            static const int mix_T_cfg = []() {
+                const char* e = std::getenv("STRATA_NC_MIX_T");
+                int v = e ? std::atoi(e) : 32;
+                return std::clamp(v, 16, 128);
+            }();
+
+            auto commit_prefill_progress = [&](int pf_s, int take, double step_ms, bool is_final,
+                                               int first_tok, bool no_other_dec) {
+                auto& as = *slots[(size_t)pf_s];
+                auto& job = *as.job;
+                as.pp_done += take;
+                as.pp_ms += step_ms;
+                const double chunk_pps = (double)take / std::max(step_ms / 1000.0, 1e-9);
+                const double avg_pps = (double)as.pp_done / std::max(as.pp_ms / 1000.0, 1e-9);
+                as.pp_tok_s_cur = avg_pps;
+                const auto t_now = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lk(metrics.mu);
+                    metrics.live_pf_active = !is_final;
+                    metrics.live_pf_read = as.reused + as.pp_done;
+                    metrics.live_pf_total = (int)job.prompt_ids.size();
+                    metrics.live_pf_reused = as.reused;
+                    if (avg_pps > 0.0) metrics.live_prefill_tok_s = avg_pps;
+                    if (no_other_dec) {
+                        metrics.live_prompt_read = as.reused + as.pp_done;
+                        metrics.live_elapsed_s = std::chrono::duration<double>(t_now - as.t_pp0).count();
+                    }
+                    if (is_final && !metrics.prefill_sampled_this_req) {
+                        metrics.pending_prefill_hist = avg_pps;
+                        if (metrics.hist_prefill_tok_s.size() < 2) {
+                            http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, 0.0);
+                            http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
+                            http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, avg_pps);
+                            http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
+                            metrics.pending_prefill_hist = 0.0;
+                        }
+                    }
+                }
+                if (as.rem >= 512 && (is_final || std::chrono::duration<double>(t_now - as.last_log_tp).count() >= 1.5)) {
+                    as.last_log_tp = t_now;
+                    double pct = as.rem > 0 ? (100.0 * (double)as.pp_done / (double)as.rem) : 100.0;
+                    std::fprintf(stderr,
+                        "[nc-http] #%llu PREFILL slot=%d %d/%d (tot=%d/%d, %.1f%%) chunk=%d @ %.1f tok/s (avg %.1f tok/s) kv=%d/%d\n",
+                        (unsigned long long)job.req_id, pf_s, as.pp_done, as.rem,
+                        as.reused + as.pp_done, (int)job.prompt_ids.size(), pct, take, chunk_pps, avg_pps,
+                        eng.kv_pool_pages_used(), eng.kv_pool_pages_total());
+                    std::fflush(stderr);
+                }
+                if (is_final) {
+                    eng.save_slot_kv_checkpoint(pf_s);
+                    as.spec = std::make_unique<NcSpecSession>(eng, opts);
+                    as.spec->seed_prompt(job.prompt_ids, eng.config());
+                    as.spec->seed_token(first_tok);
+                    as.next_id = first_tok;
+                    as.gen_cnt = 1;
+                    as.prefilling = false;
+                    as.t_tg0 = t_now;
+                    as.last_tok_tp = t_now;
+                    as.last_log_tp = t_now;
+                    {
+                        std::lock_guard<std::mutex> lk(job.mu);
+                        job.out_toks.push_back(first_tok);
+                    }
+                    job.cv.notify_one();
+                    if (first_tok == TekkenTokenizer::ID_EOS || as.gen_cnt >= job.max_tokens) {
+                        finish_slot(pf_s, false, false, "");
+                    }
+                }
+            };
+
+            auto commit_decode_step = [&](int s, const int* toks, int n,
+                                          std::chrono::steady_clock::time_point t_step, bool seed_spec) {
+                auto& as = *slots[(size_t)s];
+                auto& job = *as.job;
+                bool done_tok = false;
+                int added = 0;
+                {
+                    std::lock_guard<std::mutex> lk(job.mu);
+                    for (int k = 0; k < n; ++k) {
+                        int tok_i = toks[k];
+                        if (seed_spec && as.spec) as.spec->seed_token(tok_i);
+                        job.out_toks.push_back(tok_i);
+                        ++as.gen_cnt;
+                        ++added;
+                        as.next_id = tok_i;
+                        if (tok_i == TekkenTokenizer::ID_EOS || as.gen_cnt >= job.max_tokens) {
+                            done_tok = true;
+                            break;
+                        }
+                    }
+                }
+                const double dt_ms = std::chrono::duration<double, std::milli>(t_step - as.last_tok_tp).count();
+                as.last_tok_tp = t_step;
+                if (dt_ms > 0.5 && added > 0) {
+                    double inst_tps = 1000.0 * (double)added / dt_ms;
+                    as.tg_ema_tps = (as.tg_ema_tps > 0.0) ? (0.75 * as.tg_ema_tps + 0.25 * inst_tps) : inst_tps;
+                }
+                as.win_toks += added;
+                win_toks += added;
+                job.cv.notify_one();
+                if (done_tok) finish_slot(s, false, false, "");
+            };
+
+            bool ran_mixed_step = false;
+            if (prefill_s >= 0 && !dec_slots.empty()) {
+                auto& as = *slots[(size_t)prefill_s];
+                auto& job = *as.job;
+                const int left = as.rem - as.pp_done;
+                const int mix_T = std::min(mix_T_cfg, std::max(1, opts.max_chunk));
+                const int pg_tot = std::max(1, eng.kv_pool_pages_total());
+                const int pg_sz = std::max(1, pl.kv_page_size);
+
+                std::vector<NcBatchStepItem> items;
+                std::vector<int> batch_sids;
+                const int tentative_take = std::min(left, std::max(1, mix_T - (int)dec_slots.size()));
+                int acc_pages = (eng.slot_cur_pos(prefill_s) + tentative_take + pg_sz - 1) / pg_sz;
+                for (int s : dec_slots) {
+                    const auto& das = *slots[(size_t)s];
+                    int need_p = (eng.slot_cur_pos(s) + pg_sz) / pg_sz;
+                    if (!items.empty() && acc_pages + need_p > pg_tot) break;
+                    if (items.empty() && acc_pages + need_p > pg_tot) break;
+                    acc_pages += need_p;
+                    items.push_back({s, das.next_id, das.job->temp, das.job->top_p, das.job->min_p, das.job->top_k, &slots[(size_t)s]->rng});
+                    batch_sids.push_back(s);
+                }
+
+                if (!items.empty()) {
+                    ran_mixed_step = true;
+                    win_had_prefill = true;
+                    const int take = std::max(1, std::min(left, std::max(1, mix_T - (int)items.size())));
+                    const bool is_final = (as.pp_done + take == as.rem);
+                    bool more_pf = !is_final;
+                    if (!more_pf) {
+                        for (int k = 0; k < S; ++k) if (k != prefill_s && slots[(size_t)k] && slots[(size_t)k]->prefilling) { more_pf = true; break; }
+                    }
+                    eng.set_hold_borrow(true);
+
+                    const int off = as.reused + as.pp_done;
+                    std::vector<const uint16_t*> pf_emb_ov;
+                    size_t next_img_cursor = as.img_tok_cursor;
+                    if (!as.rem_images.empty()) {
+                        const int img_tok_id = eng.config().vis_image_token_id;
+                        const int H_dim = eng.config().dim;
+                        const auto& flat = as.rem_images[0].embeddings_bf16;
+                        const size_t total_rows = flat.size() / (size_t)std::max(1, H_dim);
+                        pf_emb_ov.assign((size_t)take, nullptr);
+                        for (int j = 0; j < take; ++j) {
+                            if (job.prompt_ids[(size_t)(off + j)] == img_tok_id && next_img_cursor < total_rows) {
+                                pf_emb_ov[(size_t)j] = flat.data() + next_img_cursor * (size_t)H_dim;
+                                ++next_img_cursor;
+                            }
+                        }
+                    }
+
+                    NcMixedPrefillSlice pf_slice;
+                    pf_slice.slot_id = prefill_s;
+                    pf_slice.token_ids = job.prompt_ids.data() + off;
+                    pf_slice.P = take;
+                    pf_slice.need_logit = is_final;
+                    pf_slice.temp = job.temp;
+                    pf_slice.top_p = job.top_p;
+                    pf_slice.min_p = job.min_p;
+                    pf_slice.top_k = job.top_k;
+                    pf_slice.rng = &as.rng;
+                    pf_slice.token_hashes = job.prompt_hashes.data() + off;
+                    pf_slice.emb_overrides = pf_emb_ov.empty() ? nullptr : pf_emb_ov.data();
+
+                    std::vector<int> dec_nxts;
+                    int pf_first_tok = 0;
+                    std::string merr;
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    if (!eng.step_mixed_batch(items, &pf_slice, dec_nxts, is_final ? &pf_first_tok : nullptr, merr)) {
+                        for (int s : batch_sids) finish_slot(s, false, true, merr);
+                        finish_slot(prefill_s, false, true, merr);
+                    } else {
+                        const auto t_step = std::chrono::steady_clock::now();
+                        const double step_ms = std::chrono::duration<double, std::milli>(t_step - ts0).count();
+                        as.img_tok_cursor = next_img_cursor;
+                        last_ms_tok = step_ms;
+                        win_dec_ms += step_ms;
+                        for (size_t i = 0; i < batch_sids.size(); ++i) {
+                            int tok_i = dec_nxts[i];
+                            commit_decode_step(batch_sids[i], &tok_i, 1, t_step, true);
+                        }
+                        commit_prefill_progress(prefill_s, take, step_ms, is_final, pf_first_tok, false);
+                        if (!more_pf) {
+                            eng.set_hold_borrow(false);
+                            std::string rerr;
+                            eng.release_held_borrow(rerr);
+                        }
+                    }
+                }
+            }
+
+            if (!ran_mixed_step && prefill_s >= 0) {
                 win_had_prefill = true;
                 auto& as = *slots[(size_t)prefill_s];
                 auto& job = *as.job;
                 const int left = as.rem - as.pp_done;
-                const int interleave_cap = std::min(opts.max_chunk, 512);
-                const int chunk_cap = (dec_slots.empty() || !as.rem_images.empty()) ? left : std::min(left, std::max(256, interleave_cap));
-                const int take = std::max(1, std::min(left, chunk_cap));
+                const int take = left;
                 const bool is_final = (as.pp_done + take == as.rem);
-                const std::vector<NcEncodedImage>* img_p = as.rem_images.empty() ? nullptr : &as.rem_images;
+                std::vector<NcEncodedImage> rem_img_slice;
+                const std::vector<NcEncodedImage>* img_p = nullptr;
+                if (!as.rem_images.empty()) {
+                    if (as.img_tok_cursor == 0) {
+                        img_p = &as.rem_images;
+                    } else {
+                        const int H_dim = eng.config().dim;
+                        const size_t start_elem = as.img_tok_cursor * (size_t)H_dim;
+                        if (start_elem < as.rem_images[0].embeddings_bf16.size()) {
+                            NcEncodedImage sl_im;
+                            sl_im.embeddings_bf16.assign(as.rem_images[0].embeddings_bf16.begin() + (ptrdiff_t)start_elem,
+                                                         as.rem_images[0].embeddings_bf16.end());
+                            sl_im.grid_w = (int)(sl_im.embeddings_bf16.size() / (size_t)std::max(1, H_dim));
+                            sl_im.grid_h = 1;
+                            rem_img_slice.push_back(std::move(sl_im));
+                            img_p = &rem_img_slice;
+                        }
+                    }
+                }
                 bool more_pf = !is_final;
                 if (!more_pf) {
                     for (int k = 0; k < S; ++k) if (k != prefill_s && slots[(size_t)k] && slots[(size_t)k]->prefilling) { more_pf = true; break; }
@@ -1613,190 +1822,68 @@ inline int run_openai_http_server(NcEngine& eng,
                     finish_slot(prefill_s, false, true, ferr);
                     continue;
                 }
-                as.pp_done += take;
-                if (is_final) {
-                    if (job.temp > 0.0f) {
-                        if (!eng.sample_slot_last_logits_gpu(prefill_s, job.temp, job.top_p, job.min_p, job.top_k, as.rng, tmp_id, ferr)) {
-                            finish_slot(prefill_s, false, true, ferr);
-                            continue;
-                        }
+                if (is_final && job.temp > 0.0f) {
+                    if (!eng.sample_slot_last_logits_gpu(prefill_s, job.temp, job.top_p, job.min_p, job.top_k, as.rng, tmp_id, ferr)) {
+                        finish_slot(prefill_s, false, true, ferr);
+                        continue;
                     }
-                    eng.save_slot_kv_checkpoint(prefill_s);
                 }
                 const double chunk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
-                last_pp_chunk_ms = chunk_ms;
-                as.pp_ms += chunk_ms;
-                const double chunk_pps = (double)take / std::max(chunk_ms / 1000.0, 1e-9);
-                const double avg_pps = (double)as.pp_done / std::max(as.pp_ms / 1000.0, 1e-9);
-                as.pp_tok_s_cur = avg_pps;
+                commit_prefill_progress(prefill_s, take, chunk_ms, is_final, tmp_id, dec_slots.empty());
+            } else if (!ran_mixed_step && !dec_slots.empty()) {
+                eng.set_hold_borrow(false);
                 {
-                    const auto t_now = std::chrono::steady_clock::now();
-                    if (as.rem >= 512 && (is_final || std::chrono::duration<double>(t_now - as.last_log_tp).count() >= 1.5)) {
-                        as.last_log_tp = t_now;
-                        double pct = as.rem > 0 ? (100.0 * (double)as.pp_done / (double)as.rem) : 100.0;
-                        std::fprintf(stderr,
-                            "[nc-http] #%llu PREFILL slot=%d %d/%d (tot=%d/%d, %.1f%%) chunk=%d @ %.1f tok/s (avg %.1f tok/s) kv=%d/%d\n",
-                            (unsigned long long)job.req_id, prefill_s, as.pp_done, as.rem,
-                            as.reused + as.pp_done, (int)job.prompt_ids.size(), pct, take, chunk_pps, avg_pps,
-                            eng.kv_pool_pages_used(), eng.kv_pool_pages_total());
-                        std::fflush(stderr);
-                    }
+                    std::string rerr;
+                    eng.release_held_borrow(rerr);
                 }
-                if (is_final) {
-                    const double pp_tps_now = avg_pps;
-                    {
-                        std::lock_guard<std::mutex> lk(metrics.mu);
-                        metrics.live_pf_read = (int)job.prompt_ids.size();
-                        metrics.live_prefill_tok_s = pp_tps_now;
-                        if (dec_slots.empty()) metrics.live_prompt_read = (int)job.prompt_ids.size();
-                        if (!metrics.prefill_sampled_this_req) {
-                            metrics.pending_prefill_hist = pp_tps_now;
-                            if (metrics.hist_prefill_tok_s.size() < 2) {
-                                http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, 0.0);
-                                http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
-                                http_detail::NcServerMetrics::push_hist(metrics.hist_prefill_tok_s, pp_tps_now);
-                                http_detail::NcServerMetrics::push_hist(metrics.hist_tok_s, 0.0);
-                                metrics.pending_prefill_hist = 0.0;
-                            }
-                        }
+                auto ts0 = std::chrono::steady_clock::now();
+                if (dec_slots.size() == 1) {
+                    const int s = dec_slots[0];
+                    auto& as = *slots[(size_t)s];
+                    auto& job = *as.job;
+                    eng.set_active_slot(s);
+                    std::vector<int> step_toks;
+                    std::string serr;
+                    if (!as.spec->step(eng, as.next_id, job.max_tokens - as.gen_cnt,
+                                       job.temp, job.top_p, job.min_p, job.top_k, as.rng, step_toks, serr)) {
+                        finish_slot(s, false, true, serr);
+                    } else if (!step_toks.empty()) {
+                        commit_decode_step(s, step_toks.data(), (int)step_toks.size(), std::chrono::steady_clock::now(), false);
                     }
-                    as.spec = std::make_unique<NcSpecSession>(eng, opts);
-                    as.spec->seed_prompt(job.prompt_ids, eng.config());
-                    as.spec->seed_token(tmp_id);
-                    as.next_id = tmp_id;
-                    as.gen_cnt = 1;
-                    as.prefilling = false;
-                    as.t_tg0 = std::chrono::steady_clock::now();
-                    as.last_tok_tp = as.t_tg0;
-                    as.last_log_tp = as.t_tg0;
-                    {
-                        std::lock_guard<std::mutex> lk(job.mu);
-                        job.out_toks.push_back(tmp_id);
-                    }
-                    job.cv.notify_one();
-                    if (tmp_id == TekkenTokenizer::ID_EOS || as.gen_cnt >= job.max_tokens) {
-                        finish_slot(prefill_s, false, false, "");
-                    }
-                }
-            } else if (!dec_slots.empty()) {
-                pref_turn = true;
-                const auto burst_t0 = std::chrono::steady_clock::now();
-                const int max_burst_steps = (prefill_s >= 0) ? 96 : 1;
-                const double max_burst_ms = (prefill_s >= 0) ? std::clamp(last_pp_chunk_ms * 1.5, 800.0, 2000.0) : 0.0;
-                for (int bstep = 0; bstep < max_burst_steps; ++bstep) {
-                    if (bstep > 0) {
-                        for (int i = 0; i < S; ++i) {
-                            if (slots[(size_t)i] && slots[(size_t)i]->job->cancel.load(std::memory_order_acquire)) {
-                                finish_slot(i, true, false, "");
-                            }
-                        }
-                        dec_slots.clear();
-                        for (int i = 0; i < S; ++i) {
-                            if (slots[(size_t)i] && !slots[(size_t)i]->prefilling) dec_slots.push_back(i);
-                        }
-                        if (dec_slots.empty()) break;
-                    }
-                    auto ts0 = std::chrono::steady_clock::now();
-                    if (dec_slots.size() == 1) {
-                        const int s = dec_slots[0];
-                        auto& as = *slots[(size_t)s];
-                        auto& job = *as.job;
-                        eng.set_active_slot(s);
-                        std::vector<int> step_toks;
-                        std::string serr;
-                        if (!as.spec->step(eng, as.next_id, job.max_tokens - as.gen_cnt,
-                                           job.temp, job.top_p, job.min_p, job.top_k, as.rng, step_toks, serr)) {
-                            finish_slot(s, false, true, serr);
-                        } else if (!step_toks.empty()) {
-                            bool done_tok = false;
-                            int added = 0;
-                            {
-                                std::lock_guard<std::mutex> lk(job.mu);
-                                for (int tok_i : step_toks) {
-                                    job.out_toks.push_back(tok_i);
-                                    ++as.gen_cnt;
-                                    ++added;
-                                    as.next_id = tok_i;
-                                    if (tok_i == TekkenTokenizer::ID_EOS || as.gen_cnt >= job.max_tokens) {
-                                        done_tok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            const auto t_step = std::chrono::steady_clock::now();
-                            const double dt_ms = std::chrono::duration<double, std::milli>(t_step - as.last_tok_tp).count();
-                            as.last_tok_tp = t_step;
-                            if (dt_ms > 0.5) {
-                                double inst_tps = 1000.0 * (double)added / dt_ms;
-                                as.tg_ema_tps = (as.tg_ema_tps > 0.0) ? (0.75 * as.tg_ema_tps + 0.25 * inst_tps) : inst_tps;
-                            }
-                            as.win_toks += added;
-                            win_toks += added;
-                            job.cv.notify_one();
-                            if (done_tok) finish_slot(s, false, false, "");
-                        }
-                    } else {
-                        // Multi-agent continuous batching: lockstep batched step across concurrent slots
-                        const int pg_tot = std::max(1, eng.kv_pool_pages_total());
-                        const int pg_sz = std::max(1, pl.kv_page_size);
-                        size_t bi0 = 0;
+                } else {
+                    const int pg_tot = std::max(1, eng.kv_pool_pages_total());
+                    const int pg_sz = std::max(1, pl.kv_page_size);
+                    size_t bi0 = 0;
+                    while (bi0 < dec_slots.size()) {
+                        std::vector<NcBatchStepItem> items;
+                        std::vector<int> batch_sids;
+                        int acc_pages = 0;
                         while (bi0 < dec_slots.size()) {
-                            std::vector<NcBatchStepItem> items;
-                            std::vector<int> batch_sids;
-                            int acc_pages = 0;
-                            while (bi0 < dec_slots.size()) {
-                                const int s = dec_slots[bi0];
-                                const auto& as = *slots[(size_t)s];
-                                int need_p = (eng.slot_cur_pos(s) + pg_sz) / pg_sz;
-                                if (!items.empty() && acc_pages + need_p > pg_tot) break;
-                                acc_pages += need_p;
-                                items.push_back({s, as.next_id, as.job->temp, as.job->top_p, as.job->min_p, as.job->top_k, &slots[(size_t)s]->rng});
-                                batch_sids.push_back(s);
-                                ++bi0;
-                            }
-                            std::vector<int> nxts;
-                            std::string berr;
-                            if (!eng.step_batch_slots(items, nxts, berr)) {
-                                for (int s : batch_sids) finish_slot(s, false, true, berr);
-                            } else {
-                                const auto t_step = std::chrono::steady_clock::now();
-                                for (size_t i = 0; i < batch_sids.size(); ++i) {
-                                    const int s = batch_sids[i];
-                                    const int tok_i = nxts[i];
-                                    auto& as = *slots[(size_t)s];
-                                    auto& job = *as.job;
-                                    as.spec->seed_token(tok_i);
-                                    as.next_id = tok_i;
-                                    as.gen_cnt++;
-                                    const double dt_ms = std::chrono::duration<double, std::milli>(t_step - as.last_tok_tp).count();
-                                    as.last_tok_tp = t_step;
-                                    if (dt_ms > 0.5) {
-                                        double inst_tps = 1000.0 / dt_ms;
-                                        as.tg_ema_tps = (as.tg_ema_tps > 0.0) ? (0.75 * as.tg_ema_tps + 0.25 * inst_tps) : inst_tps;
-                                    }
-                                    as.win_toks++;
-                                    ++win_toks;
-                                    {
-                                        std::lock_guard<std::mutex> lk(job.mu);
-                                        job.out_toks.push_back(tok_i);
-                                    }
-                                    job.cv.notify_one();
-                                    if (tok_i == TekkenTokenizer::ID_EOS || as.gen_cnt >= job.max_tokens) {
-                                        finish_slot(s, false, false, "");
-                                    }
-                                }
+                            const int s = dec_slots[bi0];
+                            const auto& as = *slots[(size_t)s];
+                            int need_p = (eng.slot_cur_pos(s) + pg_sz) / pg_sz;
+                            if (!items.empty() && acc_pages + need_p > pg_tot) break;
+                            acc_pages += need_p;
+                            items.push_back({s, as.next_id, as.job->temp, as.job->top_p, as.job->min_p, as.job->top_k, &slots[(size_t)s]->rng});
+                            batch_sids.push_back(s);
+                            ++bi0;
+                        }
+                        std::vector<int> nxts;
+                        std::string berr;
+                        if (!eng.step_batch_slots(items, nxts, berr)) {
+                            for (int s : batch_sids) finish_slot(s, false, true, berr);
+                        } else {
+                            const auto t_step = std::chrono::steady_clock::now();
+                            for (size_t i = 0; i < batch_sids.size(); ++i) {
+                                int tok_i = nxts[i];
+                                commit_decode_step(batch_sids[i], &tok_i, 1, t_step, true);
                             }
                         }
                     }
-                    const auto ts1 = std::chrono::steady_clock::now();
-                    last_ms_tok = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-                    win_dec_ms += last_ms_tok;
-                    if (bstep + 1 < max_burst_steps) {
-                        if (stop_sched.load(std::memory_order_acquire)) break;
-                        if (std::chrono::duration<double, std::milli>(ts1 - burst_t0).count() >= max_burst_ms) break;
-                        sync_live_metrics(q_left);
-                    }
                 }
+                const auto ts1 = std::chrono::steady_clock::now();
+                last_ms_tok = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                win_dec_ms += last_ms_tok;
             }
             sync_live_metrics(q_left);
         }
