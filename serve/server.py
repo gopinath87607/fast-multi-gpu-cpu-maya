@@ -1883,7 +1883,12 @@ class StrataEngine:
         """`ablate=1`: this request projects the model's refusal direction out (the request's `ablate`, else the
         Models page's default for the model, else the Chat's; the engine loaded the direction with --ablate-default off,
         so a line without the key is the line - and the answer - as before).  An engine without a direction ignores it."""
-        return " ablate=1" if sampling.get("ablate") is True else ""
+        a = sampling.get("ablate")
+        if a is True:
+            return " ablate=1"
+        if a is False:
+            return " ablate=0"
+        return ""
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -2764,6 +2769,13 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
+    # (the standalone strata-nemochonk binary takes its own flags: no --layer-split, GPU ids by --gpu-ids)
+    if Path(str(cfg.get("exe") or "")).name.startswith("strata-nemochonk"):
+        out = list(cfg["args"])
+        gl = gpu_list(cfg)
+        if len(gl) > 1 and "--gpu-ids" not in out:
+            out += ["--gpu-ids", ",".join(str(x) for x in gl)]
+        return out
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     gl = gpu_list(cfg)
     if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
@@ -4949,7 +4961,7 @@ class Service:
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False))
+                                                 qwen4=getattr(self.template, "qwen4", False), nemochonk=getattr(self.template, "nemochonk", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5652,6 +5664,7 @@ class Service:
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
+                                nemochonk=getattr(self.template, "nemochonk", False),
                                 reject_tool_protocol=reject_tool_protocol)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
@@ -7311,7 +7324,7 @@ def make_handler(svc: Service):
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8221,7 +8234,7 @@ def make_handler(svc: Service):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8258,7 +8271,7 @@ def make_handler(svc: Service):
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8370,7 +8383,7 @@ def make_handler(svc: Service):
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False))
+                                                        qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer

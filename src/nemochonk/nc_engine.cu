@@ -587,6 +587,11 @@ struct GpuCtx {
     __nv_bfloat16* d_shared_out = nullptr;
     __nv_bfloat16* d_routed_out = nullptr;
 
+    // Refusal-direction ablation per-GPU table ([n_blocks][dim] unit rows + per-layer scale + row flags)
+    float*   d_ablate_dir = nullptr;
+    float*   d_ablate_scale = nullptr;
+    uint8_t* d_ablate_flags = nullptr;
+
     __nv_bfloat16* d_gdp_fused = nullptr;
     __nv_bfloat16* d_gdp_q = nullptr;
     __nv_bfloat16* d_gdp_k = nullptr;
@@ -1069,6 +1074,16 @@ struct NcEngine::Impl {
     bool kv_fp8_active = false;
     bool dense_fp8_active = false;
     bool use_t1_graphs = true;
+    // Refusal-direction ablation (runtime projection only; weights untouched)
+    bool                 ablate_loaded = false;
+    bool                 ablate_default_on = true;
+    std::vector<float>   ablate_dir;    // [n_blocks][dim] unit direction, same row replicated to every layer
+    std::vector<float>   ablate_scale;  // [n_blocks] per-layer projection strength
+    std::vector<uint8_t> slot_ablate;   // [num_slots] per-slot toggle (server sets it per request)
+    uint8_t*             h_ablate_flags = nullptr;  // pinned [max_chunk] row flags for one step
+    int                  ablate_flags_cap = 0;
+    bool                 ablate_graphs_off = false;
+    bool                 ablate_any_step = false;
     int  perm_T = 1;
     int  spec_verify_limit = 0;
     std::atomic<int> decode_promos_this_step{0};
@@ -2169,6 +2184,24 @@ struct NcEngine::Impl {
         }
         cudaMemcpyAsync(g.d_batch_meta, g.h_batch_meta, (size_t)(3 * ns) * sizeof(int32_t),
                         cudaMemcpyHostToDevice, g.stream);
+    }
+
+    // Refusal-direction ablation: projects the unit direction out of one sublayer output buffer in place,
+    // right before the wide residual write reads it. Skipped entirely unless a table is loaded.
+    void ablate_pre_write(GpuCtx& g, __nv_bfloat16* buf, int layer, int T, int H) {
+        if (!ablate_loaded || buf == nullptr) return;
+        if (layer < 0 || layer >= (int)ablate_scale.size()) return;
+        const float sc = ablate_scale[(size_t)layer];
+        if (sc == 0.0f || T <= 0) return;
+        if (T > ablate_flags_cap) return;   // oversized direct call: leave unprojected rather than read past flags
+        cudaSetDevice(g.dev_id);
+        const int nup = (T < ablate_flags_cap) ? T : ablate_flags_cap;
+        if (nup > 0) {
+            cudaMemcpyAsync(g.d_ablate_flags, h_ablate_flags, (size_t)nup,
+                            cudaMemcpyHostToDevice, g.stream);
+        }
+        float* dir = g.d_ablate_dir + (size_t)layer * (size_t)H;
+        nc_ablate_rows_bf16(buf, dir, g.d_ablate_flags, sc, T, H, g.stream);
     }
 
     // Unified BF16 OR FP8-E4M3 block-32 Safetensors linear loader
@@ -6124,6 +6157,17 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
     cur_slot_ = slot_id;
     auto& sl = impl_->slots[(size_t)slot_id];
     impl_->decode_promos_this_step.store(0, std::memory_order_relaxed);
+    if (impl_->ablate_loaded) {
+        const uint8_t f = (slot_id < (int)impl_->slot_ablate.size()) ? impl_->slot_ablate[(size_t)slot_id] : (uint8_t)0;
+        impl_->ablate_any_step = (f != 0);
+        uint8_t* hf = impl_->h_ablate_flags;
+        if (hf) {
+            const int n = (T < (int)impl_->ablate_flags_cap) ? T : (int)impl_->ablate_flags_cap;
+            for (int i = 0; i < n; ++i) hf[i] = f;
+        }
+    } else {
+        impl_->ablate_any_step = false;
+    }
     const auto t_prog0 = std::chrono::steady_clock::now();
     std::mutex prog_mu;
     int prog_max = 0;
@@ -6269,7 +6313,8 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         const int K_moe = cfg_.num_experts_per_tok;
         const int32_t* d_bt = g.slot_bt(slot_id);
         const bool can_graph_t1 = (slot_id == 0 && chunk == 1 && impl_->use_t1_graphs && !allow_dump &&
-                                   !impl_->record_gdp_hist && g.d_perm_ws != nullptr && !g.ws_on_tail);
+                                   !impl_->record_gdp_hist && g.d_perm_ws != nullptr && !g.ws_on_tail &&
+                                   !impl_->ablate_any_step);
         auto run_or_capture = [&](cudaGraphExec_t& exec, auto&& fn) {
             if (exec != nullptr) {
                 cudaGraphLaunch(exec, g.stream);
@@ -6410,6 +6455,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                     }
                 }
 
+                impl_->ablate_pre_write(g, g.d_mixer_out, b, chunk, H);
                 nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                               bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                               cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
@@ -6428,6 +6474,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                     uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
                     nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8);
                     nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8);
+                    impl_->ablate_pre_write(g, g.d_ffn_out, b, chunk, H);
                     nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
@@ -6460,6 +6507,8 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                         });
                     } else {
                         impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, st_out, moe_plan, lock_cpu_pool);
+                        impl_->ablate_pre_write(g, g.d_routed_out, b, chunk, H);
+                        impl_->ablate_pre_write(g, g.d_shared_out, b, chunk, H);
                         nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
@@ -6918,10 +6967,39 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
     if (out_prefill_next_token) *out_prefill_next_token = 0;
     if (B == 0) return true;
 
+    if (impl_->ablate_loaded) {
+        uint8_t* hf = impl_->h_ablate_flags;
+        bool any = false;
+        if (hf) {
+            const int cap = (int)impl_->ablate_flags_cap;
+            for (int t = 0; t < D && t < cap; ++t) {
+                const uint8_t f = decode_items[(size_t)t].ablate ? 1 : 0;
+                hf[t] = f;
+                if (f) any = true;
+                const int s = decode_items[(size_t)t].slot_id;
+                if (s >= 0 && s < (int)impl_->slot_ablate.size()) impl_->slot_ablate[(size_t)s] = f;
+            }
+            const uint8_t pf = (P > 0 && prefill_slice && prefill_slice->ablate) ? 1 : 0;
+            for (int j = 0; j < P && (D + j) < cap; ++j) hf[(size_t)(D + j)] = pf;
+            if (pf) any = true;
+            if (P > 0 && prefill_slice && prefill_slice->slot_id >= 0 &&
+                prefill_slice->slot_id < (int)impl_->slot_ablate.size()) {
+                impl_->slot_ablate[(size_t)prefill_slice->slot_id] = pf;
+            }
+        }
+        impl_->ablate_any_step = any;
+    } else {
+        impl_->ablate_any_step = false;
+    }
+
     if (D == 1 && P == 0) {
         const auto& it = decode_items[0];
         if (!it.rng) { err = "step_mixed_batch: null rng"; return false; }
         set_active_slot(it.slot_id);
+        if (impl_->ablate_loaded) {
+            const int s = it.slot_id;
+            if (s >= 0 && s < (int)impl_->slot_ablate.size()) impl_->slot_ablate[(size_t)s] = it.ablate ? 1 : 0;
+        }
         int nxt = 0;
         if (!step_plain_token(it.last_token, it.temp, it.top_p, it.min_p, it.top_k, *it.rng, nxt, err)) return false;
         out_decode_next_tokens.push_back(nxt);
@@ -7095,6 +7173,7 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
                 impl_->run_dsa_mixer_batch_paged(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
                                                  cfg_, g.d_normed, g.d_mixer_out, B, max_kv_all, nullptr, h_pos.data());
             }
+            impl_->ablate_pre_write(g, g.d_mixer_out, b, B, H);
             nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                           bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                           cfg_.wide_max_forget, B, H, R, g.stream, pb);
@@ -7106,6 +7185,7 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
                 nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, B, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8);
                 nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)B * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, nullptr);
                 nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, B, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8);
+                impl_->ablate_pre_write(g, g.d_ffn_out, b, B, H);
                 nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                               bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                               cfg_.wide_max_forget, B, H, R, g.stream, pb);
@@ -7117,6 +7197,8 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
                 impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, B, opts_.shortcut_overlap, opts_.promote_thresh,
                                              stats_, moe_plan, false);
                 impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, B, stats_, moe_plan, false);
+                impl_->ablate_pre_write(g, g.d_routed_out, b, B, H);
+                impl_->ablate_pre_write(g, g.d_shared_out, b, B, H);
                 nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                               bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                               cfg_.wide_max_forget, B, H, R, g.stream, pb);
@@ -7507,7 +7589,8 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
     auto& m = impl_->mtp;
     const int saved_pos = sl.pos;
     const bool from_mtp_draft = (draft_dists != nullptr && (!draft_dists->empty() || (temp <= 0.0f && m.loaded)));
-    const bool mtp_synced = m.loaded && (saved_pos == 0 || sl.mtp_pos == saved_pos - 1);
+    const bool mtp_synced = m.loaded && (saved_pos == 0 ||
+        sl.mtp_pos == saved_pos - 1 + (from_mtp_draft ? (int)draft_ids.size() : 0));
     int saved_mtp_pos = m.loaded ? sl.mtp_pos : 0;
 
     if (mtp_synced && !from_mtp_draft) {
@@ -7622,8 +7705,11 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
                 sl.mtp_pos = saved_mtp_pos;
                 m.pos = sl.mtp_pos;
                 if (sl.mtp_pos < opts_.max_ctx && accepted > 0) {
-                    impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
-                                        gl.d_mtp_x, false, 0, stats_, nullptr, &sl.mtp_pos, mbt);
+                    int mtp_catchup = std::min(accepted, opts_.max_ctx - sl.mtp_pos);
+                    if (mtp_catchup > 0) {
+                        impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, mtp_catchup,
+                                             nullptr, false, 0, stats_, nullptr, &sl.mtp_pos, mbt);
+                    }
                 }
             }
         } else if (accepted > 0 && sl.mtp_pos < opts_.max_ctx) {
@@ -7744,6 +7830,151 @@ bool compute_block_splits(int n_blocks,
         }
     }
     return true;
+}
+
+bool NcEngine::set_ablate(const std::string& file, int layer, double scale, bool default_on, std::string& err) {
+    const NcConfig& cfg = cfg_;
+    const int nL = (int)impl_->blocks.size();
+    const int H = cfg.dim;
+    if (nL <= 0 || H <= 0) { err = "the model has no layers to project"; return false; }
+
+    NcGgufDir f;
+    if (!f.open(file, err)) return false;
+    const GgufMetaVal* arch = f.get_meta("general.architecture");
+    if (!arch || arch->str != "controlvector") {
+        err = file + ": not a control vector GGUF (general.architecture is '" + (arch ? arch->str : "") +
+              "', expected 'controlvector')";
+        return false;
+    }
+    const GgufMetaVal* hint = f.get_meta("controlvector.model_hint");
+    if (hint && !hint->str.empty() && hint->str != "nemochonk") {
+        std::fprintf(stderr, "[nc] WARNING - %s was made for '%s', not nemochonk\n", file.c_str(), hint->str.c_str());
+    }
+
+    // Collect 1-based direction.<l> tensors for l in 1..nL.
+    std::vector<const GgufTensorInfo*> by_layer((size_t)(nL + 1), nullptr);
+    int found = 0;
+    for (const auto& kv : f.tensors()) {
+        const std::string& nm = kv.first;
+        if (nm.size() <= 10 || nm.compare(0, 10, "direction.") != 0) continue;
+        int64_t l = 0;
+        bool ok = true;
+        for (size_t i = 10; i < nm.size(); ++i) {
+            const char c = nm[i];
+            if (c < '0' || c > '9') { ok = false; break; }
+            l = l * 10 + (c - '0');
+            if (l > 1000000) { ok = false; break; }
+        }
+        if (!ok || l < 1 || l > nL) continue;
+        const GgufTensorInfo& ti = kv.second;
+        if (ti.qtype != NcQuantType::F32) {
+            err = file + ": " + nm + " must hold f32 values";
+            return false;
+        }
+        int64_t ne = 1;
+        for (int64_t d : ti.dims) ne *= d;
+        if (ne != H) {
+            err = file + ": " + nm + " must hold " + std::to_string((long long)H) +
+                  " f32 values (it holds " + std::to_string((long long)ne) + ")";
+            return false;
+        }
+        if (by_layer[(size_t)l] == nullptr) ++found;
+        by_layer[(size_t)l] = &ti;
+    }
+    if (found == 0) {
+        err = file + ": no direction.<layer> tensors in 1.." + std::to_string(nL);
+        return false;
+    }
+
+    int want = -1;
+    if (layer >= 0) {
+        want = layer;
+        if (want < 1 || want > nL) { err = "--ablate-layer: expected 1.." + std::to_string(nL); return false; }
+        if (by_layer[(size_t)want] == nullptr) {
+            err = file + ": the control vector has no direction." + std::to_string(want);
+            return false;
+        }
+    } else if (found == 1) {
+        for (int l2 = 1; l2 <= nL; ++l2) {
+            if (by_layer[(size_t)l2] != nullptr) { want = l2; break; }
+        }
+    } else {
+        err = file + ": the control vector holds " + std::to_string(found) +
+              " directions: --ablate-layer picks one";
+        return false;
+    }
+
+    double sc = scale;
+    if (!(sc > 0.0)) {
+        sc = 1.0;
+        const GgufMetaVal* sm = f.get_meta("maya.ablate.scale");
+        if (sm) sc = sm->as_f64(1.0);
+    }
+    if (!std::isfinite(sc) || sc < 1e-6 || sc > 1e6) {
+        err = "--ablate-scale: a number from 1e-6 to 1e6 is needed (1 removes the component)";
+        return false;
+    }
+
+    // direction.<want> tensor name: direction.<want>
+    std::string tname = "direction." + std::to_string(want);
+    std::vector<float> raw;
+    if (!f.read_tensor_f32(tname, raw, err)) return false;
+    if ((int64_t)raw.size() != H) { err = file + ": " + tname + " size mismatch"; return false; }
+
+    double ss = 0.0;
+    for (int j = 0; j < H; ++j) {
+        const double v = (double)raw[(size_t)j];
+        if (!std::isfinite(v)) { err = file + ": " + tname + " contains non-finite values"; return false; }
+        ss += v * v;
+    }
+    if (!(ss > 0.0) || !std::isfinite(ss)) { err = file + ": " + tname + " is zero or not finite"; return false; }
+    const double inv = 1.0 / std::sqrt(ss);
+
+    impl_->ablate_dir.assign((size_t)nL * (size_t)H, 0.0f);
+    impl_->ablate_scale.assign((size_t)nL, (float)sc);
+    for (int l2 = 0; l2 < nL; ++l2) {
+        float* dst = impl_->ablate_dir.data() + (size_t)l2 * (size_t)H;
+        for (int j = 0; j < H; ++j) dst[j] = (float)((double)raw[(size_t)j] * inv);
+    }
+    impl_->ablate_loaded = true;
+    impl_->ablate_default_on = default_on;
+    impl_->slot_ablate.assign((size_t)impl_->num_slots, default_on ? 1 : 0);
+
+    const int cap = std::max(1, opts_.max_chunk);
+    if (!impl_->h_ablate_flags) {
+        if (cudaMallocHost(&impl_->h_ablate_flags, (size_t)cap) != cudaSuccess) {
+            err = "cudaMallocHost ablate flags failed";
+            return false;
+        }
+    }
+    impl_->ablate_flags_cap = cap;
+    for (int i = 0; i < cap; ++i) impl_->h_ablate_flags[i] = 0;
+
+    for (size_t gi = 0; gi < impl_->gpus.size(); ++gi) {
+        auto& g = impl_->gpus[gi];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        std::string e2;
+        g.d_ablate_dir = g.dev_alloc<float>((size_t)nL * (size_t)H, e2);
+        g.d_ablate_scale = g.dev_alloc<float>((size_t)nL, e2);
+        g.d_ablate_flags = g.dev_alloc<uint8_t>((size_t)cap, e2);
+        if (!g.d_ablate_dir || !g.d_ablate_scale || !g.d_ablate_flags) { err = e2; return false; }
+        NC_CUDA_CHECK(cudaMemcpy(g.d_ablate_dir, impl_->ablate_dir.data(),
+                                (size_t)nL * (size_t)H * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(g.d_ablate_scale, impl_->ablate_scale.data(),
+                                (size_t)nL * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemset(g.d_ablate_flags, 0, (size_t)cap));
+    }
+    std::fprintf(stderr, "[nc] refusal direction ablate:0-%d scale %g from %s; default %s\n", nL - 1, sc,
+                 file.c_str(), default_on ? "on" : "off");
+    return true;
+}
+
+bool NcEngine::ablate_active() const { return impl_ && impl_->ablate_loaded; }
+
+void NcEngine::set_slot_ablate(int slot_id, bool on) {
+    if (!impl_ || !impl_->ablate_loaded) return;
+    if (slot_id < 0 || slot_id >= (int)impl_->slot_ablate.size()) return;
+    impl_->slot_ablate[(size_t)slot_id] = on ? 1 : 0;
 }
 
 }  // namespace strata::nemochonk

@@ -88,6 +88,11 @@ void print_usage() {
         "  --spec-max N           Max draft tokens per verify step 1..15 (default: 5)\n"
         "  --lookup-max-t N       Max Suffix lookup verify window 1..16 (default: 12; TensorCore verify)\n"
         "  --vision 0|1           Load Pixtral/Mistral-5 vision encoder if present (default: 1)\n"
+        "  --ablate F             a refusal direction GGUF projected out of every layer's residual writes;\n"
+        "                           requests switch it (ablate=1 / ablate=0)\n"
+        "  --ablate-default on|off on (default when --ablate is given): every request projects it; off: only ablate=1\n"
+        "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
+        "  --ablate-scale F         projection strength (default: file's maya.ablate.scale, else 1)\n"
         "  --image PATH           Attach image file (PNG/JPG/BMP/GIF) for --chat (repeatable)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
@@ -167,6 +172,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
+    if (eng.ablate_active()) {
+        std::printf("INFO ablate=1 ablate_default=%d\n", opts.ablate_default ? 1 : 0);
+    }
     std::printf("READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
@@ -181,6 +189,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
             uint64_t seed = 42;
+            bool gen_ablate = false, gen_ablate_set = false;
             std::string tok_csv;
             std::string tok;
             while (iss >> tok) {
@@ -189,6 +198,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                 else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
                 else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+                else if (tok.rfind("ablate=", 0) == 0) gen_ablate_set = true, gen_ablate = (std::stoi(tok.substr(7)) != 0);
                 else if (tok.find('=') == std::string::npos) tok_csv = tok;
             }
             auto ids = parse_csv_ints(tok_csv);
@@ -198,6 +208,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             for (size_t hi = 0; hi < ids.size(); ++hi) hashes[hi] = (uint64_t)(uint32_t)ids[hi];
             int reused = eng.prepare_kv_prefix(ids.data(), (int)ids.size(), hashes.data());
             int rem = (int)ids.size() - reused;
+            if (gen_ablate_set) eng.set_slot_ablate(0, gen_ablate);
             std::mt19937_64 rng(seed);
             int next_id = 0;
             std::string err;
@@ -233,11 +244,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             int gen_cnt = 0;
             auto tg0 = std::chrono::steady_clock::now();
+            bool eos_hit = false;
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
+                std::printf("T %d\n", next_id);
                 std::fflush(stdout);
                 gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
+                if (next_id == TekkenTokenizer::ID_EOS) { eos_hit = true; break; }
                 if (gen_cnt >= max_new) break;
                 std::vector<int> step_toks;
                 if (!spec.step(eng, next_id, max_new - gen_cnt, temp, top_p, min_p, top_k, rng, step_toks, err)) {
@@ -249,10 +261,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 for (size_t si = 0; si < step_toks.size(); ++si) {
                     int tid = step_toks[si];
                     if (si + 1 < step_toks.size()) {
-                        std::printf("TOK %d\n", tid);
+                        std::printf("T %d\n", tid);
                         std::fflush(stdout);
                         gen_cnt++;
-                        if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                        if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { eos_hit = eos_hit || tid == TekkenTokenizer::ID_EOS; stop = true; break; }
                     } else {
                         next_id = tid;
                     }
@@ -262,7 +274,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             eng.save_kv_checkpoint();
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            std::printf("DONE %d %zu %.1f %.1f %s 0 0 %d 0 0\n", gen_cnt, ids.size(), pp_ms, tg_ms,
+                        eos_hit ? "eos" : "stop", reused);
             std::fflush(stdout);
         }
     }
@@ -344,6 +357,10 @@ int main(int argc, char** argv) {
         else if (a == "--spec-max") opts.spec_max_draft = std::max(0, std::min(15, std::atoi(nx().c_str())));
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::max(1, std::min(16, std::atoi(nx().c_str())));
         else if (a == "--vision") opts.enable_vision = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--ablate") opts.ablate_file = nx();
+        else if (a == "--ablate-default") { std::string v = nx(); opts.ablate_default = (v == "on"); if (v != "on" && v != "off") { std::fprintf(stderr, "--ablate-default needs on or off\n"); return 2; } }
+        else if (a == "--ablate-layer") opts.ablate_layer = std::atoi(nx().c_str());
+        else if (a == "--ablate-scale") opts.ablate_scale = std::atof(nx().c_str());
         else if (a == "--image") chat_images.push_back(nx());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
@@ -385,6 +402,13 @@ int main(int argc, char** argv) {
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
+    }
+
+    if (!opts.ablate_file.empty()) {
+        if (!eng.set_ablate(opts.ablate_file, opts.ablate_layer, opts.ablate_scale, opts.ablate_default, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     if (do_serve) return run_serve(eng, opts);

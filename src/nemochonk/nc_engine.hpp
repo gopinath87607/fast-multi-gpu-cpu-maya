@@ -41,6 +41,10 @@ struct NcEngineOpts {
     int  head_fp8 = -1;                 // LM head output.weight FP8_B32 (-1=auto/follow dense_fp8, 0=BF16, 1=FP8_B32)
     bool borrow = true;                 // borrow expert-pool tail slots for T>1 prefill workspace (keeps T=1 scratch tiny)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
+    std::string ablate_file;            // refusal-direction GGUF projected out of every layer's residual writes
+    bool        ablate_default = true;  // on: every request projects it; off: only ablate=1
+    int         ablate_layer = -1;      // which direction.N of the file (default: its only one)
+    double      ablate_scale = 0.0;     // projection strength (default: file's maya.ablate.scale, else 1)
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     std::string spec_mode = "auto";     // "auto" (suffix + mtp), "suffix", "mtp", "none"
@@ -116,6 +120,7 @@ struct NcBatchStepItem {
     float min_p = 0.005f;
     int top_k = 0;
     std::mt19937_64* rng = nullptr;
+    bool ablate = false;   // per-request refusal-direction toggle (row's own flag)
 };
 
 struct NcMixedPrefillSlice {
@@ -130,6 +135,7 @@ struct NcMixedPrefillSlice {
     std::mt19937_64* rng = nullptr;
     const uint64_t* token_hashes = nullptr;          // optional length P
     const uint16_t* const* emb_overrides = nullptr;  // optional length P
+    bool ablate = false;
 };
 
 class NcEngine {
@@ -193,6 +199,12 @@ public:
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
+
+    // Refusal-direction ablation: loads the controlvector GGUF, uploads the per-layer table to every GPU.
+    // Weights stay untouched (runtime projection only). Returns false with err on a bad file.
+    bool set_ablate(const std::string& file, int layer, double scale, bool default_on, std::string& err);
+    bool ablate_active() const;   // a table is loaded (per-request toggles still switch it per request)
+    void set_slot_ablate(int slot_id, bool on);
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }

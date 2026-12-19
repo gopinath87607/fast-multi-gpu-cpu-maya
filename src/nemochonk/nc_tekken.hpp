@@ -448,11 +448,13 @@ struct TekkenTokenizer {
         std::string reasoning_content;
         std::vector<ContentPart> parts; // optional ordered multimodal parts (overrides `content` when non-empty)
         std::vector<int> exact_tokens;  // optional exact model-generated tokens for 100% lossless KV prefix reuse
+        std::string tool_calls_text;    // assistant tool_calls rendered as [TOOL_CALLS]name[ARGS]{...} before EOS
     };
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "max",
-                                              std::vector<uint64_t>* out_hashes = nullptr) const {
+                                              std::vector<uint64_t>* out_hashes = nullptr,
+                                              const std::string* tools_block = nullptr) const {
         std::vector<int> ids;
         if (out_hashes) out_hashes->clear();
         auto push_tok = [&](int t, uint64_t h) {
@@ -462,6 +464,24 @@ struct TekkenTokenizer {
         auto push_plain = [&](const std::string& txt) {
             auto tids = encode_plain(txt);
             for (int t : tids) push_tok(t, (uint64_t)(uint32_t)t);
+        };
+        // chat template tags as their special token ids ([TOOL_CALLS]=9, [ARGS]=32, ...) instead of plain BPE pieces
+        auto push_chat_tags = [&](const std::string& txt) {
+            static const std::vector<std::pair<std::string,int>> tags = {
+                {"[AVAILABLE_TOOLS]",5},{"[/AVAILABLE_TOOLS]",6},{"[TOOL_RESULTS]",7},{"[/TOOL_RESULTS]",8},
+                {"[TOOL_CALLS]",9},{"[ARGS]",32},{"[MODEL_SETTINGS]",36},{"[/MODEL_SETTINGS]",37}};
+            size_t i=0;
+            while (i<txt.size()) {
+                bool matched=false;
+                for (auto& tg:tags) {
+                    if (txt.compare(i,tg.first.size(),tg.first)==0) { push_tok(tg.second,(uint64_t)(uint32_t)tg.second); i+=tg.first.size(); matched=true; break; }
+                }
+                if (!matched) {
+                    size_t j=i+1;
+                    while (j<txt.size()) { bool any=false; for (auto& tg:tags) if (txt.compare(j,tg.first.size(),tg.first)==0) {any=true;break;} if (any) break; j++; }
+                    push_plain(txt.substr(i,j-i)); i=j;
+                }
+            }
         };
 
         push_tok(ID_BOS, (uint64_t)(uint32_t)ID_BOS);
@@ -477,12 +497,13 @@ struct TekkenTokenizer {
             push_plain(sys_combined);
             push_tok(ID_SYS_END, (uint64_t)(uint32_t)ID_SYS_END);
         }
-        if (!reasoning_effort.empty() && reasoning_effort != "none") {
+        if (!reasoning_effort.empty() && reasoning_effort != "none" && (!tools_block || tools_block->empty())) {
             std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
             push_tok(ID_SETTINGS, (uint64_t)(uint32_t)ID_SETTINGS);
             push_plain("{\"reasoning_effort\": \"" + eff + "\"}");
             push_tok(ID_SETTINGS_END, (uint64_t)(uint32_t)ID_SETTINGS_END);
         }
+        bool tools_emitted = false;
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") continue;
             if (m.role == "assistant") {
@@ -498,9 +519,20 @@ struct TekkenTokenizer {
                     if (!m.content.empty()) {
                         push_plain(m.content);
                     }
+                    if (!m.tool_calls_text.empty()) {
+                        push_chat_tags(m.tool_calls_text);
+                    }
                     push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
                 }
+            } else if (m.role == "tool") {
+                push_tok(7, (uint64_t)(uint32_t)7);
+                push_plain(m.content);
+                push_tok(8, (uint64_t)(uint32_t)8);
             } else {
+                if (tools_block && !tools_block->empty() && !tools_emitted) {
+                    push_chat_tags(*tools_block);
+                    tools_emitted = true;
+                }
                 push_tok(ID_INST, (uint64_t)(uint32_t)ID_INST);
                 if (!m.parts.empty()) {
                     for (const auto& pt : m.parts) {
@@ -635,6 +667,16 @@ struct TekkenTokenizer {
         if (id < num_special_tokens) {
             if (id == ID_THINK) return "[THINK]";
             if (id == ID_THINK_END) return "[/THINK]";
+            switch (id) {
+                case 5:  return "[AVAILABLE_TOOLS]";
+                case 6:  return "[/AVAILABLE_TOOLS]";
+                case 7:  return "[TOOL_RESULTS]";
+                case 8:  return "[/TOOL_RESULTS]";
+                case 9:  return "[TOOL_CALLS]";
+                case 32: return "[ARGS]";
+                case 36: return "[MODEL_SETTINGS]";
+                case 37: return "[/MODEL_SETTINGS]";
+            }
             return show_special ? id_to_bytes[(size_t)id] : "";
         }
         return id_to_bytes[(size_t)id];
