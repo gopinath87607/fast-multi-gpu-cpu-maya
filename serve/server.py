@@ -8920,9 +8920,75 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
+def _has_cli_flag(args: list[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(flag + "=") for tok in args)
+
+
+def _set_cli_flag(args: list[str], flag: str, value: str) -> None:
+    """Replace an existing `flag <val>` / `flag=<val>` entry or append `[flag, value]`."""
+    for i, tok in enumerate(args):
+        if tok == flag and i + 1 < len(args):
+            args[i + 1] = value
+            return
+        if tok.startswith(flag + "="):
+            args[i] = f"{flag}={value}"
+            return
+    args.extend([flag, value])
+
+
+def exec_nemochonk(ap: argparse.ArgumentParser, a: argparse.Namespace, argv: list[str]) -> int:
+    """Hand off directly to the standalone `strata-nemochonk` HTTP+engine binary."""
+    if not a.config:
+        ap.error("--engine nemochonk needs --config")
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    exe = str(cfg.get("exe") or (ROOT / "build-nemochonk" / "strata-nemochonk"))
+    if not Path(exe).is_file():
+        ap.error(f"nemochonk binary not found: {exe}")
+
+    args = [str(x) for x in (cfg.get("args") or [])]
+    if not _has_cli_flag(args, "--model") and cfg.get("model"):
+        _set_cli_flag(args, "--model", str(cfg["model"]))
+    if a.gpu is not None:
+        _set_cli_flag(args, "--gpu-ids", str(a.gpu))
+    elif not _has_cli_flag(args, "--gpu-ids") and not _has_cli_flag(args, "--gpus") and cfg.get("gpu") is not None:
+        gpu_val = cfg["gpu"]
+        gpu_csv = ",".join(str(x) for x in gpu_val) if isinstance(gpu_val, list) else str(gpu_val)
+        _set_cli_flag(args, "--gpu-ids", gpu_csv)
+
+    port_passed = _has_cli_flag(argv, "--port")
+    port = a.port if port_passed else int(cfg.get("port", a.port))
+    _set_cli_flag(args, "--port", str(port))
+
+    host = a.host or cfg.get("host")
+    if host and (a.host is not None or not _has_cli_flag(args, "--host")):
+        _set_cli_flag(args, "--host", str(host))
+
+    if not _has_cli_flag(args, "--web-dir"):
+        wd = str(cfg.get("web_dir") or (ROOT / "serve" / "web"))
+        if Path(wd).is_dir():
+            _set_cli_flag(args, "--web-dir", wd)
+    if not _has_cli_flag(args, "--served-model-name") and cfg.get("model_name"):
+        _set_cli_flag(args, "--served-model-name", str(cfg["model_name"]))
+    if (a.open or cfg.get("open")) and "--open" not in args:
+        args.append("--open")
+
+    env = os.environ.copy()
+    if cfg.get("lib_dirs"):
+        prev = env.get("LD_LIBRARY_PATH", "")
+        dirs = [str(d) for d in cfg["lib_dirs"]]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + ([prev] if prev else []))
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    if cfg.get("cwd"):
+        os.chdir(str(cfg["cwd"]))
+    print(f"[nemochonk] Launching {exe} on {host or '127.0.0.1'}:{port}", flush=True)
+    os.execvpe(exe, [exe, *args], env)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
+    ap.add_argument("--engine", choices=["mock", "maya", "strata", "nemochonk"], default="mock")   # (strata: the old name, kept for older scripts)
     ap.add_argument("--config", help="maya engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
@@ -8955,6 +9021,8 @@ def main() -> int:
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args()
+    if a.engine == "nemochonk":
+        return exec_nemochonk(ap, a, sys.argv[1:])
     clean_stale_picture_dirs()
     stop = threading.Event()
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then

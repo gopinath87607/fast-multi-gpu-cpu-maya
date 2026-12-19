@@ -1,0 +1,33 @@
+{
+  "exe": "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk",
+  "args": [
+    "--model", "/path/to/models/NemoChonk-Nano-95B-A7B-Preview",
+    "--ctx", "1048576",
+    "--chunk", "4096",
+    "--vram-reserve-gb", "0.35",
+    "--promote", "4",
+    "--kv-fp8", "0",
+    "--dense-fp8", "0",
+    "--head-fp8", "0",
+    "--borrow", "1",
+    "--vision", "1",
+    "--mtp", "0",
+    "--spec", "auto",
+    "--lookup-max-t", "16",
+    "--spec-max", "15",
+    "--reasoning", "max",
+    "--temp", "1.0",
+    "--top-p", "1.0",
+    "--min-p", "0.005",
+    "--top-k", "0"
+  ],
+  "cwd": "/path/to/fast-multi-gpu-cpu-maya",
+  "model_name": "NemoChonk-Nano-95B-A7B-Preview",
+  "gpu": [2, 3, 0, 1],
+  "host": "0.0.0.0",
+  "port": 8080,
+  "web_dir": "/path/to/fast-multi-gpu-cpu-maya/serve/web",
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+  }
+}
