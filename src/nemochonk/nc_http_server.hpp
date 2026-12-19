@@ -1141,6 +1141,7 @@ inline int run_openai_http_server(NcEngine& eng,
         uint64_t seed = 42;
         int max_tokens = 128;
         bool stream = false;
+        bool ablate_on = false;
 
         std::mutex mu;
         std::condition_variable cv;
@@ -1449,6 +1450,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     break;
                 }
                 slot_busy[(size_t)s] = true;
+                if (eng.ablate_active()) eng.set_slot_ablate(s, next_job->ablate_on);
                 auto as = std::make_unique<ActiveSlot>();
                 as->job = next_job;
                 as->rng.seed(next_job->seed);
@@ -1668,6 +1670,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     if (items.empty() && acc_pages + need_p > pg_tot) break;
                     acc_pages += need_p;
                     items.push_back({s, das.next_id, das.job->temp, das.job->top_p, das.job->min_p, das.job->top_k, &slots[(size_t)s]->rng});
+                    items.back().ablate = das.job->ablate_on;
                     batch_sids.push_back(s);
                 }
 
@@ -1711,6 +1714,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     pf_slice.rng = &as.rng;
                     pf_slice.token_hashes = job.prompt_hashes.data() + off;
                     pf_slice.emb_overrides = pf_emb_ov.empty() ? nullptr : pf_emb_ov.data();
+                    pf_slice.ablate = job.ablate_on;
 
                     std::vector<int> dec_nxts;
                     int pf_first_tok = 0;
@@ -1865,6 +1869,7 @@ inline int run_openai_http_server(NcEngine& eng,
                             if (!items.empty() && acc_pages + need_p > pg_tot) break;
                             acc_pages += need_p;
                             items.push_back({s, as.next_id, as.job->temp, as.job->top_p, as.job->min_p, as.job->top_k, &slots[(size_t)s]->rng});
+                            items.back().ablate = as.job->ablate_on;
                             batch_sids.push_back(s);
                             ++bi0;
                         }
@@ -2360,6 +2365,11 @@ inline int run_openai_http_server(NcEngine& eng,
         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
         uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        bool req_ablate = false, has_ablate = false;
+        if (const auto* ja = jreq.get("ablate")) {
+            has_ablate = true;
+            req_ablate = (ja->type == JVal::Bool) ? ja->as_bool(false) : (ja->as_int(0) != 0);
+        }
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
@@ -2424,6 +2434,11 @@ inline int run_openai_http_server(NcEngine& eng,
         job->seed = seed;
         job->max_tokens = max_tokens;
         job->stream = stream;
+        {
+            const bool ab_loaded = eng.ablate_active();
+            const bool ab_def = ab_loaded && opts.ablate_default;
+            job->ablate_on = has_ablate ? req_ablate : ab_def;
+        }
 
         {
             std::lock_guard<std::mutex> lk(sched_mu);

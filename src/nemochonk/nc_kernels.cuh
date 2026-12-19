@@ -38,6 +38,10 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
 
+// Refusal-direction ablation: projects dir out of T bf16 rows of H in place (flags[r] per row).
+void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flags, float scale,
+                         int T, int H, cudaStream_t stream);
+
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);

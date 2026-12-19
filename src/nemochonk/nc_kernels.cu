@@ -436,6 +436,43 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
     }
 }
 
+// Refusal-direction ablation: projects the unit direction out of bf16 sublayer outputs in place
+// (row <- row - scale * (row . dir) * dir) right before the wide residual write. A row is skipped
+// unless flags[r] != 0. Weights untouched: runtime projection only.
+__global__ void k_ablate_rows_bf16(__nv_bfloat16* __restrict__ y, const float* __restrict__ dir,
+                                   const uint8_t* __restrict__ flags, float scale, int T, int H) {
+    const int r = blockIdx.x;
+    if (r >= T) return;
+    if (!flags[r]) return;
+    __nv_bfloat16* row = y + (size_t)r * (size_t)H;
+    float dot = 0.0f;
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        const float v = nc_bf16_to_f32_dev(row[h]);
+        dot += v * dir[h];
+    }
+    __shared__ float s_warp[8];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float wsum = warp_reduce_sum(dot);
+    if (lane == 0) s_warp[wid] = wsum;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? s_warp[threadIdx.x] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (threadIdx.x == 0) s_warp[0] = scale * tot;
+    __syncthreads();
+    const float k = s_warp[0];
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        const float v = nc_bf16_to_f32_dev(row[h]);
+        row[h] = nc_f32_to_bf16_dev(v - k * dir[h]);
+    }
+}
+
+// Host launcher: T rows of H bf16, in place, on stream st (device must be current).
+void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flags, float scale,
+                         int T, int H, cudaStream_t st) {
+    if (T <= 0 || scale == 0.0f || H <= 0) return;
+    k_ablate_rows_bf16<<<(unsigned)T, 256, 0, st>>>(y, dir, flags, scale, T, H);
+}
+
 // ============================================================================
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 // ============================================================================
