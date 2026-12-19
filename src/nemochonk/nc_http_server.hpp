@@ -373,6 +373,109 @@ static inline std::string json_escape(const std::string& in) {
     return out;
 }
 
+// Compact JSON re-serializer for request sub-objects (tool parameters / call arguments).
+static inline std::string jval_to_json(const JVal& v) {
+    switch (v.type) {
+        case JVal::Null: return "null";
+        case JVal::Bool: return v.b ? "true" : "false";
+        case JVal::Num: { char b[64]; std::snprintf(b, sizeof b, "%.17g", v.n); return b; }
+        case JVal::Str: return "\"" + json_escape(v.s) + "\"";
+        case JVal::Arr: {
+            std::string o = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) { if (i) o += ","; o += jval_to_json(v.arr[i]); }
+            return o + "]";
+        }
+        case JVal::Obj: {
+            std::string o = "{";
+            bool first = true;
+            for (const auto& kv : v.obj) { if (!first) o += ","; first = false; o += "\"" + json_escape(kv.first) + "\":" + jval_to_json(kv.second); }
+            return o + "}";
+        }
+    }
+    return "null";
+}
+
+// Python tojson-style (spaced) serializer, matching the chat template's own tool block exactly.
+static inline std::string jval_to_json_spaced(const JVal& v) {
+    switch (v.type) {
+        case JVal::Null: return "null";
+        case JVal::Bool: return v.b ? "true" : "false";
+        case JVal::Num: { char b[64]; std::snprintf(b, sizeof b, "%.17g", v.n); return b; }
+        case JVal::Str: return "\"" + json_escape(v.s) + "\"";
+        case JVal::Arr: {
+            std::string o = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) { if (i) o += ", "; o += jval_to_json_spaced(v.arr[i]); }
+            return o + "]";
+        }
+        case JVal::Obj: {
+            std::string o = "{";
+            bool first = true;
+            // schemas: type, properties, required first, the rest alphabetical after them
+            static const char* order[3] = {"type", "properties", "required"};
+            for (int k = 0; k < 3; ++k) {
+                auto it = v.obj.find(order[k]);
+                if (it == v.obj.end()) continue;
+                if (!first) o += ", ";
+                first = false;
+                o += "\"" + json_escape(it->first) + "\": " + jval_to_json_spaced(it->second);
+            }
+            for (const auto& kv : v.obj) {
+                if (kv.first == "type" || kv.first == "properties" || kv.first == "required") continue;
+                if (!first) o += ", ";
+                first = false;
+                o += "\"" + json_escape(kv.first) + "\": " + jval_to_json_spaced(kv.second);
+            }
+            return o + "}";
+        }
+    }
+    return "null";
+}
+
+struct ToolCallOut { std::string name; std::string args; };
+
+// Scans [TOOL_CALLS]name[ARGS]{...} call blocks out of generated text; malformed blocks are left as text.
+static std::vector<ToolCallOut> parse_tool_calls(const std::string& text, std::string& cleaned) {
+    std::vector<ToolCallOut> out;
+    cleaned = text;
+    const std::string open = "[TOOL_CALLS]";
+    const std::string argk = "[ARGS]";
+    size_t pos = 0;
+    while (true) {
+        size_t b = cleaned.find(open, pos);
+        if (b == std::string::npos) break;
+        size_t ns = b + open.size();
+        size_t ak = cleaned.find(argk, ns);
+        if (ak == std::string::npos) break;
+        std::string name = cleaned.substr(ns, ak - ns);
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\n' || name.back() == '\t')) name.pop_back();
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\n' || name.front() == '\t')) name.erase(0, 1);
+        size_t br = cleaned.find('{', ak + argk.size());
+        if (br == std::string::npos) break;
+        int depth = 0;
+        size_t i = br;
+        bool in_str = false, esc = false;
+        for (; i < cleaned.size(); ++i) {
+            const char c = cleaned[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{') ++depth;
+                else if (c == '}') { --depth; if (depth == 0) { ++i; break; } }
+            }
+        }
+        if (depth != 0) break;
+        std::string args = cleaned.substr(br, i - br);
+        ToolCallOut tc; tc.name = name; tc.args = args;
+        out.push_back(tc);
+        cleaned.erase(b, i - b);
+        pos = b;
+    }
+    return out;
+}
+
 // Split any incomplete trailing UTF-8 multibyte sequence into `pending` so every SSE chunk is 100% valid UTF-8.
 static inline std::string flush_complete_utf8(std::string& pending) {
     if (pending.empty()) return {};
@@ -2351,6 +2454,23 @@ inline int run_openai_http_server(NcEngine& eng,
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (m.role == "assistant") {
                 asst_cache.lookup(m.reasoning_content, m.content, m.exact_tokens);
+                if (const auto* tc = jm.get("tool_calls")) {
+                    if (tc->type == JVal::Arr && !tc->arr.empty()) {
+                        std::string tct;
+                        for (const auto& c : tc->arr) {
+                            if (c.type != JVal::Obj) continue;
+                            const auto* fn = c.get("function");
+                            if (!fn || fn->type != JVal::Obj) continue;
+                            const auto* nm = fn->get("name");
+                            const auto* ar = fn->get("arguments");
+                            std::string name = nm ? nm->as_str("") : "";
+                            std::string args = ar ? (ar->type == JVal::Str ? ar->s : jval_to_json(*ar)) : "{}";
+                            if (name.empty()) continue;
+                            tct += "[TOOL_CALLS]" + name + "[ARGS]" + args;
+                        }
+                        m.tool_calls_text = tct;
+                    }
+                }
             }
             msgs.push_back(std::move(m));
         }
@@ -2372,6 +2492,45 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::string reasoning_effort = scfg.default_reasoning_effort;
+
+        // OpenAI tools -> [AVAILABLE_TOOLS] JSON block, emitted before the first user turn (the model's template)
+        std::string tools_block;
+        bool has_tools = false;
+        if (const auto* jt = jreq.get("tools")) {
+            if (jt->type == JVal::Arr && !jt->arr.empty()) {
+                std::string arr = "[";
+                bool first = true;
+                for (const auto& t : jt->arr) {
+                    if (t.type != JVal::Obj) continue;
+                    const auto* fn = t.get("function");
+                    if (!fn || fn->type != JVal::Obj) continue;
+                    const auto* nm = fn->get("name");
+                    const auto* de = fn->get("description");
+                    const auto* pa = fn->get("parameters");
+                    std::string name = nm ? nm->as_str("") : "";
+                    if (name.empty()) continue;
+                    if (!first) arr += ", ";
+                    first = false;
+                    arr += "{\"type\": \"function\", \"function\": {\"name\": \"" + json_escape(name) +
+                           "\", \"description\": \"" + json_escape(de ? de->as_str("") : "") + "\", \"parameters\": ";
+                    arr += pa ? jval_to_json_spaced(*pa) : "{}";
+                    arr += "}}";
+                }
+                arr += "]";
+                if (!first) {
+                    tools_block = "[AVAILABLE_TOOLS]" + arr + "[/AVAILABLE_TOOLS]";
+                    { std::string eff = reasoning_effort;
+                      if (eff.empty() || eff == "auto") eff = "high";
+                      else if (eff == "xhigh") eff = "max";
+                      else if (eff == "none") eff = "low";
+                      if (eff != "low" && eff != "high" && eff != "max") eff = "high";
+                      tools_block += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + json_escape(eff) + "\"}[/MODEL_SETTINGS]"; }
+
+                    has_tools = true;
+                }
+            }
+        }
+
         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
         if (const auto* ctk = jreq.get("chat_template_kwargs")) {
             if (const auto* et = ctk->get("enable_thinking")) {
@@ -2391,7 +2550,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::vector<uint64_t> prompt_hashes;
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes);
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes, &tools_block);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request",
                                "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
@@ -2481,6 +2640,11 @@ inline int run_openai_http_server(NcEngine& eng,
             if (is_reasoning) reasoning_acc += piece;
             else content_acc += piece;
             if (!stream) return true;
+            if (has_tools && !is_reasoning) {
+                // tool-call markers are held back until the call blocks are parsed; content resumes in one delta
+                if (!ensure_sse_header()) return false;
+                return true;
+            }
             if (!ensure_sse_header()) return false;
             std::ostringstream ev;
             ev << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
@@ -2614,6 +2778,28 @@ inline int run_openai_http_server(NcEngine& eng,
             asst_cache.put(reasoning_acc, content_acc, gen_ids);
         }
 
+        // tool calls out of the generated text
+        std::vector<ToolCallOut> tool_calls;
+        std::string tool_calls_json = "[]";
+        if (has_tools) {
+            std::string cleaned;
+            tool_calls = parse_tool_calls(content_acc, cleaned);
+            std::vector<ToolCallOut> keep;
+            for (auto& tc : tool_calls) if (!tc.name.empty()) keep.push_back(tc);
+            tool_calls = keep;
+            content_acc = cleaned;
+            if (!tool_calls.empty()) {
+                std::string arr = "[";
+                for (size_t i = 0; i < tool_calls.size(); ++i) {
+                    if (i) arr += ",";
+                    arr += "{\"index\":" + std::to_string(i) + ",\"id\":\"call_" + std::to_string(i + 1) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                           json_escape(tool_calls[i].name) + "\",\"arguments\":\"" + json_escape(tool_calls[i].args) + "\"}}";
+                }
+                arr += "]";
+                tool_calls_json = arr;
+            }
+        }
+
         int pp_n = (int)job->prompt_ids.size();
         int reused = 0, rem = 0, gen_cnt = 0;
         double pp_ms = 0.0, tg_ms = 0.0, hit_pct = 0.0, mtp_pct = 0.0;
@@ -2647,10 +2833,25 @@ inline int run_openai_http_server(NcEngine& eng,
 
         if (stream) {
             if (client_alive && sse_started) {
+                if (has_tools && !content_acc.empty()) {
+                    std::ostringstream cd;
+                    cd << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                       << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+                       << "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" << json_escape(content_acc) << "\"},\"finish_reason\":null}]}\n\n";
+                    send_str(cli, cd.str());
+                }
+                if (has_tools && !tool_calls.empty()) {
+                    std::ostringstream tc;
+                    tc << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                       << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+                       << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":" << tool_calls_json << "},\"finish_reason\":null}]}\n\n";
+                    send_str(cli, tc.str());
+                }
+                const char* fr = (!tool_calls.empty()) ? "tool_calls" : finish_reason;
                 std::ostringstream fin;
                 fin << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                     << job->created_ts << ",\"model\":\"" << json_escape(model_id)
-                    << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason << "\"}],"
+                    << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << fr << "\"}],"
                     << tail.str() << "}\n\ndata: [DONE]\n\n";
                 send_str(cli, fin.str());
             }
@@ -2663,7 +2864,11 @@ inline int run_openai_http_server(NcEngine& eng,
             if (!reasoning_acc.empty()) {
                 body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
             }
-            body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
+            if (!tool_calls.empty()) {
+                body << ",\"tool_calls\":" << tool_calls_json;
+            }
+            const char* fr = (!tool_calls.empty()) ? "tool_calls" : finish_reason;
+            body << "},\"finish_reason\":\"" << fr << "\"}]," << tail.str() << "}";
             send_json_response(cli, 200, "OK", body.str());
         }
 
