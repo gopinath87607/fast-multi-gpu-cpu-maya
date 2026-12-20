@@ -7705,11 +7705,9 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
                 sl.mtp_pos = saved_mtp_pos;
                 m.pos = sl.mtp_pos;
                 if (sl.mtp_pos < opts_.max_ctx && accepted > 0) {
-                    int mtp_catchup = std::min(accepted, opts_.max_ctx - sl.mtp_pos);
-                    if (mtp_catchup > 0) {
-                        impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, mtp_catchup,
-                                             nullptr, false, 0, stats_, nullptr, &sl.mtp_pos, mbt);
-                    }
+                    impl_->run_mtp_step(gl, cfg_, draft_ids.back(),
+                                        gl.d_final_h + (size_t)(accepted - 1) * H,
+                                        gl.d_mtp_x, false, 0, stats_, nullptr, &sl.mtp_pos, mbt);
                 }
             }
         } else if (accepted > 0 && sl.mtp_pos < opts_.max_ctx) {
