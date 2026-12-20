@@ -1920,8 +1920,11 @@ struct NcEngine::Impl {
         if (!sl.resident || sl.pos <= 0) return true;
 
         SwappedSlot sw;
+        // MTP cache can never legitimately extend past the slot's allocated KV pages; clamp
+        // any desynced mtp_pos before sizing host dumps so the page loop stays in bounds.
+        const int max_mtp_pos = (int)sl.pages.size() * KV_PAGE_SIZE;
         sw.pos = sl.pos;
-        sw.mtp_pos = sl.mtp_pos;
+        sw.mtp_pos = std::max(0, std::min(sl.mtp_pos, std::min(sl.pos, max_mtp_pos)));
         sw.kv_toks = sl.kv_toks;
         sw.kv_hashes = sl.kv_hashes;
 
@@ -1956,7 +1959,7 @@ struct NcEngine::Impl {
         NC_CUDA_CHECK(cudaMemcpyAsync(sw.saved_last_h.data(), gl.saved_last_h_slot(s, cfg.dim),
                                       (size_t)cfg.dim * 2u, cudaMemcpyDeviceToHost, gl.stream));
 
-        auto targets = collect_dsa_targets(sl.pos, sl.mtp_pos);
+        auto targets = collect_dsa_targets(sl.pos, sw.mtp_pos);
         sw.dsa_dumps.resize(targets.size());
         const size_t hd = (size_t)cfg.head_dim;
         const size_t ihd = (size_t)cfg.dsa_head_dim;
@@ -1980,6 +1983,10 @@ struct NcEngine::Impl {
                 d.ik_raw.resize((size_t)n_t * ihd * 2u);
             }
             const int n_pg = (n_t + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            if (n_pg > (int)sl.pages.size()) {
+                err = "evict_slot_to_host: MTP page span exceeds slot pages";
+                return false;
+            }
             for (int lp = 0; lp < n_pg; ++lp) {
                 const int cnt = std::min(KV_PAGE_SIZE, n_t - lp * KV_PAGE_SIZE);
                 const size_t lt0 = (size_t)lp * KV_PAGE_SIZE;
@@ -2041,11 +2048,16 @@ struct NcEngine::Impl {
                 if (i == keep_slot) continue;
                 if (protected_mask && i < (int)protected_mask->size() && (*protected_mask)[(size_t)i]) continue;
                 const auto& sl = slots[(size_t)i];
-                if (!sl.resident || sl.pages.empty()) continue;
+                if (!sl.resident || sl.pages.empty() || sl.pos <= 0) continue;
                 if (swap_victim < 0 || sl.last_use < slots[(size_t)swap_victim].last_use) swap_victim = i;
             }
             if (swap_victim >= 0) {
                 if (!evict_slot_to_host(swap_victim, cfg, err)) return false;
+                if (slots[(size_t)swap_victim].resident &&
+                    !slots[(size_t)swap_victim].pages.empty()) {
+                    err = "reclaim_kv_pages: swap victim was not evicted";
+                    return false;
+                }
                 continue;
             }
             err = "Shared KV page pool exhausted (" + std::to_string(kv_pool_pages) + " pages / " +
@@ -2062,9 +2074,18 @@ struct NcEngine::Impl {
         if (sl.resident) return true;
         auto it = swapped_slots.find(s);
         if (it == swapped_slots.end()) {
+            // No host dump exists: drop any stale pages and start this slot cleanly at pos 0.
+            for (int32_t p : sl.pages) free_kv_pages.push_back(p);
+            sl.pages.clear();
+            for (auto& g : gpus) {
+                if ((int)g.synced_slot_pages.size() > s) g.synced_slot_pages[(size_t)s] = 0;
+            }
             sl.resident = true;
             sl.pos = 0;
             sl.mtp_pos = 0;
+            sl.kv_toks.clear();
+            sl.kv_hashes.clear();
+            sl.dsa_resident_hashes.clear();
             return true;
         }
         const auto& sw = it->second;
@@ -2072,6 +2093,28 @@ struct NcEngine::Impl {
         if (need_pages > kv_pool_pages) {
             err = "Swapped slot exceeds shared KV pool size";
             return false;
+        }
+        auto targets = collect_dsa_targets(sw.pos, sw.mtp_pos);
+        const size_t hd = (size_t)cfg.head_dim;
+        const size_t ihd = (size_t)cfg.dsa_head_dim;
+        if (targets.size() != sw.dsa_dumps.size()) {
+            err = "restore_slot_from_host: swap dump target count mismatch";
+            return false;
+        }
+        for (size_t ti = 0; ti < targets.size(); ++ti) {
+            const int n_t = targets[ti].pos_lim;
+            const int n_pg = (n_t + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            const auto& d = sw.dsa_dumps[ti];
+            const size_t per_tok = d.kv_fp8 ? hd : hd * 2u;
+            const size_t per_tok_ik = d.kv_fp8 ? ihd : ihd * 2u;
+            if (n_pg > need_pages || d.k_raw.size() < (size_t)n_t * per_tok ||
+                d.v_raw.size() < (size_t)n_t * per_tok || d.ik_raw.size() < (size_t)n_t * per_tok_ik ||
+                (d.kv_fp8 && (d.k_scale.size() < (size_t)n_t || d.v_scale.size() < (size_t)n_t ||
+                              d.ik_scale.size() < (size_t)n_t))) {
+                // Validate before touching free_kv_pages so a bad dump cannot leak pages.
+                err = "restore_slot_from_host: swap dump bounds mismatch";
+                return false;
+            }
         }
         if ((int)free_kv_pages.size() < need_pages) {
             if (!reclaim_kv_pages(need_pages, s, busy_flags, cfg, err)) return false;
@@ -2104,10 +2147,7 @@ struct NcEngine::Impl {
                                           (size_t)cfg.dim * 2u, cudaMemcpyHostToDevice, gl.stream));
         }
 
-        auto targets = collect_dsa_targets(sw.pos, sw.mtp_pos);
-        const size_t hd = (size_t)cfg.head_dim;
-        const size_t ihd = (size_t)cfg.dsa_head_dim;
-        for (size_t ti = 0; ti < targets.size() && ti < sw.dsa_dumps.size(); ++ti) {
+        for (size_t ti = 0; ti < targets.size(); ++ti) {
             auto& tgt = targets[ti];
             auto& g = gpus[(size_t)tgt.gpu_idx];
             const auto& d = sw.dsa_dumps[ti];
@@ -7305,6 +7345,9 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
             nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                           bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                           cfg.wide_max_forget, B, H, R, g.stream, pb);
+            if (spec.ffn == FfnKind::MOE && g.ev_mixer_done && g.copy_stream) {
+                cudaEventRecord(g.ev_mixer_done, g.stream);
+            }
             if (spec.ffn == FfnKind::DENSE) {
                 nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                      bw.ffn_norm, g.d_ffn_in,
@@ -7721,6 +7764,11 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
             nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                           bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                           cfg_.wide_max_forget, B, H, R, g.stream, pb);
+            // MoE expert staging on copy_stream writes into the phase-aliased workspace; make
+            // sure the mixer kernels on g.stream have finished before copy_stream reuses it.
+            if (spec.ffn == FfnKind::MOE && g.ev_mixer_done && g.copy_stream) {
+                cudaEventRecord(g.ev_mixer_done, g.stream);
+            }
 
             if (spec.ffn == FfnKind::DENSE) {
                 nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
@@ -7844,6 +7892,16 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
         }
         psl.pos = pf_pos0 + P;
         if (pf_slot == cur_slot_) cur_pos_ = psl.pos;
+    }
+    // step_mixed_batch writes main-layer DSA KV but does not maintain the separate MTP DSA
+    // cache. Invalidate MTP contiguity so later drafts/verifies/evictions never trust stale
+    // mtp_pos or dump an out-of-range MTP page span.
+    if (impl_->mtp.loaded) {
+        for (int t = 0; t < D; ++t) {
+            auto& sl = impl_->slots[(size_t)h_slots[(size_t)t]];
+            sl.mtp_pos = -1;
+        }
+        if (P > 0) impl_->slots[(size_t)pf_slot].mtp_pos = -1;
     }
     return true;
 }
@@ -7975,7 +8033,11 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
     const int s = cur_slot_;
     std::string rerr;
     if (!impl_->slots[(size_t)s].resident) {
-        impl_->restore_slot_from_host(s, nullptr, cfg_, rerr);
+        if (!impl_->restore_slot_from_host(s, nullptr, cfg_, rerr)) {
+            // Do not fall through with stale kv_hashes/pos on a non-resident slot whose pages are gone.
+            reset_slot_state(s);
+            return 0;
+        }
     }
     auto& sl = impl_->slots[(size_t)s];
     if (!token_ids || len <= 1) {
@@ -8066,13 +8128,21 @@ bool NcEngine::draft_mtp(int last_token, int depth, float temp, float top_p, flo
     out_draft_dists.clear();
     if (!impl_->mtp.loaded || depth <= 0) return true;
     const int s = cur_slot_;
-    if (!impl_->ensure_slot_pages(s, slot_cur_pos(s) + 1, nullptr, cfg_, err)) return false;
     auto& sl = impl_->slots[(size_t)s];
-    if (sl.pos > 0 && sl.mtp_pos != sl.pos - 1) return true; // MTP history not contiguous for this slot
+    if (!sl.resident && !impl_->restore_slot_from_host(s, nullptr, cfg_, err)) return false;
+    const int expected_mtp_pos = (sl.pos > 0) ? (sl.pos - 1) : 0;
+    if (sl.mtp_pos != expected_mtp_pos) return true; // MTP history not contiguous for this slot
 
     const int max_room = std::min(spec_verify_max(), std::max(0, opts_.max_ctx - sl.pos - 1));
     depth = std::min(depth, max_room);
     if (depth <= 0) return true;
+    {
+        // Restore/ensure pages for the entire MTP draft window (depth entries starting at
+        // sl.pos-1 when sl.pos>0, or 0 at the start of a sequence), not just one extra token.
+        const int start_mpos = (sl.pos > 0) ? (sl.pos - 1) : 0;
+        const int need_end = std::max(1, start_mpos + depth);
+        if (!impl_->ensure_slot_pages(s, need_end, nullptr, cfg_, err)) return false;
+    }
 
     auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
     const int32_t* mbt = gl.slot_bt(s);
@@ -8133,7 +8203,7 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
     auto& m = impl_->mtp;
     const int saved_pos = sl.pos;
     const bool from_mtp_draft = (draft_dists != nullptr && (!draft_dists->empty() || (temp <= 0.0f && m.loaded)));
-    const bool mtp_synced = m.loaded && (saved_pos == 0 ||
+    const bool mtp_synced = m.loaded && sl.mtp_pos >= 0 && (saved_pos == 0 ||
         sl.mtp_pos == saved_pos - 1 + (from_mtp_draft ? (int)draft_ids.size() : 0));
     int saved_mtp_pos = m.loaded ? sl.mtp_pos : 0;
 
@@ -8153,12 +8223,12 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
     verify_in.push_back(last_token);
     for (int d : draft_ids) verify_in.push_back(d);
 
-    bool old_mtp_flag = m.loaded;
-    m.loaded = false;
+    // record_gdp_hist=true already suppresses MTP writes inside forward_slot_tokens.
+    // Keep mtp.loaded true so borrow workspace keeps its MTP buffers (flipping it to false
+    // applies a no-MTP layout with null d_mtp_* pointers before verify catch-up below).
     impl_->record_gdp_hist = true;
     bool ok = forward_slot_tokens(s, verify_in.data(), Vlen, false, nullptr, nullptr, err);
     impl_->record_gdp_hist = false;
-    m.loaded = old_mtp_flag;
     if (!ok) return false;
 
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
