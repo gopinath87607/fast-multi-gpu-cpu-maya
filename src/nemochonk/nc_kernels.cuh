@@ -174,7 +174,8 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
 void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st_base, const __nv_bfloat16* q_w, int dq,
                                   const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st_base, const __nv_bfloat16* k_w, int dk,
                                   const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st_base, const __nv_bfloat16* v_w, int dv,
-                                  const int32_t* d_batch_slots, int B, cudaStream_t stream);
+                                  const int32_t* d_batch_slots, int B, cudaStream_t stream,
+                                  __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
@@ -189,7 +190,8 @@ void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, con
                              float* ssm_base, int64_t slot_ssm_stride, __nv_bfloat16* out,
                              const int32_t* d_batch_slots, int B, int n_heads, int dk, int dv, int n_hh,
                              float decay_lower_bound, cudaStream_t stream,
-                             bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                             bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                             float* ssm_hist = nullptr);
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,

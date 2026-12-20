@@ -1293,6 +1293,27 @@ inline int run_openai_http_server(NcEngine& eng,
         std::vector<bool> slot_busy((size_t)S, false);
         auto win_t0 = std::chrono::steady_clock::now();
         auto last_hb_tp = win_t0;
+        // Experimental prefill/decode separation modes (default = legacy lockstep mixed batch):
+        //   STRATA_NC_SCHED=separate : run prefill alone full-throttle; decode pauses until prefills finish.
+        //   STRATA_NC_SCHED=burst    : alternate exclusive prefill quantum + decode burst, never mixing.
+        static const int sched_mode = []() {
+            const char* e = std::getenv("STRATA_NC_SCHED");
+            if (!e) return 0;
+            if (std::string(e) == "separate") return 1;
+            if (std::string(e) == "burst") return 2;
+            return 0;
+        }();
+        static const int burst_prefill_q = []() {
+            const char* e = std::getenv("STRATA_NC_PREFILL_Q");
+            int v = e ? std::atoi(e) : 1024;
+            return std::max(1, v);
+        }();
+        static const int burst_decode_steps = []() {
+            const char* e = std::getenv("STRATA_NC_DECODE_BURST");
+            int v = e ? std::atoi(e) : 16;
+            return std::max(1, v);
+        }();
+        int burst_dec_left = 0;
         int win_toks = 0;
         double win_dec_ms = 0.0;
         bool win_had_prefill = false;
@@ -1652,8 +1673,8 @@ inline int run_openai_http_server(NcEngine& eng,
             // - Decode alone               -> release held borrow once, then pure batched/speculative decode
             static const int mix_T_cfg = []() {
                 const char* e = std::getenv("STRATA_NC_MIX_T");
-                int v = e ? std::atoi(e) : 32;
-                return std::clamp(v, 16, 128);
+                int v = e ? std::atoi(e) : 1024;
+                return std::clamp(v, 16, 1024);
             }();
 
             auto commit_prefill_progress = [&](int pf_s, int take, double step_ms, bool is_final,
@@ -1753,8 +1774,13 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (done_tok) finish_slot(s, false, false, "");
             };
 
+            if (sched_mode == 2 && (prefill_s < 0 || dec_slots.empty())) {
+                burst_dec_left = 0;
+            }
+            const bool burst_decoding = (sched_mode == 2 && prefill_s >= 0 && !dec_slots.empty() && burst_dec_left > 0);
+
             bool ran_mixed_step = false;
-            if (prefill_s >= 0 && !dec_slots.empty()) {
+            if (sched_mode == 0 && prefill_s >= 0 && !dec_slots.empty()) {
                 auto& as = *slots[(size_t)prefill_s];
                 auto& job = *as.job;
                 const int left = as.rem - as.pp_done;
@@ -1846,12 +1872,13 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
 
-            if (!ran_mixed_step && prefill_s >= 0) {
+            if (!ran_mixed_step && prefill_s >= 0 && !burst_decoding) {
                 win_had_prefill = true;
                 auto& as = *slots[(size_t)prefill_s];
                 auto& job = *as.job;
                 const int left = as.rem - as.pp_done;
-                const int take = left;
+                const int take = (sched_mode == 2 && !dec_slots.empty())
+                               ? std::min(left, burst_prefill_q) : left;
                 const bool is_final = (as.pp_done + take == as.rem);
                 std::vector<NcEncodedImage> rem_img_slice;
                 const std::vector<NcEncodedImage>* img_p = nullptr;
@@ -1937,11 +1964,18 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 const double chunk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
                 commit_prefill_progress(prefill_s, take, chunk_ms, is_final, tmp_id, dec_slots.empty());
+                if (sched_mode == 2 && !dec_slots.empty()) burst_dec_left = burst_decode_steps;
             } else if (!ran_mixed_step && !dec_slots.empty()) {
-                eng.set_hold_borrow(false);
-                {
-                    std::string rerr;
-                    eng.release_held_borrow(rerr);
+                if (sched_mode == 2 && prefill_s >= 0) {
+                    // Burst mode: keep the borrowed tail lent across decode bursts (workspace switches to perm)
+                    // so repeated prefill quanta do not pay borrow_end + borrow_begin host restore copies.
+                    eng.set_hold_borrow(true);
+                } else {
+                    eng.set_hold_borrow(false);
+                    {
+                        std::string rerr;
+                        eng.release_held_borrow(rerr);
+                    }
                 }
                 auto ts0 = std::chrono::steady_clock::now();
                 if (dec_slots.size() == 1) {
@@ -1976,15 +2010,17 @@ inline int run_openai_http_server(NcEngine& eng,
                             batch_sids.push_back(s);
                             ++bi0;
                         }
-                        std::vector<int> nxts;
+                        std::vector<std::vector<int>> nxts;
                         std::string berr;
-                        if (!eng.step_batch_slots(items, nxts, berr)) {
+                        if (!eng.step_batch_slots_mtp(items, opts.mtp_depth, nxts, berr)) {
                             for (int s : batch_sids) finish_slot(s, false, true, berr);
                         } else {
                             const auto t_step = std::chrono::steady_clock::now();
                             for (size_t i = 0; i < batch_sids.size(); ++i) {
-                                int tok_i = nxts[i];
-                                commit_decode_step(batch_sids[i], &tok_i, 1, t_step, true);
+                                const auto& tv = nxts[i];
+                                if (!tv.empty()) {
+                                    commit_decode_step(batch_sids[i], tv.data(), (int)tv.size(), t_step, true);
+                                }
                             }
                         }
                     }
@@ -1993,6 +2029,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 last_ms_tok = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 win_dec_ms += last_ms_tok;
             }
+            if (sched_mode == 2 && burst_decoding && burst_dec_left > 0) --burst_dec_left;
             sync_live_metrics(q_left);
         }
     });
