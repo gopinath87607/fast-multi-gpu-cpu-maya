@@ -1692,8 +1692,9 @@ __global__ void k_gdp_conv1d_silu_qkv(
         float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
         out[(int64_t)t * C + c] = nc_f32_to_bf16_dev(d_silu(y));
         s0 = s1; s1 = s2; s2 = x;
-        if (conv_hist != nullptr && !batch_slots) {
-            __nv_bfloat16* ht = conv_hist + ((int64_t)t * C + c) * 3;
+        if (conv_hist != nullptr) {
+            const int64_t hidx = batch_slots ? (int64_t)slot : (int64_t)t;
+            __nv_bfloat16* ht = conv_hist + (hidx * C + c) * 3;
             ht[0] = nc_f32_to_bf16_dev(s0);
             ht[1] = nc_f32_to_bf16_dev(s1);
             ht[2] = nc_f32_to_bf16_dev(s2);
@@ -1720,7 +1721,8 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
 void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st_base, const __nv_bfloat16* q_w, int dq,
                                   const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st_base, const __nv_bfloat16* k_w, int dk,
                                   const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st_base, const __nv_bfloat16* v_w, int dv,
-                                  const int32_t* d_batch_slots, int B, cudaStream_t stream) {
+                                  const int32_t* d_batch_slots, int B, cudaStream_t stream,
+                                  __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
     if (B <= 0) return;
     int tot = dq + dk + dv;
     dim3 grid((tot + 255) / 256, B);
@@ -1728,7 +1730,7 @@ void nc_gdp_conv1d_silu_qkv_batch(const __nv_bfloat16* q_in, __nv_bfloat16* q_ou
         q_in, q_out, q_st_base, q_w, dq,
         k_in, k_out, k_st_base, k_w, dk,
         v_in, v_out, v_st_base, v_w, dv,
-        B, nullptr, nullptr, nullptr, d_batch_slots);
+        B, q_hist, k_hist, v_hist, d_batch_slots);
 }
 
 
@@ -1825,8 +1827,9 @@ __global__ void k_gdp_recurrence_128x8(
             float o_val = s_red[dk][0] + s_red[dk][1] + s_red[dk][2] + s_red[dk][3];
             out[((int64_t)t * H + h) * 64 + dv_base + dk] = nc_f32_to_bf16_dev(o_val);
         }
-        if (ssm_hist != nullptr && !batch_slots) {
-            float* hist_h = ssm_hist + ((int64_t)t * H + h) * 64 * 128;
+        if (ssm_hist != nullptr) {
+            const int64_t hidx = batch_slots ? (int64_t)slot : (int64_t)t;
+            float* hist_h = ssm_hist + ((hidx * H + h) * 64 * 128);
             #pragma unroll
             for (int r = 0; r < 8; ++r) hist_h[(int64_t)(dv_base + r) * 128 + dk] = s[r];
         }
@@ -1959,13 +1962,13 @@ void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, con
                              float* ssm_base, int64_t slot_ssm_stride, __nv_bfloat16* out,
                              const int32_t* d_batch_slots, int B, int n_heads, int dk, int dv, int n_hh,
                              float decay_lower_bound, cudaStream_t stream,
-                             bool neg_exp_a_prebaked, bool hh_outer) {
+                             bool neg_exp_a_prebaked, bool hh_outer, float* ssm_hist) {
     if (B <= 0) return;
     (void)dk;
     dim3 grid(n_heads, dv / 8, B);
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_base, out, B, n_heads, n_hh,
-        decay_lower_bound, nullptr, neg_exp_a_prebaked, hh_outer, d_batch_slots, slot_ssm_stride);
+        decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, d_batch_slots, slot_ssm_stride);
 }
 
 __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,

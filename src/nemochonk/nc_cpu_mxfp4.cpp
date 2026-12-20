@@ -552,10 +552,13 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, int numa_node) : numa_node_(numa_nod
             }
             const int avail_phys = std::max(1, static_cast<int>(phys_cpus.size()));
             const char* env_ht = std::getenv("STRATA_NC_CPU_HT");
-            const bool allow_ht = (env_ht != nullptr && std::atoi(env_ht) != 0);
-            num_threads_ = allow_ht
-                ? std::max(1, static_cast<int>(ordered_cpus.size()))
-                : avail_phys;
+            const bool disable_ht = (env_ht != nullptr && std::atoi(env_ht) == 0);
+            // Default: create HT sibling workers so small-batch decode (T<=3, incl. MTP verify)
+            // can use them, but keep them parked in kernel sleep for larger batches/prefill where
+            // physical cores alone saturate DDR4 bandwidth better.
+            num_threads_ = disable_ht
+                ? avail_phys
+                : std::max(1, static_cast<int>(ordered_cpus.size()));
             prefill_threads_ = avail_phys;
         } else {
             num_threads_ = std::max(1, eff_hc > 4 ? eff_hc - 2 : eff_hc);
@@ -1119,10 +1122,21 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const size_t need_inter = static_cast<size_t>(total_toks) * static_cast<size_t>(inter_dim);
     if (inter_buf_.size() < need_inter) inter_buf_.resize(need_inter);
 
-    // Keep HT sibling threads parked in kernel sleep unless explicitly enabled with STRATA_NC_CPU_HT=1:
-    // physical cores alone saturate DDR4 bandwidth without L1/FMA thrashing or starving CUDA dispatch.
-    static const bool env_ht = (std::getenv("STRATA_NC_CPU_HT") != nullptr && std::atoi(std::getenv("STRATA_NC_CPU_HT")) != 0);
-    const bool need_ht = (env_ht && total_toks < 32) || (prefill_threads_ >= num_threads_);
+    // HT sibling threads sleep for large batches/prefill (physical cores saturate DDR4 without
+    // L1/FMA thrashing). Default: wake them only for tiny decode windows (T<=3, single decode +
+    // MTP verify); STRATA_NC_CPU_HT=1 keeps the old <32-token heuristic, =0 disables HT.
+    static const int ht_mode = []() {
+        const char* e = std::getenv("STRATA_NC_CPU_HT");
+        if (e == nullptr) return 0;
+        return std::atoi(e) == 0 ? -1 : 1;
+    }();
+    static const int ht_tmax = []() {
+        const char* e = std::getenv("STRATA_NC_CPU_HT_TMAX");
+        return e ? std::max(1, std::atoi(e)) : 3;
+    }();
+    const bool need_ht = (ht_mode == 0 && n_tokens <= ht_tmax)
+                      || (ht_mode > 0 && total_toks < 32)
+                      || (prefill_threads_ >= num_threads_);
     const int active = need_ht ? num_threads_ : prefill_threads_;
     const int n_ht = num_threads_ - prefill_threads_;
     cur_active_ = std::max(1, active);

@@ -240,6 +240,13 @@ public:
     bool step_batch_slots(const std::vector<NcBatchStepItem>& items,
                           std::vector<int>& out_next_tokens,
                           std::string& err);
+    // Concurrent-slot MTP speculative step (greedy): drafts one token per slot in a batched MTP
+    // layer pass and verifies all slots in a single base-model pass (2 rows/slot, k-major GDP
+    // sequential updates + per-slot GDP history rollback). Falls back to step_batch_slots when
+    // not applicable (non-greedy sampling, MTP unavailable, out of slots/context/workspace).
+    bool step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, int max_depth,
+                              std::vector<std::vector<int>>& out_tokens,
+                              std::string& err);
     bool step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items,
                           const NcMixedPrefillSlice* prefill_slice,
                           std::vector<int>& out_decode_next_tokens,
