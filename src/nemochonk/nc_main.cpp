@@ -6,8 +6,10 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +28,26 @@
 using namespace strata::nemochonk;
 
 namespace {
+
+std::atomic<bool> g_stop_http{false};
+
+void nc_signal_handler(int) {
+    g_stop_http.store(true, std::memory_order_release);
+}
+
+void install_shutdown_signals() {
+#if !defined(_WIN32)
+    struct sigaction sa{};
+    sa.sa_handler = nc_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so accept/poll wakes immediately
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+#else
+    std::signal(SIGINT, nc_signal_handler);
+    std::signal(SIGTERM, nc_signal_handler);
+#endif
+}
 
 std::vector<int> parse_csv_ints(const std::string& s) {
     std::vector<int> out;
@@ -429,7 +451,11 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = gen_set ? gen_n : 0;
-        return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+        g_stop_http.store(false, std::memory_order_release);
+        install_shutdown_signals();
+        int rc = run_openai_http_server(eng, tok, opts, http_cfg, sample_logits, &g_stop_http);
+        eng.flush_expert_profile(true);
+        return rc;
     }
 
     if (do_bench) {

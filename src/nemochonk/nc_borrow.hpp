@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::nemochonk {
 
@@ -38,7 +39,7 @@ struct NcWorkspaceLayout {
     size_t gdp_fused = 0, dsa_fused = 0;
     size_t gdp_q = 0, gdp_k = 0, gdp_v = 0;
     size_t gdp_q_c = 0, gdp_k_c = 0, gdp_v_c = 0;
-    size_t gdp_gate = 0, gdp_decay = 0, gdp_beta = 0, gdp_o = 0, gdp_onorm = 0;
+    size_t gdp_gate = 0, gdp_decay = 0, gdp_beta = 0, gdp_o = 0, gdp_onorm = 0, gdp_prep = 0;
 
     size_t dsa_q = 0, dsa_k = 0, dsa_v = 0, dsa_o = 0;
     size_t idx_qin = 0, idx_q = 0, idx_k = 0, idx_kn = 0, idx_w = 0;
@@ -137,6 +138,7 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
     l.gdp_beta  = take(t * (size_t)cfg.gdp_n_v_heads * (size_t)cfg.gdp_num_householder * 2);
     l.gdp_o     = take(t * (size_t)cfg.gdp_o_dim() * 2);
     l.gdp_onorm = take(t * (size_t)cfg.gdp_o_dim() * 2);
+    l.gdp_prep  = take(t * (size_t)cfg.gdp_n_v_heads * (size_t)(2 + 2 * cfg.gdp_num_householder) * sizeof(float));
     phase_peak = std::max(phase_peak, off);
 
     // Phase 2: DSA mixer
@@ -169,7 +171,13 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
 
     // Phase 4: Routed MoE FFN heavy scratch (larger task cap reduces sliced weight re-reads 3x!)
     off = phase_base;
-    const size_t task_cap = (t <= 1u || is_gguf) ? (t * K) : std::min<size_t>(t * K, std::max<size_t>(t, 32768u));
+    static const size_t moe_task_cap_env = []() -> size_t {
+        const char* e = std::getenv("STRATA_NC_MOE_TASK_CAP");
+        if (!e) return 32768u;
+        long v = std::atol(e);
+        return (v >= 2048) ? (size_t)v : 32768u;
+    }();
+    const size_t task_cap = (t <= 1u || is_gguf) ? (t * K) : std::min<size_t>(t * K, std::max<size_t>(t, moe_task_cap_env));
     l.moe_task_cap  = task_cap;
     l.moe_inter     = take(task_cap * I * 2);
     if (t > 1u) {

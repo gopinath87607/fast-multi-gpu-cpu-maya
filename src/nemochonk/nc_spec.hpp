@@ -19,6 +19,8 @@ struct NcSpecStepInfo {
     bool from_lookup = false;
     int drafted = 0;
     int accepted = 0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
 };
 
 class NcSpecSession {
@@ -91,12 +93,16 @@ public:
         auto commit_verify = [&](const std::vector<int>& drafts,
                                  const std::vector<NcProbDist>* dists,
                                  bool is_lookup,
-                                 double extra_ms) -> bool {
+                                 double extra_ms,
+                                 double draft_ms = 0.0) -> bool {
             int accepted = 0, bonus = 0;
+            const auto tv0 = std::chrono::steady_clock::now();
             if (!eng.verify_drafts(last_token, drafts, dists, temp, top_p, min_p, top_k, rng, accepted, bonus, err)) {
                 return false;
             }
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() + extra_ms;
+            const auto tv1 = std::chrono::steady_clock::now();
+            const double v_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+            const double ms = std::chrono::duration<double, std::milli>(tv1 - t0).count() + extra_ms;
             policy_.observe(is_lookup, 1 + (int)drafts.size(), accepted, is_lookup ? lk_match : 0, ms);
             for (int i = 0; i < accepted; ++i) {
                 out_tokens.push_back(drafts[(size_t)i]);
@@ -109,6 +115,8 @@ public:
                 info->from_lookup = is_lookup;
                 info->drafted = (int)drafts.size();
                 info->accepted = accepted;
+                info->draft_ms = draft_ms;
+                info->verify_ms = v_ms;
             }
             return true;
         };
@@ -167,11 +175,11 @@ public:
             if (pk.lookup && pk.t > last_mtp_t_) {
                 const int d_cnt = std::min(lk_k, pk.t - 1);
                 std::vector<int> drafts(buf_.begin(), buf_.begin() + d_cnt);
-                return commit_verify(drafts, nullptr, true, 0.0);
+                return commit_verify(drafts, nullptr, true, 0.0, d_ms);
             }
         }
 
-        return commit_verify(mtp_ids, &mtp_dists, false, 0.0);
+        return commit_verify(mtp_ids, &mtp_dists, false, 0.0, d_ms);
     }
 
 private:

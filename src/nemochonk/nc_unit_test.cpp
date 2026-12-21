@@ -103,7 +103,8 @@ static bool test_mxfp4_cpu_gpu_parity() {
     cudaFree(d_x); cudaFree(d_inter); cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s);
     cudaFree(d_p1); cudaFree(d_ps1); cudaFree(d_p2); cudaFree(d_ps2);
     cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_out);
-    return cos_sim > 0.99999;
+    const bool q8_on = (std::getenv("STRATA_NC_CPU_MXFP4_Q8") == nullptr || std::atoi(std::getenv("STRATA_NC_CPU_MXFP4_Q8")) != 0);
+    return cos_sim > (q8_on ? 0.9999 : 0.99999);
 }
 
 static bool test_gdp_recurrence_parity() {
@@ -424,7 +425,8 @@ static bool test_grouped_cpu_mxfp4() {
     for (int i = 0; i < T * L; ++i) { max_d = std::max(max_d, (double)std::abs(out_single[i] - out_grp[i])); nrm += out_single[i]*out_single[i]; }
     double rel = max_d / (std::sqrt(nrm) + 1e-12);
     std::printf("[PASS/CHECK] Grouped 5-tok AVX2 MXFP4 vs single-tok: rel=%.2e max_abs=%.6f\n", rel, max_d);
-    return rel < 1e-5;
+    const bool q8_on = (std::getenv("STRATA_NC_CPU_MXFP4_Q8") == nullptr || std::atoi(std::getenv("STRATA_NC_CPU_MXFP4_Q8")) != 0);
+    return rel < (q8_on ? 1e-4 : 1e-5);
 }
 
 static bool test_grouped_gpu_vs_cpu_mxfp4() {
@@ -495,7 +497,8 @@ static bool test_grouped_gpu_vs_cpu_mxfp4() {
     std::printf("[PASS/CHECK] Grouped 5-tok GPU(0B-smem uint4) vs CPU MXFP4: cos=%.7f max_abs=%.6f\n", cos_v, max_d);
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(dlat); cudaFree(dinter); cudaFree(dtoks); cudaFree(dwts); cudaFree(daccum); cudaFree(dgrp);
-    return cos_v > 0.999999;
+    const bool q8_on = (std::getenv("STRATA_NC_CPU_MXFP4_Q8") == nullptr || std::atoi(std::getenv("STRATA_NC_CPU_MXFP4_Q8")) != 0);
+    return cos_v > (q8_on ? 0.9999 : 0.999999);
 }
 
 static bool test_sk_gpu_vs_cpu_parity() {
@@ -1142,7 +1145,8 @@ static bool test_peer_direct_signal_mxfp4() {
     cudaFreeHost(h_mapped_out);
     cudaFreeHost((void*)h_flag);
     cudaSetDevice(0);
-    return cos_sim > 0.99999 && final_flag == 1u;
+    const bool q8_on = (std::getenv("STRATA_NC_CPU_MXFP4_Q8") == nullptr || std::atoi(std::getenv("STRATA_NC_CPU_MXFP4_Q8")) != 0);
+    return cos_sim > (q8_on ? 0.9999 : 0.99999) && final_flag == 1u;
 }
 
 static bool test_adaptive_cpu_pool_prefill_and_decode() {
@@ -3146,6 +3150,167 @@ static bool test_sarathi_mixed_prefill_decode_parity() {
     return ok;
 }
 
+static bool test_opt_kernels_and_cost_split() {
+    bool ok = true;
+    std::mt19937 rng(20261221);
+    std::uniform_real_distribution<float> uf(-0.8f, 0.8f);
+
+    // 1. GDP precomputed-scalar recurrence parity (T=64, H=24, dk=128, dv=64, n_hh=3)
+    {
+        const int T = 64, H = 24, dk = 128, dv = 64, n_hh = 3;
+        const size_t qn = (size_t)T * H * dk;
+        const size_t kn = (size_t)T * H * n_hh * dk;
+        const size_t vn = (size_t)T * H * n_hh * dv;
+        const size_t dn = (size_t)T * H;
+        const size_t bn = (size_t)T * H * n_hh;
+        const size_t sn = (size_t)H * dv * dk;
+        const size_t on = (size_t)T * H * dv;
+        const size_t pn = (size_t)T * H * (2 + 2 * n_hh);
+
+        std::vector<uint16_t> hq(qn), hk(kn), hv(vn), hd(dn), hb(bn), ho0(on), ho1(on);
+        std::vector<float> hA(H), hdt(H), hs0(sn), hs1(sn);
+        for (auto& x : hq) x = f32_to_bf16(uf(rng));
+        for (auto& x : hk) x = f32_to_bf16(uf(rng));
+        for (auto& x : hv) x = f32_to_bf16(uf(rng));
+        for (auto& x : hd) x = f32_to_bf16(uf(rng));
+        for (auto& x : hb) x = f32_to_bf16(uf(rng));
+        for (auto& x : hA) x = -0.3f + 0.2f * uf(rng);
+        for (auto& x : hdt) x = 0.1f * uf(rng);
+        for (auto& x : hs0) x = 0.05f * uf(rng);
+        hs1 = hs0;
+
+        __nv_bfloat16 *dq, *dk_, *dv_, *dd, *db, *do0, *do1;
+        float *dA, *ddt, *ds0, *ds1, *dprep;
+        cudaMalloc(&dq, qn * 2); cudaMalloc(&dk_, kn * 2); cudaMalloc(&dv_, vn * 2);
+        cudaMalloc(&dd, dn * 2); cudaMalloc(&db, bn * 2); cudaMalloc(&do0, on * 2); cudaMalloc(&do1, on * 2);
+        cudaMalloc(&dA, H * 4); cudaMalloc(&ddt, H * 4);
+        cudaMalloc(&ds0, sn * 4); cudaMalloc(&ds1, sn * 4); cudaMalloc(&dprep, pn * 4);
+        cudaMemcpy(dq, hq.data(), qn * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk_, hk.data(), kn * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dv_, hv.data(), vn * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dd, hd.data(), dn * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(db, hb.data(), bn * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dA, hA.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
+
+        bool g_ok = true;
+        double worst_d = 0.0, worst_cos = 1.0;
+        for (bool hh_outer : {false, true}) {
+            cudaMemcpy(ds0, hs0.data(), sn * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ds1, hs1.data(), sn * 4, cudaMemcpyHostToDevice);
+            nc_gdp_recurrence(dq, dk_, dv_, dd, db, dA, ddt, ds0, do0, T, H, dk, dv, n_hh, -5.0f, 0, nullptr, false, hh_outer, nullptr);
+            nc_gdp_recurrence(dq, dk_, dv_, dd, db, dA, ddt, ds1, do1, T, H, dk, dv, n_hh, -5.0f, 0, nullptr, false, hh_outer, dprep);
+            cudaDeviceSynchronize();
+            cudaMemcpy(ho0.data(), do0, on * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ho1.data(), do1, on * 2, cudaMemcpyDeviceToHost);
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < on; ++i) {
+                double a = bf16_to_f32(ho0[i]), b = bf16_to_f32(ho1[i]);
+                dot += a * b; na += a * a; nb += b * b;
+                worst_d = std::max(worst_d, std::abs(a - b));
+            }
+            double cs = (na > 0 && nb > 0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+            worst_cos = std::min(worst_cos, cs);
+            if (cs < 0.99999 || worst_d > 1e-2) g_ok = false;
+        }
+        if (!g_ok) ok = false;
+        std::printf("[PASS/CHECK] GDP precomputed-scalar parity (T=%d, H=%d, cos=%.8f, max_diff=%.2e): %s\n",
+                    T, H, worst_cos, worst_d, g_ok ? "PASS" : "FAIL");
+        cudaFree(dq); cudaFree(dk_); cudaFree(dv_); cudaFree(dd); cudaFree(db);
+        cudaFree(do0); cudaFree(do1); cudaFree(dA); cudaFree(ddt);
+        cudaFree(ds0); cudaFree(ds1); cudaFree(dprep);
+    }
+
+    // 2. AVX2-Q8 MXFP4 CPU parity (vs exact FP32 MXFP4 CPU)
+    {
+        const int K = 768, N = 16;
+        std::vector<uint8_t> wp((size_t)N * (K / 2)), ws((size_t)N * (K / 32));
+        std::vector<float> x(K);
+        std::uniform_int_distribution<int> ub(0, 255), us(120, 132);
+        for (auto& v : wp) v = (uint8_t)ub(rng);
+        for (auto& v : ws) v = (uint8_t)us(rng);
+        for (auto& v : x) v = uf(rng);
+
+        std::vector<NcCpuActQ8_1> xq((size_t)(K / 32));
+        nc_quant_f32_to_q8_1_cpu(x.data(), xq.data(), K);
+        double dot = 0, na = 0, nb = 0;
+        for (int r = 0; r < N; r += 4) {
+            float o_ref[4] = {}, o_q8[4] = {};
+            for (int j = 0; j < 4; ++j) {
+                o_ref[j] = mxfp4_dot_f32_avx2(wp.data() + (size_t)(r + j) * (K / 2),
+                                              ws.data() + (size_t)(r + j) * (K / 32), x.data(), K);
+            }
+#if defined(NC_HAVE_AVX2_TU)
+            if (nc_cpu_has_avx2()) {
+                nc_mxfp4_gemv_4rows_q8_1_avx2_impl(wp.data() + (size_t)r * (K / 2), K / 2,
+                                                   ws.data() + (size_t)r * (K / 32), K / 32,
+                                                   xq.data(), K, o_q8);
+            } else {
+                for (int j = 0; j < 4; ++j) o_q8[j] = o_ref[j];
+            }
+#else
+            for (int j = 0; j < 4; ++j) o_q8[j] = o_ref[j];
+#endif
+            for (int j = 0; j < 4; ++j) {
+                dot += (double)o_ref[j] * o_q8[j];
+                na += (double)o_ref[j] * o_ref[j];
+                nb += (double)o_q8[j] * o_q8[j];
+            }
+        }
+        double cs = (na > 0 && nb > 0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        bool q_ok = cs > 0.999;
+        if (!q_ok) ok = false;
+        std::printf("[PASS/CHECK] CPU MXFP4 AVX2-Q8 parity (cos=%.6f): %s\n", cs, q_ok ? "PASS" : "FAIL");
+    }
+
+    // 3. Cost-aware 4-GPU DP split on live heterogeneous shape (8G x8, 12G x16, 12G x16, 8G x8)
+    {
+        NcConfig cfg;
+        cfg.dim = 4096; cfg.hidden_dim = 12288; cfg.num_residuals = 3;
+        cfg.n_heads = 32; cfg.n_kv_heads = 1; cfg.head_dim = 256;
+        cfg.dsa_n_heads = 64; cfg.dsa_head_dim = 128; cfg.dsa_topk = 2048;
+        cfg.gdp_n_v_heads = 24; cfg.gdp_n_qk_heads = 24; cfg.gdp_qk_head_dim = 128;
+        cfg.gdp_v_head_dim = 64; cfg.gdp_num_householder = 3;
+        cfg.num_experts = 512; cfg.num_experts_per_tok = 8;
+        cfg.expert_latent_dim = 768; cfg.expert_hidden_dim = 4096;
+        cfg.num_gdp_layers = 0; cfg.num_dsa_layers = 0; cfg.num_moe_layers = 0; cfg.num_dense_layers = 0;
+        for (int b = 0; b < 40; ++b) {
+            BlockSpec sp;
+            sp.mixer = ((b % 5) == 4) ? MixerKind::DSA_MQA : MixerKind::GDP;
+            sp.ffn   = (b < 12) ? FfnKind::DENSE : FfnKind::MOE;
+            if (sp.mixer == MixerKind::DSA_MQA) cfg.num_dsa_layers++; else cfg.num_gdp_layers++;
+            if (sp.ffn == FfnKind::MOE) cfg.num_moe_layers++; else cfg.num_dense_layers++;
+            cfg.blocks.push_back(sp);
+        }
+        const size_t GiB = 1ULL << 30;
+        std::vector<size_t> fv = {8 * GiB, 12 * GiB, 12 * GiB, 8 * GiB};
+        std::vector<double> bw = {6.3, 12.6, 12.6, 6.3};
+        std::vector<double> csc = {1.23, 1.0, 1.0, 1.23};
+        std::vector<int> bs, be, sl;
+        std::vector<double> st;
+        std::string err;
+        double dsa_kv = 1048576.0 * (512.0 + 128.0 + 12.0);
+        double gdp_st = 8.0 * (2.0 * (3072 + 3072 + 1536) * 3.0 + 4.0 * 24 * 64 * 128);
+        bool s_ok = compute_block_splits_cost_aware(
+            cfg, fv, bw, csc, 0.35 * GiB, 262144.0 * 4096.0 * 1.03125,
+            40e6 + 16.0 * 1048576.0 * 4.0 + 1050628.0 * 4.0,
+            dsa_kv, gdp_st, 1.03125, 3190784.0, bs, be, sl, st, err);
+        if (!s_ok) {
+            std::printf("[FAIL] Cost-aware DP split: %s\n", err.c_str());
+            ok = false;
+        } else {
+            double max_s = 0.0;
+            for (double v : st) max_s = std::max(max_s, v);
+            std::printf("[PASS] Cost-aware DP split (8/12/12/8, max_stage=%.2fs): %d/%d/%d/%d est_slots=%d/%d/%d/%d est_s=%.2f/%.2f/%.2f/%.2f\n",
+                        max_s,
+                        be[0]-bs[0], be[1]-bs[1], be[2]-bs[2], be[3]-bs[3],
+                        sl[0], sl[1], sl[2], sl[3],
+                        st[0], st[1], st[2], st[3]);
+        }
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool paged_only = (argc > 1 && std::string(argv[1]) == "--paged-only");
@@ -3173,6 +3338,7 @@ int main(int argc, char** argv) {
         ok &= test_http_tool_calls_and_hardening();
         ok &= test_vision_preprocess_and_kv_hashes();
         ok &= test_flash422_and_lookup16_kernels();
+        ok &= test_opt_kernels_and_cost_split();
     }
     ok &= test_batched_gdp_paged_parity();
     ok &= test_paged_dsa_and_mixed_batch_parity();

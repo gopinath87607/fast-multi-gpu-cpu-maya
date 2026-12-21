@@ -639,7 +639,8 @@ size_t NcVisionEncoder::room_bytes_for(int n_patches) const {
     const size_t slot_b = std::max(block_elems_,
         D * D * (size_t)(cfg_.vis_merge_size * cfg_.vis_merge_size) + (size_t)text_dim_ * D + (size_t)text_dim_ * (size_t)text_dim_) * 2u;
     size_t sz = 0;
-    sz += align256(T * 3u * (size_t)(cfg_.vis_patch_size * cfg_.vis_patch_size) * 6u); // rgb_norm (f32) + patches (bf16)
+    sz += align256(T * 3u * (size_t)(cfg_.vis_patch_size * cfg_.vis_patch_size) * 4u)
+        + align256(T * 3u * (size_t)(cfg_.vis_patch_size * cfg_.vis_patch_size) * 2u); // rgb_norm (f32) + aligned patches (bf16)
     sz += align256(T * D * 4u);                 // x (FP32 residual)
     sz += align256(T * D * 2u);                 // xn (BF16)
     sz += align256(T * D * 2u);                 // Q
@@ -769,7 +770,8 @@ bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t r
 
     const int rb = std::min(N, 1024);
     const size_t patch_elems = (size_t)N * 3u * (size_t)P * (size_t)P;
-    float*    d_rgb_norm = reinterpret_cast<float*>(take(img.normalized_rgb.size() * 4u + patch_elems * 2u));
+    const size_t rgb_bytes = align256(img.normalized_rgb.size() * 4u);
+    float*    d_rgb_norm = reinterpret_cast<float*>(take(rgb_bytes + patch_elems * 2u));
     float*    d_x        = reinterpret_cast<float*>(take((size_t)N * (size_t)D * 4u));
     uint16_t* d_xn       = reinterpret_cast<uint16_t*>(take((size_t)N * (size_t)D * 2u));
     uint16_t* d_q        = reinterpret_cast<uint16_t*>(take((size_t)N * (size_t)D * 2u));
@@ -802,6 +804,8 @@ bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t r
     // Stage block 0 async on copy stream while patch_conv runs
     auto start_block_h2d = [&](int l) {
         const int s = l & 1;
+        // Wait for prior H2D DMA reading h_stage_[s] to finish before host overwrites it!
+        if (l >= 2) cudaEventSynchronize((cudaEvent_t)ev_h2d_[s]);
         cudaStreamWaitEvent(cs, (cudaEvent_t)ev_used_[s], 0);
         std::memcpy(h_stage_[s], h_blocks_.data() + (size_t)l * block_elems_, block_elems_ * 2u);
         cudaMemcpyAsync(d_slot[s], h_stage_[s], block_elems_ * 2u, cudaMemcpyHostToDevice, cs);
@@ -812,8 +816,7 @@ bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t r
     if (cfg_.vis_layers > 0) start_block_h2d(0);
 
     // 1. Patchify [gh*gw, 3*P*P] BF16 -> patch_conv -> x (FP32)
-    uint16_t* d_patches = reinterpret_cast<uint16_t*>(
-        reinterpret_cast<uint8_t*>(d_rgb_norm) + img.normalized_rgb.size() * sizeof(float));
+    uint16_t* d_patches = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(d_rgb_norm) + rgb_bytes);
     k_vis_patchify<<<N, 256, 0, st>>>(d_rgb_norm, img.width, gw, P, d_patches);
     if (!vis_gemm(bh, d_pconv, d_patches, d_xn, N, 3 * P * P, D, err)) { cleanup(); return false; }
     k_vis_rmsnorm_bf16_to_bf16<<<N, 256, 0, st>>>(d_xn, d_ln_pre, D, cfg_.norm_eps, d_o);
@@ -872,6 +875,7 @@ bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t r
     const size_t pm_elems = h_patch_merger_.size();
     const size_t ai_elems = h_adapter_in_.size();
     const size_t ao_elems = h_adapter_out_.size();
+    if (cfg_.vis_layers > 0) cudaEventSynchronize((cudaEvent_t)ev_h2d_[0]);
     cudaStreamWaitEvent(cs, (cudaEvent_t)ev_used_[0], 0);
     std::memcpy(h_stage_[0],                         h_patch_merger_.data(), pm_elems * 2u);
     std::memcpy(h_stage_[0] + pm_elems,              h_adapter_in_.data(),   ai_elems * 2u);

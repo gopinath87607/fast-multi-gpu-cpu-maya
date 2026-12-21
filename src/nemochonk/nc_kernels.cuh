@@ -182,7 +182,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       float* prep_scratch = nullptr);
 
 void nc_gdp_recurrence_batch(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                              const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,

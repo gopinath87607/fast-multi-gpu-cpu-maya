@@ -65,7 +65,8 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
 
 class CpuMxfp4Pool {
 public:
-    explicit CpuMxfp4Pool(int num_threads = 0, int numa_node = -1);
+    explicit CpuMxfp4Pool(int num_threads = 0, int numa_node = -1,
+                          int numa_part_idx = 0, int numa_part_count = 1);
     ~CpuMxfp4Pool();
 
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
@@ -129,6 +130,7 @@ private:
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
+    bool use_mxfp4_q8_ = false;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
@@ -174,6 +176,12 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_gemv_4rows_q8_1_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                        const uint8_t* scale_base,  size_t scale_stride,
+                                        const NcCpuActQ8_1* act, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_q8_1_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                           const NcCpuActQ8_1* const* act_ptrs, int cnt, int K,
+                                           float* out_m) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,

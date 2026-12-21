@@ -66,10 +66,13 @@ struct NcStats {
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
+    double mtp_draft_ms = 0.0;
+    double mtp_verify_ms = 0.0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
+        mtp_draft_ms = mtp_verify_ms = 0.0;
     }
 };
 
@@ -121,6 +124,14 @@ struct NcBatchStepItem {
     int top_k = 0;
     std::mt19937_64* rng = nullptr;
     bool ablate = false;   // per-request refusal-direction toggle (row's own flag)
+};
+
+struct NcBatchMtpSlotStat {
+    bool used_mtp = false;
+    int drafted = 0;
+    int accepted = 0;
+    double draft_ms = 0.0;   // shared batch draft latency (ms)
+    double verify_ms = 0.0;  // shared batch verify latency (ms)
 };
 
 struct NcMixedPrefillSlice {
@@ -209,6 +220,7 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    void flush_expert_profile(bool force = false);
     int cur_pos() const;
     int max_ctx() const { return opts_.max_ctx; }
 
@@ -253,7 +265,8 @@ public:
     // not applicable (non-greedy sampling, MTP unavailable, out of slots/context/workspace).
     bool step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, int max_depth,
                               std::vector<std::vector<int>>& out_tokens,
-                              std::string& err);
+                              std::string& err,
+                              std::vector<NcBatchMtpSlotStat>* out_slot_stats = nullptr);
     bool step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items,
                           const NcMixedPrefillSlice* prefill_slice,
                           std::vector<int>& out_decode_next_tokens,
@@ -283,5 +296,23 @@ bool compute_block_splits(int n_blocks,
                           std::vector<int>& out_start,
                           std::vector<int>& out_end,
                           std::string& err);
+
+// Cost-aware minimax DP block splitter using per-GPU PCIe bandwidth (GB/s) and layer compute proxies.
+bool compute_block_splits_cost_aware(const NcConfig& cfg,
+                                     const std::vector<size_t>& free_vram,
+                                     const std::vector<double>& pcie_bw_gbs,
+                                     const std::vector<double>& compute_scale,
+                                     double reserve_bytes,
+                                     double lm_head_reserve,
+                                     double scratch_est,
+                                     double dsa_kv_bytes,
+                                     double gdp_slot_bytes,
+                                     double w_bytes,
+                                     double exp_bytes,
+                                     std::vector<int>& out_start,
+                                     std::vector<int>& out_end,
+                                     std::vector<int>& out_est_slots,
+                                     std::vector<double>& out_stage_s,
+                                     std::string& err);
 
 }  // namespace strata::nemochonk
