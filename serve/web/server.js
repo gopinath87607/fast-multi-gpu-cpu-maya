@@ -83,21 +83,38 @@ export function speculationView(m, now = Date.now() / 1000) {
   // the figures: this answer's while it is written (a reading from before it began is the last answer's: not this one's),
   // else the last answer's
   let acc = null, offered = null, pct = null;
+  let kind = null, draftTokS = 0, acceptTokS = 0, draftMs = 0, verifyMs = 0, avgLen = 0, steps = 0;
   const since = running && live.elapsed_s != null ? now - live.elapsed_s - 1 : null;
   if (running) {
-    if (tn && tn.time && (since == null || tn.time >= since) && now - tn.time <= 30) {
+    if (live.spec_drafted != null && (+live.spec_drafted > 0 || live.spec_kind === "mtp" || live.spec_kind === "lookup")) {
+      offered = +live.spec_drafted || 0;
+      acc = +live.spec_accepted || 0;
+      kind = live.spec_kind && live.spec_kind !== "off" ? live.spec_kind : null;
+      draftTokS = +live.draft_tok_s || 0;
+      acceptTokS = +live.accept_tok_s || 0;
+      draftMs = +live.draft_ms || 0;
+      verifyMs = +live.verify_ms || 0;
+      avgLen = +live.spec_avg_len || 0;
+      steps = +live.spec_steps || 0;
+    } else if (tn && tn.time && (since == null || tn.time >= since) && now - tn.time <= 30) {
       if (tn.draft_off != null) { offered = +tn.draft_off; acc = +tn.draft_acc || 0; }
       else if (tn.drafts != null) pct = 100 * tn.drafts;                              // (an engine that gives the share only)
     }
   } else if (last && !reqOff && last.drafts_offered != null) {
     offered = +last.drafts_offered; acc = +last.drafts_accepted || 0;
+    kind = last.spec_kind && last.spec_kind !== "off" ? last.spec_kind : null;
+    draftTokS = +last.draft_tok_s || 0;
+    draftMs = +last.draft_ms || 0;
+    verifyMs = +last.verify_ms || 0;
+    avgLen = +last.spec_avg_len || 0;
   }
   const name = modes.join(" + ");
   if (reqOff && !running) return {state: "off", name, text: "off", pct: null};      // (the last answer asked for no drafting)
   if (offered != null && offered > 0) pct = 100 * acc / offered;
-  if (pct == null) return {state: "waiting", name, text: "\u2014", pct: null};
+  if (pct == null) return {state: "waiting", name, kind, text: "\u2014", pct: null, draftTokS, acceptTokS, draftMs, verifyMs, avgLen, steps};
   const text = offered != null && offered > 0 ? `${fmt(pct, 0)}% (${fmt(acc)} of ${fmt(offered)})` : `${fmt(pct, 0)}%`;
-  return {state: "kept", name, text, pct, accepted: acc, offered,
+  return {state: "kept", name, kind, text, pct, accepted: acc, offered,
+          draftTokS, acceptTokS, draftMs, verifyMs, avgLen, steps,
           short: `${fmt(pct, 0)}%`, detail: offered != null && offered > 0 ? `${fmt(acc)} of ${fmt(offered)} drafted` : ""};
 }
 

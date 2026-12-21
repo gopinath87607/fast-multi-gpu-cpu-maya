@@ -90,6 +90,16 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
+  const showSpecCards = spec.state !== "off" && (!!eng.mtp_loaded || spec.draftTokS > 0 || spec.avgLen > 0);
+  const specLabel = spec.kind === "lookup" ? "Lookup"
+    : (spec.kind === "mtp" && many && eng.batch_mtp) ? "MTP · batch"
+    : spec.kind === "mtp" ? "MTP"
+    : drafterName(spec.name);
+  const msNote = spec.draftMs > 0 || spec.verifyMs > 0
+    ? `${spec.draftMs > 0 ? `draft ${fmt(spec.draftMs, 1)}` : "lookup"} / verify ${fmt(spec.verifyMs, 1)} ms`
+    : (spec.kind === "lookup" ? "zero-VRAM suffix match" : "waiting for MTP drafts");
+  const stepNote = spec.acceptTokS > 0 ? `${fmt(spec.acceptTokS, 1)} accepted/s`
+    : spec.steps > 0 ? `${fmt(spec.steps)} verify steps` : "per verify step";
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
   // it; from 32 tokens on: a few tokens' speed says little)
   const peak = m.totals && m.totals.peak_decode;
@@ -100,11 +110,11 @@ function Throughput({m}) {
   return html`<section class="card card--wide tp" aria-label="Throughput">
     <div class="card__head"><span class="card__title">Throughput</span>${a || b ? html`<span class="card__sub">the last minute</span>` : null}</div>
     <div class="speeds">
-      <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
+      <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing · agg` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
         <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
-          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
-              : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
+          <span class="speed__peak num" title=${peak ? `The highest decode speed since FastMaya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
+              : "The highest decode speed since FastMaya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
       <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
         <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
         <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
@@ -115,17 +125,27 @@ function Throughput({m}) {
         ${b ? html`<path class="spark__line spark__line--dash" d=${b.line} vector-effect="non-scaling-stroke"/>` : null}</svg>
       <span class="spark-wrap__empty">No activity in the last minute</span>
     </div>
-    <div class="stats">
+    <div class=${`stats${showSpecCards ? " stats--6" : ""}`}>
       <div class="stat"><span class="stat__label">Time per token</span><${Num} v=${ms == null ? null : fmt(ms, 1)} unit="ms"/></div>
       <div class="stat"><span class="stat__label">VRAM hit</span><${Num} v=${hit == null ? null : fmt(hit, 1)} unit="%"/></div>
       <div class="stat" title="Answers finished since the server started: the one being written counts when it ends"><span class="stat__label">Requests served</span><${Num} v=${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : null}/></div>
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-          : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet."}>
+          : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, across active slots while generating, else the last request."}>
         <span class="stat__label">Speculation</span>
-        ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
-        ${spec.state === "none" || spec.state === "off" ? null : html`<span class="stat__note">${drafterName(spec.name)}${spec.state === "kept" ? " · drafts kept" : ""}</span>`}
+        ${spec.state === "none" || spec.state === "off" ? null : html`<span class="stat__note">${specLabel}${spec.state === "kept" ? " · drafts kept" : ""}</span>`}
         ${spec.state === "kept" && spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
+      ${showSpecCards ? html`
+        <div class="stat" title="Throughput of the MTP draft head (aggregate across concurrent batch slots when batch MTP is active)">
+          <span class="stat__label">Draft speed</span>
+          <${Num} v=${spec.draftTokS > 0 ? fmt(spec.draftTokS) : null} unit="tok/s"/>
+          <span class="stat__note num">${msNote}</span>
+        </div>
+        <div class="stat" title="Average tokens emitted per speculative verify step (1 bonus + accepted drafts)">
+          <span class="stat__label">Tokens / step</span>
+          <${Num} v=${spec.avgLen > 0 ? fmt(spec.avgLen, 2) : null} unit="tok"/>
+          <span class="stat__note num">${stepNote}</span>
+        </div>` : null}
     </div>
   </section>`;
 }
@@ -167,7 +187,7 @@ function RightNow({m}) {
       <div class="bar" data-tone="info" role="progressbar" aria-valuenow=${Math.round(readPct)} aria-valuemin="0" aria-valuemax="100"
         aria-label="Prompt reading"><span style=${`width:${readPct}%`}></span></div>` : null}
     ${slots.length >= 1 ? html`<div class="slotrows" aria-label="Concurrent slots">
-      <div class="slotrows__head num"><span>Active slots</span><span>${fmt(slots.length)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</span></div>
+      <div class="slotrows__head num"><span>Active slots${eng.mtp_loaded ? html` <span class=${`slotrows__badge${eng.batch_mtp ? " is-on" : ""}`}>${eng.batch_mtp ? "MTP batch on" : "MTP 1-slot"}</span>` : null}</span><span>${fmt(slots.length)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</span></div>
       ${slots.map((sl) => {
         const isR = sl.state === "reading";
         const sp = isR
@@ -176,12 +196,27 @@ function RightNow({m}) {
         const info = isR
           ? `${fmt(sl.prompt_read)}/${fmt(sl.prompt_total)} (${Math.round(sp)}%)${sl.pp_tok_s > 0 ? ` · ${fmt(sl.pp_tok_s)} tok/s` : ""}`
           : `${fmt(sl.generated)} tok${sl.tok_s > 0 ? ` · ${fmt(sl.tok_s, 1)} tok/s` : ""}`;
+        let specLine = null;
+        if (!isR && sl.spec_drafted > 0) {
+          const kindLbl = sl.spec_kind === "mtp" ? "MTP" : sl.spec_kind === "lookup" ? "Lookup" : "Spec";
+          const sPct = sl.spec_pct != null ? Math.round(sl.spec_pct) : Math.round((100 * (sl.spec_accepted || 0)) / sl.spec_drafted);
+          const parts = [`${kindLbl} ${sPct}% (${fmt(sl.spec_accepted || 0)}/${fmt(sl.spec_drafted)})`];
+          if (sl.spec_draft_tok_s > 0) parts.push(`draft ${fmt(sl.spec_draft_tok_s)} tok/s`);
+          if (sl.spec_avg_len > 0) parts.push(`${fmt(sl.spec_avg_len, 2)} tok/step`);
+          if (sl.spec_draft_ms > 0 || sl.spec_verify_ms > 0) {
+            parts.push(`${sl.spec_draft_ms > 0 ? fmt(sl.spec_draft_ms, 1) : "0"}/${fmt(sl.spec_verify_ms, 1)} ms`);
+          }
+          specLine = html`<div class="slotrow__spec">${parts.join(" · ")}</div>`;
+        } else if (!isR && eng.mtp_loaded && slots.length > 1) {
+          specLine = html`<div class="slotrow__spec is-muted">${eng.batch_mtp ? "Plain decode (non-greedy)" : "Plain decode (batch MTP off)"}</div>`;
+        }
         return html`<div class="slotrow num" key=${sl.id}>
           <div class="slotrow__head">
             <span class=${`slotrow__tag slotrow__tag--${isR ? "info" : "accent"}`}>S${sl.id} · #${sl.req_id || sl.id} ${isR ? "Read" : "Write"}</span>
             <span class="slotrow__meta">${info}</span>
           </div>
           ${isR || sl.max_tokens > 0 ? html`<div class="bar bar--xs" data-tone=${isR ? "info" : "accent"}><span style=${`width:${Math.max(isR ? 2 : 4, sp)}%`}></span></div>` : null}
+          ${specLine}
         </div>`;
       })}
     </div>` : null}
@@ -691,20 +726,30 @@ function Requests({m}) {
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
       <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
-        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
+        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th>
+        <th title="Per-request exact speculative acceptance (accepted / drafted)">Spec</th><th>Took</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
         const pre = r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
+        const sOff = +r.drafts_offered || 0, sAcc = +r.drafts_accepted || 0;
+        const sTip = sOff > 0 ? [
+          r.spec_kind === "mtp" ? "MTP" : r.spec_kind === "lookup" ? "Lookup" : "Spec",
+          `${sAcc} / ${sOff} accepted`,
+          r.draft_tok_s > 0 ? `draft ${fmt(r.draft_tok_s)} tok/s` : "",
+          r.spec_avg_len > 0 ? `${fmt(r.spec_avg_len, 2)} tok/step` : "",
+          (r.draft_ms > 0 || r.verify_ms > 0) ? `${fmt(r.draft_ms || 0, 1)}/${fmt(r.verify_ms || 0, 1)} ms` : "",
+        ].filter(Boolean).join(" · ") : "";
         return html`<tr><td class="l">${t}</td><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
             ${r.api ? html` <span class="muted small">${API_NAMES[r.api] || r.api}</span>` : null}
             ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
               ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}</td>
           <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
           <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
+          <td title=${sTip}>${sOff > 0 ? `${Math.round((100 * sAcc) / sOff)}%` : "–"}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
-      }) : html`<tr><td colspan="9" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
+      }) : html`<tr><td colspan="10" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
         ? "None finished yet: the answer being written is listed when it ends" : "No requests yet"}</td></tr>`}</tbody>
     </table></div>
     ${m.totals && m.totals.requests ? html`<p class="card__note">${totalsLine(m.totals, m.loop_guard || {})}</p>` : null}

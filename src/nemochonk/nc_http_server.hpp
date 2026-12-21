@@ -50,6 +50,7 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 #  include <fcntl.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
+#  include <poll.h>
 #  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
@@ -1319,6 +1320,11 @@ struct HttpReqRecord {
     double duration_s = 0.0;
     uint64_t drafts_accepted = 0;
     uint64_t drafts_offered = 0;
+    std::string spec_kind = "off";
+    double spec_avg_len = 0.0;
+    double draft_tok_s = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
     std::string finish = "stop";
 };
 
@@ -1335,6 +1341,15 @@ struct LiveSlotSnap {
     double tok_s = 0.0;
     double pp_tok_s = 0.0;
     double elapsed_s = 0.0;
+    std::string spec_kind = "off";
+    uint64_t spec_drafted = 0;
+    uint64_t spec_accepted = 0;
+    uint64_t spec_steps = 0;
+    double spec_avg_len = 0.0;
+    double spec_draft_tok_s = 0.0;
+    double spec_accept_tok_s = 0.0;
+    double spec_draft_ms = 0.0;
+    double spec_verify_ms = 0.0;
 };
 
 struct NcServerMetrics {
@@ -1361,6 +1376,18 @@ struct NcServerMetrics {
     double live_vram_hit = 0.0;
     uint64_t live_draft_acc = 0;
     uint64_t live_draft_off = 0;
+    std::string live_spec_kind = "off";
+    uint64_t live_spec_steps = 0;
+    double live_spec_avg_len = 0.0;
+    double live_draft_tok_s = 0.0;
+    double live_accept_tok_s = 0.0;
+    double live_draft_ms = 0.0;
+    double live_verify_ms = 0.0;
+    uint64_t total_draft_acc = 0;
+    uint64_t total_draft_off = 0;
+    uint64_t total_spec_steps = 0;
+    double total_draft_ms = 0.0;
+    double total_verify_ms = 0.0;
     double live_tier_time = 0.0;
     std::vector<LiveSlotSnap> live_slots;
     double start_epoch_s = now_epoch_s();
@@ -1398,7 +1425,8 @@ inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
                                   const NcHttpServerConfig& scfg,
-                                  const NcSampleFn& sample_fn) {
+                                  const NcSampleFn& sample_fn,
+                                  std::atomic<bool>* stop_flag = nullptr) {
     using namespace http_detail;
     (void)sample_fn;
 #ifdef _WIN32
@@ -1610,7 +1638,20 @@ inline int run_openai_http_server(NcEngine& eng,
             double pp_tok_s_cur = 0.0;
             double tg_ema_tps = 0.0;
             int win_toks = 0;
+            double win_dec_ms = 0.0;
+            double dec_active_ms = 0.0;
             double win_tps = 0.0;
+            uint64_t slot_drafted = 0;
+            uint64_t slot_accepted = 0;
+            uint64_t slot_spec_steps = 0;
+            uint64_t slot_mtp_drafted = 0;
+            double slot_draft_ms = 0.0;
+            double slot_verify_ms = 0.0;
+            double slot_draft_ms_ema = 0.0;
+            double slot_verify_ms_ema = 0.0;
+            double slot_draft_tps_ema = 0.0;
+            double slot_accept_tps_ema = 0.0;
+            std::string slot_spec_kind = "off";
             uint64_t start_lookups = 0, start_hits = 0, start_peer = 0, start_drafted = 0, start_acc = 0;
             std::unique_ptr<NcSpecSession> spec;
         };
@@ -1642,8 +1683,37 @@ inline int run_openai_http_server(NcEngine& eng,
         int win_toks = 0;
         double win_dec_ms = 0.0;
         bool win_had_prefill = false;
+        int prev_wrt_cnt = 0;
         double last_tok_s = 0.0;
         double last_ms_tok = 0.0;
+
+        auto ema_upd = [](double prev, double cur, double alpha) {
+            return (prev > 0.0) ? ((1.0 - alpha) * prev + alpha * cur) : cur;
+        };
+
+        auto record_slot_spec = [&](int s, const char* kind, bool count_for_draft_rate,
+                                    int drafted, int accepted, double draft_ms, double verify_ms) {
+            if (s < 0 || s >= S || !slots[(size_t)s] || drafted <= 0) return;
+            auto& as = *slots[(size_t)s];
+            as.slot_spec_kind = kind;
+            as.slot_drafted += (uint64_t)drafted;
+            as.slot_accepted += (uint64_t)accepted;
+            as.slot_spec_steps += 1;
+            if (draft_ms > 0.0) as.slot_draft_ms += draft_ms;
+            if (verify_ms > 0.0) as.slot_verify_ms += verify_ms;
+            if (count_for_draft_rate && draft_ms > 0.05) {
+                as.slot_mtp_drafted += (uint64_t)drafted;
+                as.slot_draft_ms_ema = ema_upd(as.slot_draft_ms_ema, draft_ms, 0.25);
+                as.slot_draft_tps_ema = ema_upd(as.slot_draft_tps_ema, 1000.0 * (double)drafted / draft_ms, 0.25);
+            }
+            if (verify_ms > 0.05) {
+                as.slot_verify_ms_ema = ema_upd(as.slot_verify_ms_ema, verify_ms, 0.25);
+            }
+            const double tot_ms = draft_ms + verify_ms;
+            if (tot_ms > 0.05) {
+                as.slot_accept_tps_ema = ema_upd(as.slot_accept_tps_ema, 1000.0 * (double)accepted / tot_ms, 0.25);
+            }
+        };
 
         auto finish_slot = [&](int s, bool cancelled, bool failed, const std::string& ferr) {
             auto& as = slots[(size_t)s];
@@ -1654,10 +1724,19 @@ inline int run_openai_http_server(NcEngine& eng,
             const auto& st = eng.stats();
             const uint64_t dl = st.total_expert_lookups - as->start_lookups;
             const uint64_t dh = (st.vram_expert_hits - as->start_hits) + (st.peer_expert_hits - as->start_peer);
-            const uint64_t dd = st.mtp_drafted - as->start_drafted;
-            const uint64_t da = st.mtp_accepted - as->start_acc;
+            // Exact per-slot speculative counts (never cross-contaminates concurrent slots).
+            const uint64_t dd = as->slot_drafted;
+            const uint64_t da = as->slot_accepted;
             const double hit_pct = dl > 0 ? (100.0 * (double)dh / (double)dl) : 0.0;
             const double mtp_pct = dd > 0 ? (100.0 * (double)da / (double)dd) : 0.0;
+            const double req_draft_tps = (as->slot_draft_ms > 0.5 && as->slot_mtp_drafted > 0)
+                ? (1000.0 * (double)as->slot_mtp_drafted / as->slot_draft_ms) : 0.0;
+            const double req_avg_len = as->slot_spec_steps > 0
+                ? (1.0 + (double)da / (double)as->slot_spec_steps) : 0.0;
+            const double req_draft_ms = (as->slot_spec_steps > 0 && as->slot_draft_ms > 0.0)
+                ? (as->slot_draft_ms / (double)as->slot_spec_steps) : 0.0;
+            const double req_verify_ms = (as->slot_spec_steps > 0 && as->slot_verify_ms > 0.0)
+                ? (as->slot_verify_ms / (double)as->slot_spec_steps) : 0.0;
             const double end_ep = NcServerMetrics::now_epoch_s();
             const double tg_ms = as->prefilling ? 0.0 :
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - as->t_tg0).count();
@@ -1708,6 +1787,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 rec.duration_s = (as->pp_ms + tg_ms) / 1000.0;
                 rec.drafts_accepted = da;
                 rec.drafts_offered = dd;
+                rec.spec_kind = as->slot_spec_kind;
+                rec.spec_avg_len = req_avg_len;
+                rec.draft_tok_s = req_draft_tps;
+                rec.draft_ms = req_draft_ms;
+                rec.verify_ms = req_verify_ms;
                 rec.finish = (as->gen_cnt >= job->max_tokens) ? "length" : "stop";
                 metrics.recent.push_back(std::move(rec));
                 if (metrics.recent.size() > 32) metrics.recent.pop_front();
@@ -1731,15 +1815,45 @@ inline int run_openai_http_server(NcEngine& eng,
             const auto now = std::chrono::steady_clock::now();
             std::vector<LiveSlotSnap> slot_snaps;
             slot_snaps.reserve((size_t)S);
+
+            uint64_t agg_drafted = 0, agg_accepted = 0, agg_steps = 0;
+            double agg_draft_tps = 0.0, agg_accept_tps = 0.0;
+            double sum_draft_ms = 0.0, sum_verify_ms = 0.0;
+            int n_draft_ms = 0, n_verify_ms = 0;
+            bool any_mtp = false, any_lookup = false;
+            double sum_slot_tps = 0.0;
+
             for (int i = 0; i < S; ++i) {
                 if (!slots[(size_t)i]) continue;
-                const auto& as = *slots[(size_t)i];
+                auto& as = *slots[(size_t)i];
                 ++act_cnt;
                 if (as.prefilling) {
                     ++pf_cnt;
                     if (pref_s < 0) pref_s = i;
                 } else {
                     ++wrt_cnt;
+                    // Smooth per-slot decode pace strictly over decode time (never collapses during prefill pauses).
+                    if (as.win_toks > 0 && as.win_dec_ms > 0.0) {
+                        const bool seed = (as.win_tps <= 0.0 && as.win_dec_ms >= 250.0);
+                        const bool tick = (as.win_tps > 0.0 && as.win_dec_ms >= 1000.0);
+                        if (seed || tick) {
+                            const double raw_s = 1000.0 * (double)as.win_toks / as.win_dec_ms;
+                            as.win_tps = (as.win_tps > 0.0) ? (0.65 * as.win_tps + 0.35 * raw_s) : raw_s;
+                            as.win_toks = 0;
+                            as.win_dec_ms = 0.0;
+                        }
+                    }
+                    if (as.slot_drafted > 0) {
+                        agg_drafted += as.slot_drafted;
+                        agg_accepted += as.slot_accepted;
+                        agg_steps += as.slot_spec_steps;
+                        if (as.slot_spec_kind == "mtp") any_mtp = true;
+                        else if (as.slot_spec_kind == "lookup") any_lookup = true;
+                        if (as.slot_draft_tps_ema > 0.0) agg_draft_tps += as.slot_draft_tps_ema;
+                        if (as.slot_accept_tps_ema > 0.0) agg_accept_tps += as.slot_accept_tps_ema;
+                        if (as.slot_draft_ms_ema > 0.0) { sum_draft_ms += as.slot_draft_ms_ema; ++n_draft_ms; }
+                        if (as.slot_verify_ms_ema > 0.0) { sum_verify_ms += as.slot_verify_ms_ema; ++n_verify_ms; }
+                    }
                 }
                 if (show_s < 0) {
                     show_s = i;
@@ -1763,35 +1877,65 @@ inline int run_openai_http_server(NcEngine& eng,
                     double avg_pp = (as.pp_ms > 1.0 && as.pp_done > 0) ? (1000.0 * (double)as.pp_done / as.pp_ms) : 0.0;
                     sp.pp_tok_s = (as.pp_tok_s_cur > 0.0) ? as.pp_tok_s_cur : avg_pp;
                 } else {
-                    sp.tok_s = (as.win_tps > 0.0) ? as.win_tps
-                        : ((win_had_prefill && last_tok_s > 0.0) ? (last_tok_s / std::max(1, wrt_cnt)) : as.tg_ema_tps);
+                    double avg_slot_tps = (as.dec_active_ms > 1.0 && as.gen_cnt > 1)
+                        ? (1000.0 * (double)(as.gen_cnt - 1) / as.dec_active_ms) : as.tg_ema_tps;
+                    sp.tok_s = (as.win_tps > 0.0) ? as.win_tps : avg_slot_tps;
+                    sum_slot_tps += sp.tok_s;
+                    sp.spec_kind = as.slot_spec_kind;
+                    sp.spec_drafted = as.slot_drafted;
+                    sp.spec_accepted = as.slot_accepted;
+                    sp.spec_steps = as.slot_spec_steps;
+                    sp.spec_avg_len = as.slot_spec_steps > 0
+                        ? (1.0 + (double)as.slot_accepted / (double)as.slot_spec_steps) : 0.0;
+                    sp.spec_draft_tok_s = as.slot_draft_tps_ema;
+                    sp.spec_accept_tok_s = as.slot_accept_tps_ema;
+                    sp.spec_draft_ms = as.slot_draft_ms_ema;
+                    sp.spec_verify_ms = as.slot_verify_ms_ema;
                 }
                 slot_snaps.push_back(std::move(sp));
             }
-            const double win_el = std::chrono::duration<double>(now - win_t0).count();
-            if ((!win_had_prefill && win_dec_ms >= 200.0) || (win_had_prefill && win_el >= 0.6) || win_el >= 1.0 || (wrt_cnt == 0 && act_cnt == 0)) {
-                double denom_s = win_had_prefill ? std::max(win_el, 1e-6) : std::max(win_dec_ms / 1000.0, 1e-6);
-                if (wrt_cnt > 0 && win_toks > 0) {
-                    last_tok_s = (double)win_toks / denom_s;
-                } else if (wrt_cnt == 0) {
-                    last_tok_s = 0.0;
-                }
-                for (int i = 0; i < S; ++i) {
-                    if (!slots[(size_t)i]) continue;
-                    auto& sa = *slots[(size_t)i];
-                    if (!sa.prefilling && sa.win_toks > 0) {
-                        sa.win_tps = (double)sa.win_toks / denom_s;
-                    } else if (sa.prefilling || wrt_cnt == 0) {
-                        sa.win_tps = 0.0;
-                    }
-                    sa.win_toks = 0;
-                }
+
+            if (wrt_cnt == 0) {
+                last_tok_s = 0.0;
+                last_ms_tok = 0.0;
                 win_toks = 0;
                 win_dec_ms = 0.0;
                 win_had_prefill = (pf_cnt > 0);
                 win_t0 = now;
+                prev_wrt_cnt = 0;
+            } else {
+                if (wrt_cnt != prev_wrt_cnt) {
+                    // Concurrency level changed: restart aggregate window cleanly so we don't blend 1-slot with N-slot.
+                    if (prev_wrt_cnt > 0) {
+                        last_tok_s = 0.0;
+                        last_ms_tok = 0.0;
+                    }
+                    win_toks = 0;
+                    win_dec_ms = 0.0;
+                    win_t0 = now;
+                    prev_wrt_cnt = wrt_cnt;
+                }
+                const double win_el = std::chrono::duration<double>(now - win_t0).count();
+                const bool seed_agg = (last_tok_s <= 0.0 && win_dec_ms >= 250.0 && win_toks > 0);
+                const bool tick_agg = (last_tok_s > 0.0 && win_dec_ms >= 1000.0 && win_toks > 0);
+                if (seed_agg || tick_agg) {
+                    const double raw_agg = 1000.0 * (double)win_toks / std::max(win_dec_ms, 1e-3);
+                    last_tok_s = (last_tok_s > 0.0) ? (0.65 * last_tok_s + 0.35 * raw_agg) : raw_agg;
+                    win_toks = 0;
+                    win_dec_ms = 0.0;
+                    win_had_prefill = (pf_cnt > 0);
+                    win_t0 = now;
+                } else if (win_el >= 2.0 && win_dec_ms == 0.0) {
+                    // Hold steady last_tok_s during exclusive prefill pauses instead of collapsing to 0–1 tok/s.
+                    win_had_prefill = (pf_cnt > 0);
+                    win_t0 = now;
+                }
             }
-            if (wrt_cnt == 0 && act_cnt == 0) last_tok_s = 0.0;
+            const double display_tok_s = (wrt_cnt > 0) ? ((last_tok_s > 0.0) ? last_tok_s : sum_slot_tps) : 0.0;
+            const std::string agg_spec_kind = any_mtp ? "mtp" : (any_lookup ? "lookup" : "off");
+            const double agg_avg_len = agg_steps > 0 ? (1.0 + (double)agg_accepted / (double)agg_steps) : 0.0;
+            const double agg_draft_ms = n_draft_ms > 0 ? (sum_draft_ms / (double)n_draft_ms) : 0.0;
+            const double agg_verify_ms = n_verify_ms > 0 ? (sum_verify_ms / (double)n_verify_ms) : 0.0;
             const auto& lst = eng.stats();
             double hit_now = lst.total_expert_lookups > 0
                 ? (double)(lst.vram_expert_hits + lst.peer_expert_hits) / (double)lst.total_expert_lookups : 0.0;
@@ -1801,11 +1945,25 @@ inline int run_openai_http_server(NcEngine& eng,
                 metrics.active = act_cnt;
                 metrics.writing = wrt_cnt;
                 metrics.live_state = (wrt_cnt > 0) ? "generating" : (pf_cnt > 0 ? "reading" : "idle");
-                metrics.live_tok_s = last_tok_s;
+                metrics.live_tok_s = display_tok_s;
                 metrics.live_ms_tok = (wrt_cnt > 0) ? last_ms_tok : 0.0;
                 metrics.live_vram_hit = hit_now;
-                metrics.live_draft_acc = lst.mtp_accepted;
-                metrics.live_draft_off = lst.mtp_drafted;
+                // Active-window exact sums (not lifetime counters).
+                metrics.live_draft_acc = agg_accepted;
+                metrics.live_draft_off = agg_drafted;
+                metrics.live_spec_kind = agg_spec_kind;
+                metrics.live_spec_steps = agg_steps;
+                metrics.live_spec_avg_len = agg_avg_len;
+                metrics.live_draft_tok_s = agg_draft_tps;
+                metrics.live_accept_tok_s = agg_accept_tps;
+                metrics.live_draft_ms = agg_draft_ms;
+                metrics.live_verify_ms = agg_verify_ms;
+                // Lifetime totals from engine stats.
+                metrics.total_draft_acc = lst.mtp_accepted;
+                metrics.total_draft_off = lst.mtp_drafted;
+                metrics.total_spec_steps = lst.mtp_steps;
+                metrics.total_draft_ms = lst.mtp_draft_ms;
+                metrics.total_verify_ms = lst.mtp_verify_ms;
                 metrics.live_tier_time = NcServerMetrics::now_epoch_s();
                 metrics.live_pf_active = (pf_cnt > 0);
                 if (pref_s >= 0) {
@@ -1837,8 +1995,15 @@ inline int run_openai_http_server(NcEngine& eng,
                 last_hb_tp = now;
                 std::fprintf(stderr,
                     "[nc-http] LIVE active=%d (w=%d r=%d q=%d) tok_s=%.1f step=%.1fms hit=%.1f%% kv=%d/%d (swap=%d)",
-                    act_cnt, wrt_cnt, pf_cnt, q_size, last_tok_s, last_ms_tok, 100.0 * hit_now,
+                    act_cnt, wrt_cnt, pf_cnt, q_size, display_tok_s, last_ms_tok, 100.0 * hit_now,
                     eng.kv_pool_pages_used(), eng.kv_pool_pages_total(), eng.kv_swapped_slots());
+                if (agg_drafted > 0) {
+                    const double spct = 100.0 * (double)agg_accepted / (double)agg_drafted;
+                    std::fprintf(stderr, " %s=%.0f%%(%llu/%llu)@%.0fdt/s(%.2ft/st)",
+                        agg_spec_kind.c_str(), spct,
+                        (unsigned long long)agg_accepted, (unsigned long long)agg_drafted,
+                        agg_draft_tps, agg_avg_len);
+                }
                 for (int i = 0; i < S; ++i) {
                     if (!slots[(size_t)i]) continue;
                     const auto& sa = *slots[(size_t)i];
@@ -1848,10 +2013,15 @@ inline int run_openai_http_server(NcEngine& eng,
                             i, (unsigned long long)sa.job->req_id, sa.reused + sa.pp_done,
                             (int)sa.job->prompt_ids.size(), pct, sa.pp_tok_s_cur);
                     } else {
-                        double stps = (sa.win_tps > 0.0) ? sa.win_tps
-                            : ((win_had_prefill && last_tok_s > 0.0) ? (last_tok_s / std::max(1, wrt_cnt)) : sa.tg_ema_tps);
+                        double avg_s = (sa.dec_active_ms > 1.0 && sa.gen_cnt > 1)
+                            ? (1000.0 * (double)(sa.gen_cnt - 1) / sa.dec_active_ms) : sa.tg_ema_tps;
+                        double stps = (sa.win_tps > 0.0) ? sa.win_tps : avg_s;
                         std::fprintf(stderr, " | s%d(w #%llu):%d@%.1ft/s",
                             i, (unsigned long long)sa.job->req_id, sa.gen_cnt, stps);
+                        if (sa.slot_drafted > 0) {
+                            std::fprintf(stderr, "[%s:%.0f%%]", sa.slot_spec_kind.c_str(),
+                                100.0 * (double)sa.slot_accepted / (double)sa.slot_drafted);
+                        }
                     }
                 }
                 std::fprintf(stderr, "\n");
@@ -1859,7 +2029,15 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         };
 
+        auto last_eprof_flush = std::chrono::steady_clock::now();
         for (;;) {
+            {
+                const auto now_ep = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double>(now_ep - last_eprof_flush).count() >= 300.0) {
+                    last_eprof_flush = now_ep;
+                    eng.flush_expert_profile(false);
+                }
+            }
             // 1. Check cancellations
             for (int i = 0; i < S; ++i) {
                 if (slots[(size_t)i] && slots[(size_t)i]->job->cancel.load(std::memory_order_acquire)) {
@@ -2015,7 +2193,10 @@ inline int run_openai_http_server(NcEngine& eng,
             if (prefill_s < 0 && dec_slots.empty()) {
                 sync_live_metrics(q_left);
                 std::unique_lock<std::mutex> lk(sched_mu);
-                sched_cv.wait(lk, [&]() { return stop_sched.load(std::memory_order_acquire) || !pending_jobs.empty(); });
+                sched_cv.wait_for(lk, std::chrono::seconds(30), [&]() {
+                    return stop_sched.load(std::memory_order_acquire) || !pending_jobs.empty();
+                });
+                if (stop_sched.load(std::memory_order_acquire)) break;
                 continue;
             }
 
@@ -2094,7 +2275,8 @@ inline int run_openai_http_server(NcEngine& eng,
             };
 
             auto commit_decode_step = [&](int s, const int* toks, int n,
-                                          std::chrono::steady_clock::time_point t_step, bool seed_spec) {
+                                          std::chrono::steady_clock::time_point t_step, bool seed_spec,
+                                          double step_ms) {
                 auto& as = *slots[(size_t)s];
                 auto& job = *as.job;
                 bool done_tok = false;
@@ -2118,7 +2300,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 as.last_tok_tp = t_step;
                 if (dt_ms > 0.5 && added > 0) {
                     double inst_tps = 1000.0 * (double)added / dt_ms;
-                    as.tg_ema_tps = (as.tg_ema_tps > 0.0) ? (0.75 * as.tg_ema_tps + 0.25 * inst_tps) : inst_tps;
+                    as.tg_ema_tps = (as.tg_ema_tps > 0.0) ? (0.80 * as.tg_ema_tps + 0.20 * inst_tps) : inst_tps;
+                }
+                if (step_ms > 0.0) {
+                    as.win_dec_ms += step_ms;
+                    as.dec_active_ms += step_ms;
                 }
                 as.win_toks += added;
                 win_toks += added;
@@ -2245,11 +2431,11 @@ inline int run_openai_http_server(NcEngine& eng,
                         const auto t_step = std::chrono::steady_clock::now();
                         const double step_ms = std::chrono::duration<double, std::milli>(t_step - ts0).count();
                         as.img_tok_cursor = next_img_cursor;
-                        last_ms_tok = step_ms;
+                        last_ms_tok = ema_upd(last_ms_tok, step_ms, 0.25);
                         win_dec_ms += step_ms;
                         for (size_t i = 0; i < batch_sids.size(); ++i) {
                             int tok_i = dec_nxts[i];
-                            commit_decode_step(batch_sids[i], &tok_i, 1, t_step, true);
+                            commit_decode_step(batch_sids[i], &tok_i, 1, t_step, true, step_ms);
                         }
                         commit_prefill_progress(prefill_s, take, step_ms, is_final, pf_first_tok, false);
                         if (!more_pf) {
@@ -2389,12 +2575,20 @@ inline int run_openai_http_server(NcEngine& eng,
                     auto& job = *as.job;
                     eng.set_active_slot(s);
                     std::vector<int> step_toks;
+                    NcSpecStepInfo sinfo;
                     std::string serr;
                     if (!as.spec->step(eng, as.next_id, job.max_tokens - as.gen_cnt,
-                                       job.temp, job.top_p, job.min_p, job.top_k, as.rng, step_toks, serr)) {
+                                       job.temp, job.top_p, job.min_p, job.top_k, as.rng, step_toks, serr, &sinfo)) {
                         finish_slot(s, false, true, serr);
                     } else if (!step_toks.empty()) {
-                        commit_decode_step(s, step_toks.data(), (int)step_toks.size(), std::chrono::steady_clock::now(), false);
+                        const auto t_step = std::chrono::steady_clock::now();
+                        const double s_ms = std::chrono::duration<double, std::milli>(t_step - ts0).count();
+                        if (sinfo.used_spec && sinfo.drafted > 0) {
+                            record_slot_spec(s, sinfo.from_lookup ? "lookup" : "mtp",
+                                             !sinfo.from_lookup,
+                                             sinfo.drafted, sinfo.accepted, sinfo.draft_ms, sinfo.verify_ms);
+                        }
+                        commit_decode_step(s, step_toks.data(), (int)step_toks.size(), t_step, false, s_ms);
                     }
                 } else {
                     const int pg_tot = std::max(1, eng.kv_pool_pages_total());
@@ -2416,23 +2610,32 @@ inline int run_openai_http_server(NcEngine& eng,
                             ++bi0;
                         }
                         std::vector<std::vector<int>> nxts;
+                        std::vector<NcBatchMtpSlotStat> bm_stats;
                         std::string berr;
-                        if (!eng.step_batch_slots_mtp(items, opts.mtp_depth, nxts, berr)) {
+                        const auto tb0 = std::chrono::steady_clock::now();
+                        if (!eng.step_batch_slots_mtp(items, opts.mtp_depth, nxts, berr, &bm_stats)) {
                             for (int s : batch_sids) finish_slot(s, false, true, berr);
                         } else {
                             const auto t_step = std::chrono::steady_clock::now();
+                            const double b_ms = std::chrono::duration<double, std::milli>(t_step - tb0).count();
                             for (size_t i = 0; i < batch_sids.size(); ++i) {
+                                if (i < bm_stats.size() && bm_stats[i].used_mtp) {
+                                    record_slot_spec(batch_sids[i], "mtp", true,
+                                                     bm_stats[i].drafted, bm_stats[i].accepted,
+                                                     bm_stats[i].draft_ms, bm_stats[i].verify_ms);
+                                }
                                 const auto& tv = nxts[i];
                                 if (!tv.empty()) {
-                                    commit_decode_step(batch_sids[i], tv.data(), (int)tv.size(), t_step, true);
+                                    commit_decode_step(batch_sids[i], tv.data(), (int)tv.size(), t_step, true, b_ms);
                                 }
                             }
                         }
                     }
                 }
                 const auto ts1 = std::chrono::steady_clock::now();
-                last_ms_tok = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-                win_dec_ms += last_ms_tok;
+                const double step_ms_tot = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                last_ms_tok = ema_upd(last_ms_tok, step_ms_tot, 0.25);
+                win_dec_ms += step_ms_tot;
             }
             if (sched_mode == 2 && burst_decoding && burst_dec_left > 0) --burst_dec_left;
             sync_live_metrics(q_left);
@@ -2591,6 +2794,13 @@ inline int run_openai_http_server(NcEngine& eng,
             std::lock_guard<std::mutex> lk(metrics.mu);
             const double now_s = NcServerMetrics::now_epoch_s();
             const bool show_pf = metrics.live_pf_active || (metrics.live_state == "reading");
+            static const bool batch_mtp_cfg = []() {
+                const char* e = std::getenv("STRATA_NC_BATCH_MTP");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            const bool batch_mtp_on = batch_mtp_cfg && pl.mtp_loaded;
+            const double tot_draft_tps = (metrics.total_draft_ms > 0.5 && metrics.total_draft_off > 0)
+                ? (1000.0 * (double)metrics.total_draft_off / metrics.total_draft_ms) : 0.0;
             oss << "{\"time\":" << now_s
                 << ",\"engine\":{\"model\":\"" << json_escape(model_id)
                 << "\",\"model_label\":\"" << json_escape(model_id)
@@ -2604,6 +2814,9 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
                 << ",\"experts\":" << pl.total_moe_experts
                 << ",\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
+                << ",\"mtp_loaded\":" << (pl.mtp_loaded ? "true" : "false")
+                << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"batch_mtp\":" << (batch_mtp_on ? "true" : "false")
                 << ",\"speculation\":" << spec_json << "}"
                 << ",\"live\":{\"state\":\"" << metrics.live_state
                 << "\",\"active\":" << metrics.active
@@ -2619,6 +2832,15 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"elapsed_s\":" << metrics.live_elapsed_s
                 << ",\"tok_s\":" << ((metrics.live_state == "generating" || metrics.writing > 0) ? std::to_string(metrics.live_tok_s) : std::string("null"))
                 << ",\"prefill_tok_s_mean\":" << ((metrics.live_state != "idle" && metrics.live_prefill_tok_s > 0.0) ? std::to_string(metrics.live_prefill_tok_s) : std::string("null"))
+                << ",\"spec_kind\":\"" << metrics.live_spec_kind << "\""
+                << ",\"spec_drafted\":" << metrics.live_draft_off
+                << ",\"spec_accepted\":" << metrics.live_draft_acc
+                << ",\"spec_steps\":" << metrics.live_spec_steps
+                << ",\"spec_avg_len\":" << metrics.live_spec_avg_len
+                << ",\"draft_tok_s\":" << metrics.live_draft_tok_s
+                << ",\"accept_tok_s\":" << metrics.live_accept_tok_s
+                << ",\"draft_ms\":" << metrics.live_draft_ms
+                << ",\"verify_ms\":" << metrics.live_verify_ms
                 << ",\"slots\":[";
             for (size_t si = 0; si < metrics.live_slots.size(); ++si) {
                 if (si) oss << ',';
@@ -2634,7 +2856,17 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"max_tokens\":" << sl.max_tokens
                     << ",\"tok_s\":" << sl.tok_s
                     << ",\"pp_tok_s\":" << sl.pp_tok_s
-                    << ",\"elapsed_s\":" << sl.elapsed_s << "}";
+                    << ",\"elapsed_s\":" << sl.elapsed_s
+                    << ",\"spec_kind\":\"" << sl.spec_kind << "\""
+                    << ",\"spec_drafted\":" << sl.spec_drafted
+                    << ",\"spec_accepted\":" << sl.spec_accepted
+                    << ",\"spec_steps\":" << sl.spec_steps
+                    << ",\"spec_pct\":" << (sl.spec_drafted > 0 ? std::to_string(100.0 * (double)sl.spec_accepted / (double)sl.spec_drafted) : std::string("null"))
+                    << ",\"spec_avg_len\":" << sl.spec_avg_len
+                    << ",\"spec_draft_tok_s\":" << sl.spec_draft_tok_s
+                    << ",\"spec_accept_tok_s\":" << sl.spec_accept_tok_s
+                    << ",\"spec_draft_ms\":" << sl.spec_draft_ms
+                    << ",\"spec_verify_ms\":" << sl.spec_verify_ms << "}";
             }
             oss << "]}";
             oss << ",\"tiers\":{\"now\":{\"time\":" << (metrics.live_tier_time > 0.0 ? metrics.live_tier_time : now_s)
@@ -2737,7 +2969,13 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"reused\":" << metrics.total_reused_tokens
                 << ",\"output_tokens\":" << metrics.total_output_tokens
                 << ",\"prompt_ms\":" << metrics.total_prompt_ms
-                << ",\"decode_ms\":" << metrics.total_decode_ms;
+                << ",\"decode_ms\":" << metrics.total_decode_ms
+                << ",\"draft_accepted\":" << metrics.total_draft_acc
+                << ",\"draft_offered\":" << metrics.total_draft_off
+                << ",\"spec_steps\":" << metrics.total_spec_steps
+                << ",\"draft_ms\":" << metrics.total_draft_ms
+                << ",\"verify_ms\":" << metrics.total_verify_ms
+                << ",\"draft_tok_s\":" << tot_draft_tps;
             if (metrics.peak_decode_tok_s > 0.0) {
                 oss << ",\"peak_decode\":{\"tok_s\":" << metrics.peak_decode_tok_s
                     << ",\"tokens\":" << metrics.peak_decode_tokens
@@ -2778,6 +3016,11 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"duration_s\":" << it->duration_s
                     << ",\"drafts_accepted\":" << it->drafts_accepted
                     << ",\"drafts_offered\":" << it->drafts_offered
+                    << ",\"spec_kind\":\"" << it->spec_kind << "\""
+                    << ",\"spec_avg_len\":" << it->spec_avg_len
+                    << ",\"draft_tok_s\":" << it->draft_tok_s
+                    << ",\"draft_ms\":" << it->draft_ms
+                    << ",\"verify_ms\":" << it->verify_ms
                     << ",\"finish\":\"" << it->finish << "\"}";
             }
             oss << "]}";
@@ -3428,6 +3671,25 @@ inline int run_openai_http_server(NcEngine& eng,
     };
 
     for (;;) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
+#ifdef _WIN32
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(srv, &rfds);
+        timeval tv{0, 500000};
+        int pr = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (pr <= 0) continue;
+#else
+        struct pollfd pfd{};
+        pfd.fd = srv;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 500);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0 || !(pfd.revents & POLLIN)) continue;
+#endif
         sockaddr_in cli_addr{};
 #ifdef _WIN32
         int cli_len = sizeof(cli_addr);
