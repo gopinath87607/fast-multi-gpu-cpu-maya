@@ -8350,6 +8350,43 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
     const int n_gpus = (int)impl_->gpus.size();
     const bool pb = cfg_.is_gguf;
 
+    // Keep MTP DSA KV cache contiguous for pure-decode batches (e.g. burst-mode fallback while
+    // hold_borrow=true) so concurrent slots immediately resume batch MTP once prefill finishes.
+    std::vector<bool> mtp_kept((size_t)D, false);
+    if (impl_->mtp.loaded && impl_->mtp.gpu_slot >= 0 && !use_borrow && P == 0 && D > 0) {
+        auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+        if (gl.d_mtp_x && gl.d_mtp_concat && gl.d_mtp_res) {
+            std::vector<int> m_toks, m_slots, m_pos, m_phys, m_idx;
+            std::vector<const __nv_bfloat16*> m_prev;
+            for (int t = 0; t < D; ++t) {
+                const int s = h_slots[(size_t)t];
+                const auto& sl = impl_->slots[(size_t)s];
+                if (sl.pos > 0 && sl.mtp_pos == sl.pos - 1 && sl.mtp_pos < opts_.max_ctx) {
+                    const int p = sl.mtp_pos;
+                    const int lp = p >> NC_KV_PAGE_SHIFT;
+                    if (lp >= 0 && lp < (int)sl.pages.size()) {
+                        m_idx.push_back(t);
+                        m_toks.push_back(h_toks[(size_t)t]);
+                        m_slots.push_back(s);
+                        m_pos.push_back(p);
+                        m_phys.push_back(sl.pages[(size_t)lp] * Impl::KV_PAGE_SIZE + (p & NC_KV_PAGE_MASK));
+                        m_prev.push_back(gl.saved_last_h_slot(s, H));
+                    }
+                }
+            }
+            if (!m_idx.empty()) {
+                NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+                impl_->run_mtp_forward_multi(gl, cfg_, m_toks.data(), m_prev.data(),
+                                             m_slots.data(), m_pos.data(), m_phys.data(),
+                                             (int)m_idx.size(), nullptr,
+                                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                // Ensure shared impl_->h_emb_stage DMA and MTP scratch writes finish before main pass.
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                for (int ti : m_idx) mtp_kept[(size_t)ti] = true;
+            }
+        }
+    }
+
     std::vector<const uint16_t*> mixed_emb_ov;
     const uint16_t* const* emb_ov_ptr = nullptr;
     if (P > 0 && prefill_slice->emb_overrides != nullptr) {
@@ -8555,7 +8592,8 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
     if (impl_->mtp.loaded) {
         for (int t = 0; t < D; ++t) {
             auto& sl = impl_->slots[(size_t)h_slots[(size_t)t]];
-            sl.mtp_pos = -1;
+            if (mtp_kept[(size_t)t]) sl.mtp_pos += 1;
+            else sl.mtp_pos = -1;
         }
         if (P > 0) impl_->slots[(size_t)pf_slot].mtp_pos = -1;
     }

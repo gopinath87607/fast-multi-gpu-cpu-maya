@@ -2830,7 +2830,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"generated\":" << metrics.live_generated
                 << ",\"max_tokens\":" << metrics.live_max_tokens
                 << ",\"elapsed_s\":" << metrics.live_elapsed_s
-                << ",\"tok_s\":" << ((metrics.live_state == "generating" || metrics.writing > 0) ? std::to_string(metrics.live_tok_s) : std::string("null"))
+                << ",\"tok_s\":" << (((metrics.live_state == "generating" || metrics.writing > 0) && metrics.live_tok_s > 0.0) ? std::to_string(metrics.live_tok_s) : std::string("null"))
                 << ",\"prefill_tok_s_mean\":" << ((metrics.live_state != "idle" && metrics.live_prefill_tok_s > 0.0) ? std::to_string(metrics.live_prefill_tok_s) : std::string("null"))
                 << ",\"spec_kind\":\"" << metrics.live_spec_kind << "\""
                 << ",\"spec_drafted\":" << metrics.live_draft_off
