@@ -200,6 +200,10 @@ public:
                    std::mt19937_64& rng, std::vector<int>& out_draft_ids,
                    std::vector<NcProbDist>& out_draft_dists, std::string& err);
 
+    // Roll back `sl.mtp_pos` after draft_mtp() when caller discards the MTP drafts (e.g. Suffix Lookup upgrade)
+    // so sl.mtp_pos stays contiguous at sl.pos - 1 instead of poisoning this slot and later KV-prefix turns.
+    void rollback_mtp_draft(int n);
+
     // Verify `draft_ids` (from Suffix Lookup OR MTP) against trunk in ONE batched pass (Vlen = 1 + D <= perm_T),
     // performing 100% lossless greedy or Leviathan stochastic verification and exact GDP/DSA/KV/MTP rollback.
     bool verify_drafts(int last_token, const std::vector<int>& draft_ids,

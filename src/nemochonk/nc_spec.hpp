@@ -173,6 +173,8 @@ public:
         if (use_sfx && lk_k > 0 && buf_[0] == mtp_ids[0]) {
             const auto pk = policy_.choose(last_mtp_t_, lk_k, lk_match);
             if (pk.lookup && pk.t > last_mtp_t_) {
+                // Rewind sl.mtp_pos advanced by draft_mtp() so Lookup verify keeps MTP KV contiguous.
+                eng.rollback_mtp_draft((int)mtp_ids.size());
                 const int d_cnt = std::min(lk_k, pk.t - 1);
                 std::vector<int> drafts(buf_.begin(), buf_.begin() + d_cnt);
                 return commit_verify(drafts, nullptr, true, 0.0, d_ms);

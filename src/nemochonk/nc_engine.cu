@@ -8973,6 +8973,17 @@ bool NcEngine::draft_mtp(int last_token, int depth, float temp, float top_p, flo
     return true;
 }
 
+void NcEngine::rollback_mtp_draft(int n) {
+    if (!impl_ || !impl_->mtp.loaded || n <= 0) return;
+    if (cur_slot_ < 0 || cur_slot_ >= impl_->num_slots) return;
+    auto& sl = impl_->slots[(size_t)cur_slot_];
+    const int target = (sl.pos > 0) ? (sl.pos - 1) : 0;
+    if (sl.mtp_pos == target + n) {
+        sl.mtp_pos = target;
+        impl_->mtp.pos = target;
+    }
+}
+
 bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
                              const std::vector<NcProbDist>* draft_dists,
                              float temp, float top_p, float min_p, int top_k,
@@ -8984,6 +8995,8 @@ bool NcEngine::verify_drafts(int last_token, const std::vector<int>& draft_ids,
     const int D = (int)draft_ids.size();
     const int Vlen = 1 + D;
     if (D <= 0 || Vlen > impl_->perm_T || D > impl_->spec_verify_limit || sl.pos + Vlen > opts_.max_ctx) {
+        const bool from_mtp_fb = (draft_dists != nullptr && (!draft_dists->empty() || (temp <= 0.0f && impl_->mtp.loaded)));
+        if (from_mtp_fb) rollback_mtp_draft(D);
         return step_plain_token(last_token, temp, top_p, min_p, top_k, rng, out_bonus_tok, err);
     }
 
