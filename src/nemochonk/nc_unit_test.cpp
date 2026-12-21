@@ -3377,6 +3377,183 @@ static bool test_opt_kernels_and_cost_split() {
                     hok ? "PASS" : "FAIL", c1, c4);
         if (!hok) ok = false;
     }
+    // 5) rollback_mtp_draft state invariants (normal, double-rollback guard, slot isolation, pos=0 boundary)
+    {
+        std::string rerr;
+        bool rok = NcEngine::self_test_rollback_mtp_draft(rerr);
+        std::printf("[%s] rollback_mtp_draft state invariants%s%s\n",
+                    rok ? "PASS" : "FAIL", rok ? "" : ": ", rok ? "" : rerr.c_str());
+        if (!rok) ok = false;
+    }
+    // 6) Fused T=1 W2, grouped_sm<2>/<4>, and TC m128 (counts 64, 80, 128, 150) parity checks
+    {
+        const int L = 768, I = 4096;
+        std::mt19937 krng(202612);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::uniform_int_distribution<int> ub(0, 255), us(121, 130);
+        const int n_exps = 4;
+        const int counts[4] = {64, 80, 128, 150};
+        const int total_tasks = 64 + 80 + 128 + 150; // 422
+        const int T = 160;
+
+        std::vector<uint8_t*> dw1p(n_exps), dw1s(n_exps), dw2p(n_exps), dw2s(n_exps);
+        for (int e = 0; e < n_exps; ++e) {
+            std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * (L / 32));
+            std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * (I / 32));
+            for (auto& v : w1p) v = (uint8_t)ub(krng);
+            for (auto& v : w1s) v = (uint8_t)us(krng);
+            for (auto& v : w2p) v = (uint8_t)ub(krng);
+            for (auto& v : w2s) v = (uint8_t)us(krng);
+            cudaMalloc(&dw1p[e], w1p.size()); cudaMemcpy(dw1p[e], w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw1s[e], w1s.size()); cudaMemcpy(dw1s[e], w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw2p[e], w2p.size()); cudaMemcpy(dw2p[e], w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw2s[e], w2s.size()); cudaMemcpy(dw2s[e], w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+        }
+        std::vector<uint16_t> h_lat((size_t)T * L);
+        for (auto& x : h_lat) x = f32_to_bf16(nd(krng));
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr, *d_deq = nullptr;
+        float *d_out_a = nullptr, *d_out_b = nullptr, *d_wt = nullptr;
+        int32_t* d_tok = nullptr;
+        const size_t deq_elems = 4096; // enough for GpuTcExpertDesc tiles
+        cudaMalloc(&d_lat, (size_t)T * L * 2);
+        cudaMalloc(&d_inter, (size_t)total_tasks * I * 2);
+        cudaMalloc(&d_deq, deq_elems * 2);
+        cudaMalloc(&d_out_a, (size_t)T * L * 4);
+        cudaMalloc(&d_out_b, (size_t)T * L * 4);
+        cudaMalloc(&d_tok, (size_t)total_tasks * 4);
+        cudaMalloc(&d_wt, (size_t)total_tasks * 4);
+        cudaMemcpy(d_lat, h_lat.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
+
+        auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += (double)a[i] * b[i];
+                na += (double)a[i] * a[i];
+                nb += (double)b[i] * b[i];
+            }
+            return (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+        };
+
+        // 6a) Fused T=1 W2 vs batched W2 (n_tasks = 1, 5, 10)
+        {
+            const uint8_t **dp_w1, **dp_s1, **dp_w2, **dp_s2;
+            cudaMalloc(&dp_w1, 10 * sizeof(void*)); cudaMalloc(&dp_s1, 10 * sizeof(void*));
+            cudaMalloc(&dp_w2, 10 * sizeof(void*)); cudaMalloc(&dp_s2, 10 * sizeof(void*));
+            double min_cos = 1.0;
+            for (int nt : {1, 5, 10}) {
+                std::vector<const uint8_t*> hw1(nt), hs1(nt), hw2(nt), hs2(nt);
+                std::vector<int32_t> ht(nt, 0);
+                std::vector<float> hw(nt);
+                for (int i = 0; i < nt; ++i) {
+                    int e = i % n_exps;
+                    hw1[i] = dw1p[e]; hs1[i] = dw1s[e];
+                    hw2[i] = dw2p[e]; hs2[i] = dw2s[e];
+                    hw[i] = 0.1f + 0.07f * (float)i;
+                }
+                cudaMemcpy(dp_w1, hw1.data(), (size_t)nt * sizeof(void*), cudaMemcpyHostToDevice);
+                cudaMemcpy(dp_s1, hs1.data(), (size_t)nt * sizeof(void*), cudaMemcpyHostToDevice);
+                cudaMemcpy(dp_w2, hw2.data(), (size_t)nt * sizeof(void*), cudaMemcpyHostToDevice);
+                cudaMemcpy(dp_s2, hs2.data(), (size_t)nt * sizeof(void*), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok, ht.data(), (size_t)nt * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_wt, hw.data(), (size_t)nt * 4, cudaMemcpyHostToDevice);
+                cudaMemset(d_out_a, 0, (size_t)L * 4);
+                cudaMemset(d_out_b, 0, (size_t)L * 4);
+                nc_mxfp4_experts_gpu_batched(d_lat, dp_w1, dp_s1, dp_w2, dp_s2, d_tok, d_wt,
+                                             d_inter, d_out_a, nt, L, I, 16.0f, 0, false, 0);
+                nc_mxfp4_experts_gpu_batched(d_lat, dp_w1, dp_s1, dp_w2, dp_s2, d_tok, d_wt,
+                                             d_inter, d_out_b, nt, L, I, 16.0f, 0, true, 1);
+                cudaDeviceSynchronize();
+                std::vector<float> oa(L), ob(L);
+                cudaMemcpy(oa.data(), d_out_a, (size_t)L * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(ob.data(), d_out_b, (size_t)L * 4, cudaMemcpyDeviceToHost);
+                min_cos = std::min(min_cos, cos_sim(oa, ob));
+            }
+            cudaFree(dp_w1); cudaFree(dp_s1); cudaFree(dp_w2); cudaFree(dp_s2);
+            bool wok = (min_cos > 0.99999);
+            std::printf("[%s] Fused T=1 W2 weighted sum (n_tasks=1,5,10): min_cos=%.8f\n",
+                        wok ? "PASS" : "FAIL", min_cos);
+            if (!wok) ok = false;
+        }
+
+        // 6b) Specialized grouped_sm<2> and grouped_sm<4> vs <8>
+        {
+            double min_cos = 1.0;
+            for (int mg : {2, 4}) {
+                std::vector<GpuExpertGroup> grps;
+                std::vector<int32_t> ht;
+                std::vector<float> hw;
+                int off = 0;
+                for (int e = 0; e < n_exps; ++e) {
+                    int c = (mg == 2) ? (1 + (e & 1)) : (1 + (e % 4));
+                    grps.push_back({dw1p[e], dw1s[e], dw2p[e], dw2s[e], off, c});
+                    for (int j = 0; j < c; ++j) { ht.push_back((off + j) % T); hw.push_back(0.2f + 0.05f * (float)j); }
+                    off += c;
+                }
+                GpuExpertGroup* dg = nullptr;
+                cudaMalloc(&dg, grps.size() * sizeof(GpuExpertGroup));
+                cudaMemcpy(dg, grps.data(), grps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tok, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_wt, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemset(d_out_a, 0, (size_t)T * L * 4);
+                cudaMemset(d_out_b, 0, (size_t)T * L * 4);
+                nc_mxfp4_experts_gpu_grouped(d_lat, dg, (int)grps.size(), d_tok, d_wt, d_inter, d_out_a, L, I, 16.0f, 0, 8, 0);
+                nc_mxfp4_experts_gpu_grouped(d_lat, dg, (int)grps.size(), d_tok, d_wt, d_inter, d_out_b, L, I, 16.0f, 0, mg, 1);
+                cudaDeviceSynchronize();
+                std::vector<float> oa((size_t)T * L), ob((size_t)T * L);
+                cudaMemcpy(oa.data(), d_out_a, oa.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(ob.data(), d_out_b, ob.size() * 4, cudaMemcpyDeviceToHost);
+                min_cos = std::min(min_cos, cos_sim(oa, ob));
+                cudaFree(dg);
+            }
+            bool gok = (min_cos > 0.99999);
+            std::printf("[%s] Grouped smem opt (<2>,<4> vs <8>): min_cos=%.8f\n",
+                        gok ? "PASS" : "FAIL", min_cos);
+            if (!gok) ok = false;
+        }
+
+        // 6c) TC m128 (tc_mode=2) vs TC db (tc_mode=1) for counts {64, 80, 128, 150}
+        {
+            std::vector<GpuTcExpertDesc> descs(n_exps);
+            std::vector<int32_t> ht(total_tasks);
+            std::vector<float> hw(total_tasks);
+            int off = 0;
+            for (int e = 0; e < n_exps; ++e) {
+                descs[e] = {dw1p[e], dw1s[e], dw2p[e], dw2s[e], off, counts[e]};
+                for (int m = 0; m < counts[e]; ++m) {
+                    ht[off + m] = (off + m) % T;
+                    hw[off + m] = 0.15f + 0.01f * (float)(m % 17);
+                }
+                off += counts[e];
+            }
+            cudaMemcpy(d_tok, ht.data(), (size_t)total_tasks * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wt, hw.data(), (size_t)total_tasks * 4, cudaMemcpyHostToDevice);
+            cudaMemset(d_out_a, 0, (size_t)T * L * 4);
+            cudaMemset(d_out_b, 0, (size_t)T * L * 4);
+            nc_mxfp4_experts_gpu_tc(nullptr, d_lat, descs.data(), n_exps, d_tok, d_wt, total_tasks,
+                                    nullptr, d_inter, d_deq, deq_elems,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    d_out_a, L, I, 16.0f, 0, 1);
+            nc_mxfp4_experts_gpu_tc(nullptr, d_lat, descs.data(), n_exps, d_tok, d_wt, total_tasks,
+                                    nullptr, d_inter, d_deq, deq_elems,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    d_out_b, L, I, 16.0f, 0, 2);
+            cudaDeviceSynchronize();
+            std::vector<float> oa((size_t)T * L), ob((size_t)T * L);
+            cudaMemcpy(oa.data(), d_out_a, oa.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ob.data(), d_out_b, ob.size() * 4, cudaMemcpyDeviceToHost);
+            double c_tc = cos_sim(oa, ob);
+            bool tok = (c_tc > 0.99999);
+            std::printf("[%s] TC m128 + red.global.add (counts=64,80,128,150 vs tc_db): cos=%.8f\n",
+                        tok ? "PASS" : "FAIL", c_tc);
+            if (!tok) ok = false;
+        }
+
+        for (int e = 0; e < n_exps; ++e) { cudaFree(dw1p[e]); cudaFree(dw1s[e]); cudaFree(dw2p[e]); cudaFree(dw2s[e]); }
+        cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_deq);
+        cudaFree(d_out_a); cudaFree(d_out_b); cudaFree(d_tok); cudaFree(d_wt);
+    }
     return ok;
 }
 

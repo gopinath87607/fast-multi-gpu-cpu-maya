@@ -187,15 +187,24 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
 > - **RTX 5060 (`nv-smi 2`, 145W TDP):** `100W` peak (`69.0%` TDP), `84.0W` prefill avg, `100%` peak SM
 > - **RTX 3060 (`nv-smi 3`, 145W TDP):** `144W` peak (**99.3%** TDP), `138.5W` prefill avg (**95.5%**), `100%` peak SM
 
-Recommended launch command (with integrated Strata Web UI + live NVML Monitor + Vision + Lossless Suffix + KV Prefix Reuse on `:8080`):
+Recommended launch command (with integrated FastMaya Web UI + live NVML Monitor + Vision + Lossless Batch-MTP + Suffix + KV Prefix Reuse on `:8080`, matching `nemochonk-nano-1m.json`; historical table rows above explicitly note `--mtp 0` where measured without MTP):
 
 ```sh
+# Via serve/server.py + checked-in config (STRATA_NC_BATCH_MTP=1, --mtp 1 --mtp-depth 2, burst scheduler):
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/project-maya/.venv/bin/python" \
+  "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
+  --engine nemochonk \
+  --config "/path/to/fast-multi-gpu-cpu-maya/nemochonk-nano-1m.json" \
+  --port 8080 --open
+
+# Or direct binary (use --mtp 0 to omit the MTP layer and keep Suffix-only):
+cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_BATCH_MTP=1 exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
   --model "/path/to/NemoChonk-Nano-95B-A7B-Preview" \
   --gpu-ids 0,1,2,3 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
   --promote 4 --eprof 1 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
-  --mtp 0 --spec auto --lookup-max-t 12 --vision 1 \
+  --mtp 1 --mtp-depth 2 --spec auto --lookup-max-t 12 --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```

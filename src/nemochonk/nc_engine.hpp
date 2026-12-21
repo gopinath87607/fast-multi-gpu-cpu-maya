@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -276,6 +277,12 @@ public:
                           std::vector<int>& out_decode_next_tokens,
                           int* out_prefill_next_token,
                           std::string& err);
+
+    // Optional external stop flag polled between prefill chunks during shutdown.
+    void set_stop_flag(const std::atomic<bool>* stop_flag);
+
+    // Pure unit-test entry point exercising rollback_mtp_draft() state invariants.
+    static bool self_test_rollback_mtp_draft(std::string& err);
 
 private:
     struct Impl;

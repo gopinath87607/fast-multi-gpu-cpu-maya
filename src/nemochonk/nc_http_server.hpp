@@ -1612,6 +1612,10 @@ inline int run_openai_http_server(NcEngine& eng,
     const std::string server_api_key = (api_key_env && api_key_env[0] != '\0') ? std::string(api_key_env) : std::string();
     std::mutex active_jobs_mu;
     std::unordered_map<std::string, std::weak_ptr<HttpGenJob>> active_jobs;
+    std::mutex active_socks_mu;
+    std::unordered_map<uint64_t, nc_sock_t> active_socks;
+    std::condition_variable active_conns_cv;
+    std::atomic<uint64_t> next_conn_id{1};
     std::atomic<int> active_conns{0};
     static constexpr int kMaxConcurrentConns = 64;
 
@@ -1619,6 +1623,8 @@ inline int run_openai_http_server(NcEngine& eng,
     std::condition_variable sched_cv;
     std::deque<std::shared_ptr<HttpGenJob>> pending_jobs;
     std::atomic<bool> stop_sched{false};
+
+    eng.set_stop_flag(stop_flag);
 
     std::thread sched_thread([&]() {
         const int S = eng.max_slots();
@@ -2662,6 +2668,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
     });
     struct SchedGuard {
+        NcEngine& eng_ref;
         std::atomic<bool>& st;
         std::condition_variable& cv;
         std::thread& th;
@@ -2669,29 +2676,48 @@ inline int run_openai_http_server(NcEngine& eng,
             st.store(true, std::memory_order_release);
             cv.notify_all();
             if (th.joinable()) th.join();
+            eng_ref.set_stop_flag(nullptr);
         }
-    } sched_guard{stop_sched, sched_cv, sched_thread};
+    } sched_guard{eng, stop_sched, sched_cv, sched_thread};
 
-    auto handle_client = [&](nc_sock_t cli) {
+    auto handle_client = [&](nc_sock_t cli, uint64_t conn_id) {
+        bool cli_closed = false;
+        auto close_cli_once = [&]() {
+            if (cli_closed) return;
+            cli_closed = true;
+            std::lock_guard<std::mutex> lk(active_socks_mu);
+            active_socks.erase(conn_id);
+            nc_close_sock(cli);
+        };
         struct ConnGuard {
             std::atomic<int>& cnt;
-            ~ConnGuard() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
-        } conn_guard{active_conns};
+            std::mutex& mu;
+            std::condition_variable& cv;
+            std::function<void()> close_fn;
+            ~ConnGuard() {
+                close_fn();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cnt.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                cv.notify_all();
+            }
+        } conn_guard{active_conns, active_socks_mu, active_conns_cv, close_cli_once};
         apply_socket_timeouts(cli, 30);
         HttpRequest req;
         HttpReadResult rr = read_http_request(cli, req);
         if (rr == HttpReadResult::PayloadTooLarge) {
             send_json_response(cli, 413, "Payload Too Large", "{\"error\":{\"message\":\"Request body exceeds 64 MiB limit\",\"type\":\"invalid_request_error\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (rr == HttpReadResult::HeaderTooLarge) {
             send_json_response(cli, 431, "Request Header Fields Too Large", "{\"error\":{\"message\":\"Request headers exceed 64 KiB limit\",\"type\":\"invalid_request_error\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (rr != HttpReadResult::Ok) {
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -2703,7 +2729,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -2722,7 +2748,7 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             if (got != server_api_key) {
                 send_json_response(cli, 401, "Unauthorized", "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"invalid_request_error\"}}");
-                nc_close_sock(cli);
+                close_cli_once();
                 return;
             }
         }
@@ -2739,7 +2765,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     "or connect an OpenAI client to <code>/v1</code>.</p></body></html>";
                 send_bytes_response(cli, 200, "OK", "text/html; charset=utf-8", fallback);
             }
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -2754,7 +2780,7 @@ inline int run_openai_http_server(NcEngine& eng,
             } else {
                 send_json_response(cli, 404, "Not Found", "{\"error\":\"Not found\"}");
             }
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -2790,7 +2816,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"top_k\":" << scfg.default_top_k
                 << ",\"min_p\":" << scfg.default_min_p << "}}";
             send_json_response(cli, 200, "OK", oss.str());
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -3045,18 +3071,18 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             oss << "]}";
             send_json_response(cli, 200, "OK", oss.str());
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
         if (req.method == "GET" && req.path == "/mcp") {
             send_json_response(cli, 200, "OK", "{\"servers\":[],\"tools\":0}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/settings") {
             send_json_response(cli, 200, "OK", "{\"shared\":false,\"defaults\":null}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/api/context") {
@@ -3065,27 +3091,27 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"editable\":false,\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
                 << ",\"vram_gb\":" << total_expert_vram_gb << "}";
             send_json_response(cli, 200, "OK", oss.str());
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/api/port") {
             send_json_response(cli, 200, "OK", "{\"port\":" + std::to_string(scfg.port) + ",\"editable\":false}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/api/update") {
             send_json_response(cli, 200, "OK", "{\"available\":false,\"state\":null}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/api/turbo") {
             send_json_response(cli, 200, "OK", "{\"enabled\":false,\"supported\":false}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "GET" && req.path == "/api/thinking-budget") {
             send_json_response(cli, 200, "OK", "{\"budget\":null,\"supported\":false,\"saved\":null}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "POST" && req.path == "/api/tokens") {
@@ -3126,7 +3152,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             send_json_response(cli, 200, "OK", "{\"tokens\":" + std::to_string(cnt) + "}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         if (req.method == "POST" && req.path == "/v1/strata/cancel") {
@@ -3152,7 +3178,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             send_json_response(cli, 200, "OK", std::string("{\"ok\":true,\"cancelled\":") + (cancelled ? "true}" : "false}"));
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -3163,7 +3189,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str());
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -3172,13 +3198,13 @@ inline int run_openai_http_server(NcEngine& eng,
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
             send_json_response(cli, 200, "OK", oss.str());
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -3186,14 +3212,14 @@ inline int run_openai_http_server(NcEngine& eng,
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
         const JVal* jmsgs = jreq.get("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
 
@@ -3212,7 +3238,7 @@ inline int run_openai_http_server(NcEngine& eng,
                                                         img_cache, m, req_img_urls, part_err)) {
                     send_json_response(cli, 400, "Bad Request",
                                        "{\"error\":{\"message\":\"" + json_escape(part_err) + "\",\"type\":\"invalid_request_error\"}}");
-                    nc_close_sock(cli);
+                    close_cli_once();
                     return;
                 }
                 if (req_img_urls.size() > prev_urls) {
@@ -3254,13 +3280,13 @@ inline int run_openai_http_server(NcEngine& eng,
             } else {
                 send_json_response(cli, 400, "Bad Request",
                                    "{\"error\":{\"message\":\"ablate must be a boolean\",\"type\":\"invalid_request_error\"}}");
-                nc_close_sock(cli);
+                close_cli_once();
                 return;
             }
             if (req_ablate && !eng.ablate_active()) {
                 send_json_response(cli, 400, "Bad Request",
                                    "{\"error\":{\"message\":\"ablate: this model has no refusal direction loaded\",\"type\":\"invalid_request_error\"}}");
-                nc_close_sock(cli);
+                close_cli_once();
                 return;
             }
         }
@@ -3288,7 +3314,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request",
                                "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
-            nc_close_sock(cli);
+            close_cli_once();
             return;
         }
         int room = opts.max_ctx - (int)prompt_ids.size();
@@ -3309,7 +3335,7 @@ inline int run_openai_http_server(NcEngine& eng,
             if (!NcVisionEncoder::preprocess_image(ri.url, eng.config(), vimg, img_err)) {
                 send_json_response(cli, 400, "Bad Request",
                                    "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}");
-                nc_close_sock(cli);
+                close_cli_once();
                 return;
             }
             pre_imgs.emplace(ri.url, std::move(vimg));
@@ -3348,9 +3374,20 @@ inline int run_openai_http_server(NcEngine& eng,
             ~ActiveJobGuard() { std::lock_guard<std::mutex> lk(mu); map.erase(id); }
         } aj_guard{active_jobs_mu, active_jobs, job->comp_id};
 
+        bool shutting_down = false;
         {
             std::lock_guard<std::mutex> lk(sched_mu);
-            pending_jobs.push_back(job);
+            if (stop_sched.load(std::memory_order_acquire)) {
+                shutting_down = true;
+            } else {
+                pending_jobs.push_back(job);
+            }
+        }
+        if (shutting_down) {
+            send_json_response(cli, 503, "Service Unavailable",
+                               "{\"error\":{\"message\":\"Server is shutting down\",\"type\":\"server_error\"}}");
+            close_cli_once();
+            return;
         }
         sched_cv.notify_one();
 
@@ -3534,11 +3571,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!sse_started) {
                     send_json_response(cli, 500, "Internal Server Error",
                                        "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}");
-                    nc_close_sock(cli);
+                    close_cli_once();
                     return;
                 } else {
                     send_str(cli, "data: {\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
-                    nc_close_sock(cli);
+                    close_cli_once();
                     return;
                 }
             }
@@ -3687,7 +3724,7 @@ inline int run_openai_http_server(NcEngine& eng,
             (unsigned long long)job->req_id, stream ? "SSE" : "JSON",
             rem, pp_n, reused, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
-        nc_close_sock(cli);
+        close_cli_once();
     };
 
     for (;;) {
@@ -3728,18 +3765,33 @@ inline int run_openai_http_server(NcEngine& eng,
             nc_close_sock(cli);
             continue;
         }
-        std::thread(handle_client, cli).detach();
+        const uint64_t conn_id = next_conn_id.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(active_socks_mu);
+            active_socks[conn_id] = cli;
+        }
+        std::thread(handle_client, cli, conn_id).detach();
     }
 
     nc_close_sock(srv);
     stop_sched.store(true, std::memory_order_release);
     sched_cv.notify_all();
     if (sched_thread.joinable()) sched_thread.join();
-    // Wait briefly for detached HTTP client threads to unwind before destroying server stack locals.
-    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (active_conns.load(std::memory_order_acquire) > 0 &&
-           std::chrono::steady_clock::now() < drain_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    eng.set_stop_flag(nullptr);
+    // Unblock any detached HTTP handlers stalled in recv()/send() and wait cleanly until all exit.
+    {
+        std::lock_guard<std::mutex> lk(active_socks_mu);
+        for (const auto& kv : active_socks) {
+#ifdef _WIN32
+            ::shutdown(kv.second, SD_BOTH);
+#else
+            ::shutdown(kv.second, SHUT_RDWR);
+#endif
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lk(active_socks_mu);
+        active_conns_cv.wait(lk, [&]() { return active_conns.load(std::memory_order_acquire) == 0; });
     }
 #ifdef _WIN32
     WSACleanup();

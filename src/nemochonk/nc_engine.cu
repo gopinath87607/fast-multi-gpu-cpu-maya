@@ -1150,6 +1150,7 @@ struct NcEngine::Impl {
     int  gdp_hist_slots = 1;
     std::atomic<int> decode_promos_this_step{0};
     bool borrow_enabled = false;
+    const std::atomic<bool>* stop_flag = nullptr;
     std::string eprof_path;
     std::vector<std::vector<uint64_t>> eprof_loaded_hits;
     bool eprof_loaded_from_disk = false;
@@ -4025,12 +4026,15 @@ struct NcEngine::Impl {
             int grp_tok0 = 0;
             int grp_off = 0;
             int grp_cnt = 0;
+            int max_grp_cnt = 0;
             std::vector<int> exp_ids;
         };
         int  n_gpu_tasks = 0;
         int  n_gpu_groups = 0;
+        int  max_gpu_group_cnt = 0;
         int  n_peer_tasks = 0;
         int  n_peer_groups = 0;
+        int  max_peer_group_cnt = 0;
         int  pkt_slot = -1;
         int  peer_pkt_slot = -1;
         int  peer_out_slot = -1;
@@ -4053,6 +4057,7 @@ struct NcEngine::Impl {
         int  vram_grp_tok0 = 0;
         int  vram_grp_off = 0;
         int  vram_grp_cnt = 0;
+        int  vram_max_grp_cnt = 0;
         std::vector<StreamBatchPlan> stream_batches;
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<int> promote_candidates;
@@ -4347,8 +4352,8 @@ struct NcEngine::Impl {
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
             const size_t max_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            int tok_off = 0, grp_cnt = 0, ptr_off = 0;
-            int p_tok_off = 0, p_grp_cnt = 0;
+            int tok_off = 0, grp_cnt = 0, ptr_off = 0, max_grp_c = 0;
+            int p_tok_off = 0, p_grp_cnt = 0, p_max_grp_c = 0;
 
             if (plan.use_tc_prefill) {
                 constexpr int TC_THRESH = 8;
@@ -4382,6 +4387,7 @@ struct NcEngine::Impl {
                 plan.vram_grp_off = grp_cnt;
                 plan.vram_grp_tok0 = tok_off;
                 int vgrp_local = 0;
+                int vgrp_max_c = 0;
                 for (int e = 0; e < E; ++e) {
                     const auto& gb = g.gpu_buckets[(size_t)e];
                     if (!gb.empty() && (int)gb.size() < TC_THRESH) {
@@ -4396,6 +4402,8 @@ struct NcEngine::Impl {
                             grp.tok_offset = vgrp_local;
                             grp.count      = c;
                             g.h_groups[grp_cnt++] = grp;
+                            if (c > vgrp_max_c) vgrp_max_c = c;
+                            if (c > max_grp_c) max_grp_c = c;
                             for (int j = 0; j < c; ++j) {
                                 g.h_task_tok[tok_off + j] = gb[i + j].first;
                                 g.h_task_wt[tok_off + j]  = gb[i + j].second;
@@ -4406,6 +4414,7 @@ struct NcEngine::Impl {
                     }
                 }
                 plan.vram_grp_cnt = grp_cnt - plan.vram_grp_off;
+                plan.vram_max_grp_cnt = vgrp_max_c;
 
                 if (peer.active()) {
                     for (int e = 0; e < E; ++e) {
@@ -4422,6 +4431,7 @@ struct NcEngine::Impl {
                                 grp.tok_offset = p_tok_off;
                                 grp.count      = c;
                                 peer.h_groups[p_grp_cnt++] = grp;
+                                if (c > p_max_grp_c) p_max_grp_c = c;
                                 for (int j = 0; j < c; ++j) {
                                     peer.h_task_tok[p_tok_off + j] = pb[i + j].first;
                                     peer.h_task_wt[p_tok_off + j]  = pb[i + j].second;
@@ -4567,6 +4577,7 @@ struct NcEngine::Impl {
                             sb.grp_off = grp_cnt;
                             sb.grp_tok0 = tok_off;
                             int sb_grp_local = 0;
+                            int sb_max_c = 0;
                             for (size_t j = 0; j < sb.exp_ids.size(); ++j) {
                                 int e = sb.exp_ids[j];
                                 const auto& cb = g.cpu_buckets[(size_t)e];
@@ -4584,6 +4595,8 @@ struct NcEngine::Impl {
                                         grp.tok_offset = sb_grp_local;
                                         grp.count = c;
                                         g.h_groups[grp_cnt++] = grp;
+                                        if (c > sb_max_c) sb_max_c = c;
+                                        if (c > max_grp_c) max_grp_c = c;
                                         for (int m_i = 0; m_i < c; ++m_i) {
                                             g.h_task_tok[tok_off + m_i] = cb[i + (size_t)m_i].first;
                                             g.h_task_wt[tok_off + m_i]  = cb[i + (size_t)m_i].second;
@@ -4594,6 +4607,7 @@ struct NcEngine::Impl {
                                 }
                             }
                             sb.grp_cnt = grp_cnt - sb.grp_off;
+                            sb.max_grp_cnt = sb_max_c;
                             plan.stream_batches.push_back(std::move(sb));
                         }
                     }
@@ -4613,6 +4627,7 @@ struct NcEngine::Impl {
                             grp.tok_offset = tok_off;
                             grp.count      = c;
                             g.h_groups[grp_cnt++] = grp;
+                            if (c > max_grp_c) max_grp_c = c;
                             for (int j = 0; j < c; ++j) {
                                 g.h_task_tok[tok_off + j] = gb[i + j].first;
                                 g.h_task_wt[tok_off + j]  = gb[i + j].second;
@@ -4634,6 +4649,7 @@ struct NcEngine::Impl {
                                 grp.tok_offset = p_tok_off;
                                 grp.count      = c;
                                 peer.h_groups[p_grp_cnt++] = grp;
+                                if (c > p_max_grp_c) p_max_grp_c = c;
                                 for (int j = 0; j < c; ++j) {
                                     peer.h_task_tok[p_tok_off + j] = pb[i + j].first;
                                     peer.h_task_wt[p_tok_off + j]  = pb[i + j].second;
@@ -4666,8 +4682,10 @@ struct NcEngine::Impl {
             }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
+            plan.max_gpu_group_cnt = (max_grp_c > 0) ? max_grp_c : 8;
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
+            plan.max_peer_group_cnt = (p_max_grp_c > 0) ? p_max_grp_c : 8;
             if (grp_cnt > 0) {
                 cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
             }
@@ -4764,7 +4782,8 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                        plan.max_peer_group_cnt);
                 }
             }
             if (peer_direct_signal) {
@@ -4902,7 +4921,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_groups + sb.grp_off, sb.grp_cnt,
                         g.d_task_tok + sb.grp_tok0, g.d_task_wt + sb.grp_tok0, g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                        L, I, cfg.clamp_scale, g.stream, sb.max_grp_cnt > 0 ? sb.max_grp_cnt : 8);
                 }
                 if (d2d_promoted < d2d_max_promo) {
                     const size_t ebytes = m.eb.total();
@@ -4953,7 +4972,7 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, g.d_groups + plan.vram_grp_off, plan.vram_grp_cnt,
                     g.d_task_tok + plan.vram_grp_tok0, g.d_task_wt + plan.vram_grp_tok0, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream);
+                    L, I, cfg.clamp_scale, g.stream, plan.vram_max_grp_cnt > 0 ? plan.vram_max_grp_cnt : 8);
             }
             if (prof_detail) {
                 cudaStreamSynchronize(g.stream);
@@ -5015,7 +5034,7 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, (T == 1));
         } else {
             if (prof_enabled && T > 1) {
                 cudaStreamSynchronize(g.stream);
@@ -5023,7 +5042,7 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, g.d_groups, plan.n_gpu_groups,
                     g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream);
+                    L, I, cfg.clamp_scale, g.stream, plan.max_gpu_group_cnt);
                 cudaStreamSynchronize(g.stream);
                 double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
                 prof_pp_gmoe_ms.store(prof_pp_gmoe_ms.load(std::memory_order_relaxed) + gms, std::memory_order_relaxed);
@@ -5031,7 +5050,7 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, g.d_groups, plan.n_gpu_groups,
                     g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream);
+                    L, I, cfg.clamp_scale, g.stream, plan.max_gpu_group_cnt);
             }
         }
         }
@@ -5689,7 +5708,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     const bool draft_head_q4_opt = []() {
         const char* e = std::getenv("STRATA_NC_DRAFT_HEAD_Q4");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     const bool mtp_plan_active = opts.load_mtp && (cfg_.has_mtp || !opts.mtp_dir.empty());
     const double draft_head_res = (mtp_plan_active && draft_head_q4_opt && !impl_->is_gguf && (cfg_.dim & 31) == 0)
@@ -7390,6 +7409,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                     return;
                 }
                 for (int c = 0; c < nc; ++c) {
+                    if (impl_->stop_flag && impl_->stop_flag->load(std::memory_order_acquire)) {
+                        stage_err[(size_t)gi] = "Interrupted by shutdown";
+                        abort_pipe();
+                        return;
+                    }
                     if (aborted.load(std::memory_order_acquire)) return;
                     const int slot = c & 1;
                     const int prev_slot = (c - 1) & 1;
@@ -7558,6 +7582,10 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
 
     int done = 0;
     while (done < T) {
+        if (T > 1 && impl_->stop_flag && impl_->stop_flag->load(std::memory_order_acquire)) {
+            err = "Interrupted by shutdown";
+            return false;
+        }
         int chunk = std::min(T - done, opts_.max_chunk);
         bool is_last_chunk = (done + chunk == T);
 
@@ -9023,6 +9051,66 @@ bool NcEngine::draft_mtp(int last_token, int depth, float temp, float top_p, flo
     }
     if (!out_draft_ids.empty()) {
         stats_.mtp_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    }
+    return true;
+}
+
+void NcEngine::set_stop_flag(const std::atomic<bool>* stop_flag) {
+    if (impl_) impl_->stop_flag = stop_flag;
+}
+
+bool NcEngine::self_test_rollback_mtp_draft(std::string& err) {
+    NcEngine eng;
+    eng.impl_ = std::make_unique<Impl>();
+    eng.impl_->num_slots = 2;
+    eng.impl_->slots.resize(2);
+    eng.impl_->mtp.loaded = true;
+    eng.cur_slot_ = 0;
+
+    // Case 1: Normal rollback after drafting 2 tokens at pos=100 (target=99, drafted to 101).
+    eng.impl_->slots[0].pos = 100;
+    eng.impl_->slots[0].mtp_pos = 101;
+    eng.impl_->mtp.pos = 101;
+    eng.rollback_mtp_draft(2);
+    if (eng.impl_->slots[0].mtp_pos != 99 || eng.impl_->mtp.pos != 99) {
+        err = "rollback_mtp_draft normal case failed: got slot=" + std::to_string(eng.impl_->slots[0].mtp_pos) +
+              " mtp=" + std::to_string(eng.impl_->mtp.pos);
+        return false;
+    }
+
+    // Case 2: Mismatched mtp_pos must NOT rewind (prevents double-rollback or corrupting another slot's state).
+    eng.impl_->slots[0].mtp_pos = 99;
+    eng.impl_->mtp.pos = 99;
+    eng.rollback_mtp_draft(2);
+    if (eng.impl_->slots[0].mtp_pos != 99 || eng.impl_->mtp.pos != 99) {
+        err = "rollback_mtp_draft double-rollback guard failed";
+        return false;
+    }
+
+    // Case 3: Slot isolation — rolling back slot 1 must not touch slot 0.
+    eng.cur_slot_ = 1;
+    eng.impl_->slots[1].pos = 50;
+    eng.impl_->slots[1].mtp_pos = 50; // target=49, n=1
+    eng.impl_->mtp.pos = 50;
+    eng.rollback_mtp_draft(1);
+    if (eng.impl_->slots[1].mtp_pos != 49 || eng.impl_->mtp.pos != 49 || eng.impl_->slots[0].mtp_pos != 99) {
+        err = "rollback_mtp_draft slot isolation failed";
+        return false;
+    }
+
+    // Case 4: pos=0 boundary (target=0) and n<=0 no-op.
+    eng.impl_->slots[1].pos = 0;
+    eng.impl_->slots[1].mtp_pos = 1;
+    eng.impl_->mtp.pos = 1;
+    eng.rollback_mtp_draft(0);
+    if (eng.impl_->slots[1].mtp_pos != 1) {
+        err = "rollback_mtp_draft n=0 should be no-op";
+        return false;
+    }
+    eng.rollback_mtp_draft(1);
+    if (eng.impl_->slots[1].mtp_pos != 0 || eng.impl_->mtp.pos != 0) {
+        err = "rollback_mtp_draft pos=0 boundary failed";
+        return false;
     }
     return true;
 }
