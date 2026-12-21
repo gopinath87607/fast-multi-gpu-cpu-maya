@@ -250,11 +250,12 @@ inline double detect_gpu_pcie_bw_gbs(int dev_id, size_t free_bytes) noexcept {
     char bdf[64] = {};
     if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), dev_id) == cudaSuccess) {
         for (int i = 0; bdf[i]; ++i) bdf[i] = (char)std::tolower((unsigned char)bdf[i]);
-        char wpath[160] = {}, spath[160] = {};
+        char wpath[160] = {}, spath[160] = {}, mspath[160] = {};
         std::snprintf(wpath, sizeof(wpath), "/sys/bus/pci/devices/%s/current_link_width", bdf);
         std::snprintf(spath, sizeof(spath), "/sys/bus/pci/devices/%s/current_link_speed", bdf);
+        std::snprintf(mspath, sizeof(mspath), "/sys/bus/pci/devices/%s/max_link_speed", bdf);
         int width = 0;
-        double gts = 0.0;
+        double gts = 0.0, max_gts = 0.0;
         if (FILE* fw = std::fopen(wpath, "r")) {
             if (std::fscanf(fw, "%d", &width) != 1) width = 0;
             std::fclose(fw);
@@ -262,6 +263,15 @@ inline double detect_gpu_pcie_bw_gbs(int dev_id, size_t free_bytes) noexcept {
         if (FILE* fs = std::fopen(spath, "r")) {
             if (std::fscanf(fs, "%lf", &gts) != 1) gts = 0.0;
             std::fclose(fs);
+        }
+        if (FILE* fm = std::fopen(mspath, "r")) {
+            if (std::fscanf(fm, "%lf", &max_gts) != 1) max_gts = 0.0;
+            std::fclose(fm);
+        }
+        // GPUs idle in PCIe Gen1 (2.5 GT/s) before load; floor to Gen3 (8.0 GT/s) when hardware supports >= Gen3
+        // so compute-vs-stream ratios in the cost-aware DP splitter are not distorted by power saving.
+        if (gts > 0.0 && gts < 5.0 && max_gts >= 8.0) {
+            gts = std::min(max_gts, 8.0);
         }
         if (width > 0 && gts > 0.0) {
             // Account for 8b/10b (Gen1/2) vs 128b/130b (Gen3/4/5) encoding and ~80% practical DMA efficiency.
@@ -407,6 +417,7 @@ struct MoeLayerWeights {
     NcLinearWeight shared_w1, shared_w2;
 
     // Per-layer expert geometry & format (MXFP4, K-quant Q4_K/Q6_K/Q5_K/Q3_K/Q8_0, or Strata S_K!)
+    int inter_dim = 0;  // per-layer routed expert hidden width (supports ml5_mxfp4_pruned_v1; shared expert stays cfg.expert_hidden_dim)
     ExpertBytes eb;
     bool is_kquant = false;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -2797,12 +2808,20 @@ struct NcEngine::Impl {
     }
 
     bool load_moe_dense_only(GpuCtx& g, const std::string& prefix, const NcConfig& cfg,
-                             bool has_wide_shortcut, MoeLayerWeights& m, std::string& err) {
+                             bool has_wide_shortcut, MoeLayerWeights& m, std::string& err,
+                             int routed_inter_override = 0) {
         const int H = cfg.dim;
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
+        const int I_sh = cfg.expert_hidden_dim;
+        const int I = (routed_inter_override > 0) ? routed_inter_override : cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
-        m.eb = eb;
+        m.inter_dim = I;
+        m.eb.w1_packed = (size_t)I * (size_t)(L / 2);
+        m.eb.w1_scale  = (size_t)I * (size_t)(L / 32);
+        m.eb.w2_packed = (size_t)L * (size_t)(I / 2);
+        m.eb.w2_scale  = (size_t)L * (size_t)(I / 32);
+        m.eb.raw_w1    = m.eb.w1_packed;
+        m.eb.raw_w2    = m.eb.w2_packed;
         m.is_kquant = false;
         m.w1_qtype = NcQuantType::MXFP4_OCP;
         m.w2_qtype = NcQuantType::MXFP4_OCP;
@@ -2821,8 +2840,9 @@ struct NcEngine::Impl {
         if (!upload_linear(g, prefix + ".routed_expert_down_proj.weight", L, H, m.down_proj, err)) return false;
         if (!upload_bf16(g, prefix + ".routed_expert_norm.weight", L, m.latent_norm, err)) return false;
         if (!upload_linear(g, prefix + ".routed_expert_up_proj.weight", H, L, m.up_proj, err)) return false;
-        if (!upload_linear(g, prefix + ".shared_experts.w1.weight", I, H, m.shared_w1, err)) return false;
-        if (!upload_linear(g, prefix + ".shared_experts.w2.weight", H, I, m.shared_w2, err)) return false;
+        // Shared expert always uses unpruned cfg.expert_hidden_dim even on ml5_mxfp4_pruned_v1 layers.
+        if (!upload_linear(g, prefix + ".shared_experts.w1.weight", I_sh, H, m.shared_w1, err)) return false;
+        if (!upload_linear(g, prefix + ".shared_experts.w2.weight", H, I_sh, m.shared_w2, err)) return false;
 
         m.slices.resize((size_t)E);
         for (int e = 0; e < E; ++e) {
@@ -2830,7 +2850,7 @@ struct NcEngine::Impl {
             auto& sl = m.slices[(size_t)e];
             if (st.find(ep + ".w1.weight")) {
                 sl.fmt = ExpertFmt::MXFP4;
-                sl.nbytes = eb.total();
+                sl.nbytes = m.eb.total();
             } else {
                 strata::quant::sk::SkCode sc = strata::quant::sk::SkCode::S3_K;
                 if (st.find(ep + ".w1.s4k"))      { sl.fmt = ExpertFmt::S4_K; sc = strata::quant::sk::SkCode::S4_K; }
@@ -2862,7 +2882,8 @@ struct NcEngine::Impl {
                                  uint8_t* pre_pool = nullptr, size_t pre_stride = 0) {
         const int E = cfg.num_experts;
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
+        const int I = (m.inter_dim > 0) ? m.inter_dim : cfg.expert_hidden_dim;
+        const ExpertBytes& leb = (m.eb.total() > 0) ? m.eb : eb;
         std::vector<int> mxfp4_ids;
         mxfp4_ids.reserve((size_t)E);
         for (int e = 0; e < E; ++e) {
@@ -2911,8 +2932,8 @@ struct NcEngine::Impl {
                 m.gpu_slot_stride = pre_stride;
             } else {
                 cudaSetDevice(g.dev_id);
-                m.gpu_slot_stride = eb.total();
-                m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * eb.total(), err);
+                m.gpu_slot_stride = leb.total();
+                m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * leb.total(), err);
                 if (!m.d_expert_pool) return false;
             }
         }
@@ -2925,7 +2946,7 @@ struct NcEngine::Impl {
         };
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
-            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * eb.total(), err);
+            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * leb.total(), err);
             if (!m.d_peer_expert_pool) return false;
         }
 
@@ -2939,9 +2960,9 @@ struct NcEngine::Impl {
             }
             if (sl.fmt == ExpertFmt::MXFP4) {
                 sl.w1_off = cur_off;
-                sl.s1_off = sl.w1_off + eb.w1_packed;
-                sl.w2_off = sl.s1_off + eb.w1_scale;
-                sl.s2_off = sl.w2_off + eb.w2_packed;
+                sl.s1_off = sl.w1_off + leb.w1_packed;
+                sl.w2_off = sl.s1_off + leb.w1_scale;
+                sl.s2_off = sl.w2_off + leb.w2_packed;
             } else {
                 auto sc = (sl.fmt == ExpertFmt::S4_K) ? strata::quant::sk::SkCode::S4_K
                         : (sl.fmt == ExpertFmt::S3_K ? strata::quant::sk::SkCode::S3_K : strata::quant::sk::SkCode::S2_K);
@@ -2973,10 +2994,10 @@ struct NcEngine::Impl {
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
                     if (sl.fmt == ExpertFmt::MXFP4) {
-                        if (!st.read_named_raw(ep + ".w1.weight",       m.host_arena.get() + sl.w1_off, eb.w1_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, eb.w1_scale,  lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight",       m.host_arena.get() + sl.w2_off, eb.w2_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight_scale", m.host_arena.get() + sl.s2_off, eb.w2_scale,  lerr)) {
+                        if (!st.read_named_raw(ep + ".w1.weight",       m.host_arena.get() + sl.w1_off, leb.w1_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, leb.w1_scale,  lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight",       m.host_arena.get() + sl.w2_off, leb.w2_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight_scale", m.host_arena.get() + sl.s2_off, leb.w2_scale,  lerr)) {
                             terrs[(size_t)t] = lerr; return;
                         }
                     } else {
@@ -3002,14 +3023,14 @@ struct NcEngine::Impl {
             for (int s = 0; s < m.vram_slots; ++s) {
                 int e = mxfp4_ids[(size_t)s];
                 if (need_host(e)) {
-                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), m.host_w1_p(e), eb.total(), cudaMemcpyHostToDevice));
+                    NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, leb), m.host_w1_p(e), leb.total(), cudaMemcpyHostToDevice));
                 } else {
                     disk_slots.push_back(s);
                 }
             }
             if (!disk_slots.empty()) {
                 constexpr int BATCH = 16;
-                std::vector<uint8_t> stage((size_t)BATCH * eb.total());
+                std::vector<uint8_t> stage((size_t)BATCH * leb.total());
                 for (size_t i0 = 0; i0 < disk_slots.size(); i0 += BATCH) {
                     int cnt = (int)std::min<size_t>(BATCH, disk_slots.size() - i0);
                     std::vector<std::string> berrs((size_t)cnt);
@@ -3020,12 +3041,12 @@ struct NcEngine::Impl {
                             int s = disk_slots[i0 + (size_t)j];
                             int e = mxfp4_ids[(size_t)s];
                             std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
-                            uint8_t* dst = stage.data() + (size_t)j * eb.total();
+                            uint8_t* dst = stage.data() + (size_t)j * leb.total();
                             std::string lerr;
-                            if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
-                                !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                                !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                            if (!st.read_named_raw(ep + ".w1.weight",       dst,                                             leb.w1_packed, lerr) ||
+                                !st.read_named_raw(ep + ".w1.weight_scale", dst + leb.w1_packed,                             leb.w1_scale,  lerr) ||
+                                !st.read_named_raw(ep + ".w2.weight",       dst + leb.w1_packed + leb.w1_scale,              leb.w2_packed, lerr) ||
+                                !st.read_named_raw(ep + ".w2.weight_scale", dst + leb.w1_packed + leb.w1_scale + leb.w2_packed, leb.w2_scale, lerr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
@@ -3034,8 +3055,8 @@ struct NcEngine::Impl {
                     for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
                     for (int j = 0; j < cnt; ++j) {
                         int s = disk_slots[i0 + (size_t)j];
-                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, eb), stage.data() + (size_t)j * eb.total(),
-                                                 eb.total(), cudaMemcpyHostToDevice));
+                        NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, leb), stage.data() + (size_t)j * leb.total(),
+                                                 leb.total(), cudaMemcpyHostToDevice));
                     }
                 }
             }
@@ -3043,7 +3064,7 @@ struct NcEngine::Impl {
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
             constexpr int BATCH = 16;
-            std::vector<uint8_t> stage((size_t)BATCH * eb.total());
+            std::vector<uint8_t> stage((size_t)BATCH * leb.total());
             for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
                 int cnt = std::min(BATCH, m.peer_vram_slots - s0);
                 std::vector<std::string> berrs((size_t)cnt);
@@ -3053,20 +3074,20 @@ struct NcEngine::Impl {
                     bths.emplace_back([&, j]() {
                         int e = mxfp4_ids[(size_t)(m.vram_slots + s0 + j)];
                         std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
-                        uint8_t* dst = stage.data() + (size_t)j * eb.total();
+                        uint8_t* dst = stage.data() + (size_t)j * leb.total();
                         std::string lerr;
-                        if (!st.read_named_raw(ep + ".w1.weight",       dst,                                           eb.w1_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w1.weight_scale", dst + eb.w1_packed,                            eb.w1_scale,  lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight",       dst + eb.w1_packed + eb.w1_scale,              eb.w2_packed, lerr) ||
-                            !st.read_named_raw(ep + ".w2.weight_scale", dst + eb.w1_packed + eb.w1_scale + eb.w2_packed, eb.w2_scale, lerr)) {
+                        if (!st.read_named_raw(ep + ".w1.weight",       dst,                                             leb.w1_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w1.weight_scale", dst + leb.w1_packed,                             leb.w1_scale,  lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight",       dst + leb.w1_packed + leb.w1_scale,              leb.w2_packed, lerr) ||
+                            !st.read_named_raw(ep + ".w2.weight_scale", dst + leb.w1_packed + leb.w1_scale + leb.w2_packed, leb.w2_scale, lerr)) {
                             berrs[(size_t)j] = lerr;
                         }
                     });
                 }
                 for (auto& th : bths) th.join();
                 for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
-                NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, eb), stage.data(),
-                                         (size_t)cnt * eb.total(), cudaMemcpyHostToDevice));
+                NC_CUDA_CHECK(cudaMemcpy(m.peer_slot_base(s0, leb), stage.data(),
+                                         (size_t)cnt * leb.total(), cudaMemcpyHostToDevice));
             }
             cudaSetDevice(g.dev_id);
         }
@@ -3353,7 +3374,7 @@ struct NcEngine::Impl {
                                   MoeLayerWeights& m, std::string& err) {
         const int H = cfg.dim;
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
+        const int I = (m.inter_dim > 0) ? m.inter_dim : cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
 
         if (!gguf_upload_f32(g, bpref + ".hc_moe_read.weight", (size_t)cfg.num_residuals, m.d_shortcut_read_logit, err)) return false;
@@ -4128,7 +4149,7 @@ struct NcEngine::Impl {
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
                                MoeDispatchPlan& plan, bool lock_cpu_pool = false) {
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
+        const int I = (m.inter_dim > 0) ? m.inter_dim : cfg.expert_hidden_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
 
@@ -4758,12 +4779,12 @@ struct NcEngine::Impl {
                         m.w1_qtype, m.w2_qtype, peer.d_latent_in, T,
                         pp_w1, pp_w2, pp_tk, pp_wt,
                         peer.d_moe_inter, peer.d_moe_lat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        plan.n_peer_tasks, L, I, cfg.clamp_scale, peer.stream);
                 } else {
                     nc_mxfp4_experts_gpu_batched(
                         peer.d_latent_in, pp_w1, pp_s1, pp_w2, pp_s2, pp_tk, pp_wt,
                         peer.d_moe_inter, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        plan.n_peer_tasks, L, I, cfg.clamp_scale, peer.stream);
                 }
             } else {
                 cudaMemcpyAsync(peer.d_groups, peer.h_groups, (size_t)plan.n_peer_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, peer.stream);
@@ -4777,12 +4798,12 @@ struct NcEngine::Impl {
                         peer.d_groups, plan.n_peer_groups, plan.n_peer_tasks,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter,
                         peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        L, I, cfg.clamp_scale, peer.stream);
                 } else {
                     nc_mxfp4_experts_gpu_grouped(
                         peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
-                        L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                        L, I, cfg.clamp_scale, peer.stream,
                         plan.max_peer_group_cnt);
                 }
             }
@@ -4814,7 +4835,7 @@ struct NcEngine::Impl {
             if (active_pool && (overlap_cpu || plan.owns_cpu_pool_lock)) {
                 active_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                                 h_latf, h_cpu, T, L,
-                                                cfg.expert_hidden_dim, cfg.clamp_scale);
+                                                I, cfg.clamp_scale);
                 plan.cpu_async_started = true;
             }
         }
@@ -4826,7 +4847,7 @@ struct NcEngine::Impl {
                            NcStats& stats, MoeDispatchPlan& plan,
                            bool lock_cpu_pool = false, bool defer_up_proj = false) {
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
+        const int I = (m.inter_dim > 0) ? m.inter_dim : cfg.expert_hidden_dim;
 
         if (plan.use_tc_prefill) {
             auto tg0 = prof_detail ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5742,10 +5763,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const double gdp_slot_bytes = (double)eff_par * (
             2.0 * (double)(cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim()) * 3.0 +
             4.0 * (double)cfg_.gdp_n_v_heads * (double)cfg_.gdp_v_head_dim * (double)cfg_.gdp_qk_head_dim);
-        const int idx_t = std::min(opts.max_chunk, GpuCtx::IDX_TILE);
-        const double scratch_est = opts.borrow
-            ? (40e6 + (double)impl_->perm_T * (double)opts.max_ctx * 4.0 + (double)(opts.max_ctx + 2052) * 4.0)
-            : (160e6 + (double)idx_t * (double)opts.max_ctx * 4.0 + (double)(opts.max_ctx + 2052) * 4.0);
+        const size_t deq_est_elems = (!impl_->is_gguf && opts.max_chunk >= 64)
+            ? std::max((size_t)GpuCtx::STREAM_BATCH * (size_t)cfg_.expert_hidden_dim * (size_t)cfg_.expert_latent_dim,
+                       (size_t)cfg_.hidden_dim * (size_t)cfg_.dim)
+            : 0u;
+        const size_t stream_est_bytes = (!impl_->is_gguf && opts.max_chunk >= 64 && impl_->max_eb_total > 0)
+            ? ((size_t)(2 * GpuCtx::STREAM_BATCH) * impl_->max_eb_total)
+            : 0u;
+        const double perm_ws_est = (double)compute_nc_workspace_layout(
+            cfg_, impl_->perm_T, opts.max_ctx, impl_->is_gguf, false, mtp_plan_active, 0u, 0u).total_bytes;
+        const double prefill_ws_est = (double)compute_nc_workspace_layout(
+            cfg_, opts.max_chunk, opts.max_ctx, impl_->is_gguf, false, mtp_plan_active,
+            deq_est_elems, stream_est_bytes).total_bytes;
+        const double scratch_est = opts.borrow ? perm_ws_est : prefill_ws_est;
         const double exp_bytes = (double)impl_->eb.total();
 
         std::vector<double> pcie_bw((size_t)n_gpus, 12.0);
@@ -5766,7 +5796,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                             lm_head_reserve, scratch_est, dsa_kv_bytes,
                                             gdp_slot_bytes, w_bytes, exp_bytes,
                                             placement_.block_start, placement_.block_end,
-                                            est_slots, est_stage_s, err, mtp_plan_active)) {
+                                            est_slots, est_stage_s, err, mtp_plan_active,
+                                            prefill_ws_est)) {
             if (!opts.quiet) {
                 std::fprintf(stderr, "[nc] Cost-aware DP split:");
                 for (int gi = 0; gi < n_gpus; ++gi) {
@@ -6122,7 +6153,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 std::string fpref = "layers." + std::to_string(spec.ffn_sublayer);
                 if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
                 if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
-                if (!impl_->load_moe_dense_only(g, fpref, cfg_, true, bw.moe, err)) return false;
+                if (!impl_->load_moe_dense_only(g, fpref, cfg_, true, bw.moe, err, cfg_.block_moe_inter(b))) return false;
                 bw.moe.eprof_layer_idx = b;
                 impl_->max_eb_total = std::max(impl_->max_eb_total, bw.moe.eb.total());
             }
@@ -9406,7 +9437,8 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
                                      std::vector<int>& out_est_slots,
                                      std::vector<double>& out_stage_s,
                                      std::string& err,
-                                     bool mtp_active) {
+                                     bool mtp_active,
+                                     double prefill_ws_est) {
     const int n_gpus = (int)free_vram.size();
     const int n_blocks = cfg.num_blocks();
     if (n_gpus <= 0 || n_blocks < n_gpus || (int)cfg.blocks.size() != n_blocks) {
@@ -9423,6 +9455,7 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
     constexpr double kColdTouchFrac = 0.85;
 
     std::vector<double> pf_fix((size_t)n_blocks + 1, 0.0);
+    std::vector<double> pf_exp_b((size_t)n_blocks + 1, 0.0);
     std::vector<int> pf_moe((size_t)n_blocks + 1, 0);
     std::vector<int> pf_gdp((size_t)n_blocks + 1, 0);
     std::vector<int> pf_dsa((size_t)n_blocks + 1, 0);
@@ -9441,7 +9474,11 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
                 : 0.0);
         const double blk_fix = (mx_elems + ffn_elems) * w_bytes +
             (sp.mixer == MixerKind::DSA_MQA ? dsa_kv_bytes : gdp_slot_bytes);
+        const double blk_exp = (sp.ffn == FfnKind::MOE && cfg.expert_hidden_dim > 0)
+            ? (exp_bytes * ((double)cfg.block_moe_inter(b) / (double)cfg.expert_hidden_dim))
+            : 0.0;
         pf_fix[(size_t)b + 1] = pf_fix[(size_t)b] + blk_fix;
+        pf_exp_b[(size_t)b + 1] = pf_exp_b[(size_t)b] + blk_exp;
         pf_moe[(size_t)b + 1] = pf_moe[(size_t)b] + (sp.ffn == FfnKind::MOE ? 1 : 0);
         pf_gdp[(size_t)b + 1] = pf_gdp[(size_t)b] + (sp.mixer == MixerKind::GDP ? 1 : 0);
         pf_dsa[(size_t)b + 1] = pf_dsa[(size_t)b] + (sp.mixer == MixerKind::DSA_MQA ? 1 : 0);
@@ -9457,23 +9494,39 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
         const int ng  = pf_gdp[(size_t)b] - pf_gdp[(size_t)a];
         const int nd  = pf_dsa[(size_t)b] - pf_dsa[(size_t)a];
         const int ndn = pf_den[(size_t)b] - pf_den[(size_t)a];
-        // Last GPU hosts the extra MTP DSA+MoE layer when --mtp 1 is active.
+        // Last GPU hosts the extra unpruned MTP DSA+MoE layer when --mtp 1 is active.
         const int extra_mtp = (mtp_active && gi == n_gpus - 1) ? 1 : 0;
-        const int nm_vram = nm + extra_mtp;
-        if (nm_vram == 0 || exp_bytes <= 0.0) {
+        const double stage_slot_bytes = (pf_exp_b[(size_t)b] - pf_exp_b[(size_t)a]) + (double)extra_mtp * exp_bytes;
+        if (stage_slot_bytes <= 0.0) {
             out_slots = cfg.num_experts;
         } else {
-            out_slots = std::min(cfg.num_experts, (int)std::floor(avail / ((double)nm_vram * exp_bytes)));
+            out_slots = std::min(cfg.num_experts, (int)std::floor(avail / stage_slot_bytes));
             if (out_slots < 1) return false;
+        }
+        // When lend/borrow is active (prefill_ws_est > scratch_est), enforce that every MoE stage can actually
+        // lend a contiguous tail holding prefill_ws_est (+ alignment/runtime slack) while keeping >= 1 live slot,
+        // and price cold PCIe streaming using the reduced active slot count during prefill.
+        int eff_prefill_slots = out_slots;
+        if (prefill_ws_est > scratch_est && stage_slot_bytes > 0.0) {
+            const double pf_need = prefill_ws_est + 256.0;
+            constexpr double kMargin = 64.0 * 1024.0 * 1024.0;
+            const bool need_borrow = (avail < (double)cfg.num_experts * stage_slot_bytes + pf_need);
+            if (need_borrow) {
+                if (avail < pf_need + stage_slot_bytes + kMargin) return false;
+                const int tail_k = (int)std::ceil(pf_need / stage_slot_bytes);
+                if (tail_k >= out_slots) return false;
+                eff_prefill_slots = std::max(0, out_slots - tail_k);
+            }
         }
         const double csc = (gi < (int)compute_scale.size() && compute_scale[(size_t)gi] > 0.1)
                                ? compute_scale[(size_t)gi] : 1.0;
         const double bw_gbs = (gi < (int)pcie_bw_gbs.size() && pcie_bw_gbs[(size_t)gi] > 0.5)
                                   ? pcie_bw_gbs[(size_t)gi] : 12.0;
         const double comp_non_moe = (ng * kGdpS + (nd + extra_mtp) * kDsaS + ndn * kDenseS) / csc;
-        const double moe_tc = ((nm + extra_mtp) * kMoeTcS) / csc;
-        const double cold_bytes = (double)(nm + extra_mtp) * (double)std::max(0, cfg.num_experts - out_slots) *
-                                  exp_bytes * kColdTouchFrac;
+        const double moe_scale = (exp_bytes > 0.0) ? (stage_slot_bytes / exp_bytes) : (double)(nm + extra_mtp);
+        const double moe_tc = (moe_scale * kMoeTcS) / csc;
+        const double cold_bytes = stage_slot_bytes * (double)std::max(0, cfg.num_experts - eff_prefill_slots) *
+                                  kColdTouchFrac;
         const double stream_s = cold_bytes / (bw_gbs * 1e9);
         // Overlap model: hot TC compute runs concurrently with H2D streaming of cold batches.
         const double moe_s = std::max(moe_tc, stream_s) + 0.35 * std::min(moe_tc, stream_s);

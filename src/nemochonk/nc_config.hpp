@@ -115,13 +115,22 @@ struct NcConfig {
     bool vis_pre_mm_norm = true;
     bool vis_gelu_tanh = true;
 
-    // Hybrid pattern & derived 40 blocks
+    // Hybrid pattern & derived 40/52 blocks
     std::string hybrid_layer_pattern;
     std::vector<BlockSpec> blocks;
+    std::vector<int> block_expert_hidden_dim;  // optional per-block routed expert width (ml5_mxfp4_pruned_v1)
     int num_gdp_layers = 0;
     int num_dsa_layers = 0;
     int num_moe_layers = 0;
     int num_dense_layers = 0;
+
+    int block_moe_inter(int block_idx) const {
+        if (block_idx >= 0 && block_idx < (int)block_expert_hidden_dim.size() &&
+            block_expert_hidden_dim[(size_t)block_idx] > 0) {
+            return block_expert_hidden_dim[(size_t)block_idx];
+        }
+        return expert_hidden_dim;
+    }
 
     int gdp_q_dim() const { return gdp_n_qk_heads * gdp_qk_head_dim; }
     int gdp_k_dim() const { return gdp_n_qk_heads * gdp_num_householder * gdp_qk_head_dim; }
@@ -251,7 +260,7 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         err = "cannot read params.json at " + params_json_path;
         return false;
     }
-    std::string dsa_obj, moe_obj, gdp_obj, resid_obj, mtp_obj, vis_obj;
+    std::string dsa_obj, moe_obj, gdp_obj, resid_obj, mtp_obj, vis_obj, pruned_obj;
     bool ok = detail::walk_object(text, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
         double v = 0;
         bool b = false;
@@ -275,6 +284,7 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         if (k == "residual" && cur.extract_raw_object(resid_obj)) return true;
         if (k == "mtp" && cur.extract_raw_object(mtp_obj)) return true;
         if (k == "vision_encoder" && cur.extract_raw_object(vis_obj)) return true;
+        if (k == "mxfp4_pruned_experts" && cur.extract_raw_object(pruned_obj)) return true;
         return false;
     });
     if (!ok) {
@@ -449,6 +459,49 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
         } else {
             err = std::string("unknown symbol in hybrid_layer_pattern: ") + ch;
             return false;
+        }
+    }
+
+    cfg.block_expert_hidden_dim.assign(cfg.blocks.size(), cfg.expert_hidden_dim);
+    if (!pruned_obj.empty()) {
+        std::string fmt, blocks_obj;
+        detail::walk_object(pruned_obj, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
+            if (k == "format" && cur.parse_string(fmt)) return true;
+            if (k == "blocks" && cur.extract_raw_object(blocks_obj)) return true;
+            return false;
+        });
+        if (fmt != "ml5_mxfp4_pruned_v1") {
+            err = "unsupported mxfp4_pruned_experts.format: " + fmt;
+            return false;
+        }
+        if (!blocks_obj.empty()) {
+            std::string perr;
+            bool pok = detail::walk_object(blocks_obj, [&](const std::string& bk, detail::JsonCursor& cur) -> bool {
+                char* ep = nullptr;
+                long bidx = std::strtol(bk.c_str(), &ep, 10);
+                if (!ep || *ep != '\0' || bidx < 0 || bidx >= (long)cfg.blocks.size()) {
+                    perr = "invalid mxfp4_pruned_experts block id: " + bk;
+                    return false;
+                }
+                double n_exp = 0.0, width = 0.0;
+                if (!cur.match('[') || !cur.match('[') ||
+                    !cur.parse_number(n_exp) || !cur.match(',') ||
+                    !cur.parse_number(width) || !cur.match(']') || !cur.match(']')) {
+                    perr = "unsupported multi-bucket mxfp4_pruned_experts spec for block " + bk;
+                    return false;
+                }
+                const int iw = (int)width;
+                if ((int)n_exp != cfg.num_experts || iw <= 0 || (iw & 127) != 0) {
+                    perr = "invalid mxfp4_pruned_experts dims for block " + bk;
+                    return false;
+                }
+                cfg.block_expert_hidden_dim[(size_t)bidx] = iw;
+                return true;
+            });
+            if (!pok || !perr.empty()) {
+                err = perr.empty() ? "failed parsing mxfp4_pruned_experts.blocks" : perr;
+                return false;
+            }
         }
     }
     return true;

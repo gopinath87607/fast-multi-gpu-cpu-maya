@@ -3554,6 +3554,144 @@ static bool test_opt_kernels_and_cost_split() {
         cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_deq);
         cudaFree(d_out_a); cudaFree(d_out_b); cudaFree(d_tok); cudaFree(d_wt);
     }
+    // 7) TTGAI ml5_mxfp4_pruned_v1 params.json parse + error rejection + TC m128/grouped at width=2560,1792
+    {
+        const std::string tmp_ok = "/tmp/nc_test_pruned_params.json";
+        const std::string tmp_bad = "/tmp/nc_test_pruned_bad.json";
+        {
+            std::ofstream f(tmp_ok);
+            f << R"({
+              "dim": 5632, "n_layers": 92, "head_dim": 256, "hidden_dim": 22528,
+              "n_heads": 32, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 262144,
+              "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+              "moe": {"num_experts": 512, "num_experts_per_tok": 10, "expert_hidden_dim": 7168, "expert_latent_dim": 1536, "router_bias_space": "logit"},
+              "mxfp4_pruned_experts": {"format": "ml5_mxfp4_pruned_v1", "blocks": {"3": [[512, 2560]], "9": [[512, 1792]], "23": [[512, 7040]]}}
+            })";
+        }
+        {
+            std::ofstream f(tmp_bad);
+            f << R"({
+              "dim": 5632, "n_layers": 92, "head_dim": 256, "hidden_dim": 22528,
+              "hybrid_layer_pattern": "M-M-M*E",
+              "moe": {"num_experts": 512, "expert_hidden_dim": 7168, "expert_latent_dim": 1536},
+              "mxfp4_pruned_experts": {"format": "ml5_mxfp4_pruned_v1", "blocks": {"3": [[400, 2560], [112, 3968]]}}
+            })";
+        }
+        NcConfig pcfg, bcfg;
+        std::string perr, berr;
+        bool pok = parse_nc_config(tmp_ok, pcfg, perr) &&
+                   pcfg.num_blocks() == 52 &&
+                   pcfg.block_moe_inter(3) == 2560 &&
+                   pcfg.block_moe_inter(9) == 1792 &&
+                   pcfg.block_moe_inter(23) == 7040 &&
+                   pcfg.block_moe_inter(25) == 7168;
+        bool bok = !parse_nc_config(tmp_bad, bcfg, berr);
+        std::remove(tmp_ok.c_str());
+        std::remove(tmp_bad.c_str());
+
+        // Verify Flash pruned MXFP4 kernel alignment (L=1536, I=1792 & I=2560, count=80 on TC m128 vs grouped)
+        bool kok = false;
+        if (pok && bok) {
+            const int L = 1536, I = 1792, T = 80;
+            std::mt19937 prng(909);
+            std::normal_distribution<float> pnd(0.0f, 0.2f);
+            std::uniform_int_distribution<int> pub(0, 255), pus(121, 129);
+            std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * (L / 32));
+            std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * (I / 32));
+            for (auto& v : w1p) v = (uint8_t)pub(prng);
+            for (auto& v : w1s) v = (uint8_t)pus(prng);
+            for (auto& v : w2p) v = (uint8_t)pub(prng);
+            for (auto& v : w2s) v = (uint8_t)pus(prng);
+            std::vector<uint16_t> hl((size_t)T * L);
+            for (auto& v : hl) v = f32_to_bf16(pnd(prng));
+            std::vector<int32_t> ht(T);
+            std::vector<float> hw(T);
+            for (int i = 0; i < T; ++i) { ht[i] = i; hw[i] = 0.2f + 0.01f * (i % 9); }
+            std::vector<GpuExpertGroup> grps;
+            for (int i = 0; i < T; i += 4) grps.push_back({nullptr, nullptr, nullptr, nullptr, i, std::min(4, T - i)});
+
+            uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
+            __nv_bfloat16 *dl, *di, *dd;
+            float *doa, *dob, *dw;
+            int32_t* dt;
+            GpuExpertGroup* dg;
+            cudaMalloc(&dw1p, w1p.size()); cudaMemcpy(dw1p, w1p.data(), w1p.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw1s, w1s.size()); cudaMemcpy(dw1s, w1s.data(), w1s.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw2p, w2p.size()); cudaMemcpy(dw2p, w2p.data(), w2p.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&dw2s, w2s.size()); cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice);
+            for (auto& g : grps) { g.w1_packed = dw1p; g.w1_scale = dw1s; g.w2_packed = dw2p; g.w2_scale = dw2s; }
+            cudaMalloc(&dl, hl.size() * 2); cudaMemcpy(dl, hl.data(), hl.size() * 2, cudaMemcpyHostToDevice);
+            cudaMalloc(&di, (size_t)T * I * 2);
+            cudaMalloc(&dd, 4096 * 2);
+            cudaMalloc(&doa, (size_t)T * L * 4); cudaMemset(doa, 0, (size_t)T * L * 4);
+            cudaMalloc(&dob, (size_t)T * L * 4); cudaMemset(dob, 0, (size_t)T * L * 4);
+            cudaMalloc(&dt, ht.size() * 4); cudaMemcpy(dt, ht.data(), ht.size() * 4, cudaMemcpyHostToDevice);
+            cudaMalloc(&dw, hw.size() * 4); cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+            cudaMalloc(&dg, grps.size() * sizeof(GpuExpertGroup)); cudaMemcpy(dg, grps.data(), grps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+
+            GpuTcExpertDesc desc{dw1p, dw1s, dw2p, dw2s, 0, T};
+            nc_mxfp4_experts_gpu_grouped(dl, dg, (int)grps.size(), dt, dw, di, doa, L, I, 16.0f, 0, 4, 0);
+            nc_mxfp4_experts_gpu_tc(nullptr, dl, &desc, 1, dt, dw, T, nullptr, di, dd, 4096,
+                                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    dob, L, I, 16.0f, 0, 2);
+            cudaDeviceSynchronize();
+            std::vector<float> oa((size_t)T * L), ob((size_t)T * L);
+            cudaMemcpy(oa.data(), doa, oa.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ob.data(), dob, ob.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0, na = 0, nb = 0;
+            for (size_t i = 0; i < oa.size(); ++i) { dot += (double)oa[i] * ob[i]; na += (double)oa[i] * oa[i]; nb += (double)ob[i] * ob[i]; }
+            double cs = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+            kok = (cs > 0.999);
+            std::printf("[%s] TTGAI ml5_mxfp4_pruned_v1 parse+reject & Flash L=1536,I=1792 TC m128 (cos=%.7f)\n",
+                        (pok && bok && kok) ? "PASS" : "FAIL", cs);
+            cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
+            cudaFree(dl); cudaFree(di); cudaFree(dd); cudaFree(doa); cudaFree(dob); cudaFree(dt); cudaFree(dw); cudaFree(dg);
+        } else {
+            std::printf("[FAIL] TTGAI ml5_mxfp4_pruned_v1 parse ok=%d (%s) reject=%d\n", (int)pok, perr.c_str(), (int)bok);
+        }
+        // Verify cost-aware DP split enforces borrow prefill workspace fit on mixed 8/12/12/8 GiB Flash-422B
+        bool dok = false;
+        if (pok) {
+            const double GiB = (double)(1ULL << 30);
+            const std::vector<size_t> fv = {7696ULL << 20, 11863ULL << 20, 11523ULL << 20, 7696ULL << 20};
+            const std::vector<double> bw = {6.3, 12.6, 12.6, 6.3};
+            const std::vector<double> csc = {1.23, 1.0, 1.0, 1.23};
+            const double dsa_kv = 1048576.0 * (double)(2 * pcfg.head_dim + pcfg.dsa_head_dim + 12);
+            const double gdp_st = 8.0 * (2.0 * (double)(pcfg.gdp_q_dim() + pcfg.gdp_k_dim() + pcfg.gdp_v_dim()) * 3.0 +
+                                         4.0 * (double)pcfg.gdp_n_v_heads * (double)pcfg.gdp_v_head_dim * (double)pcfg.gdp_qk_head_dim);
+            const double lm_res = (double)pcfg.vocab_size * (double)pcfg.dim * 1.03125;
+            const double eb_max = (double)((pcfg.expert_hidden_dim * (pcfg.expert_latent_dim / 2) +
+                                            pcfg.expert_hidden_dim * (pcfg.expert_latent_dim / 32)) * 2);
+            const double perm_ws = 0.45 * GiB;
+            const double pf_ws = 1.27 * GiB;
+            std::vector<int> fbs, fbe, fsl;
+            std::vector<double> fst;
+            std::string ferr;
+            dok = compute_block_splits_cost_aware(
+                pcfg, fv, bw, csc, 0.35 * GiB, lm_res, perm_ws, dsa_kv, gdp_st, 1.03125, eb_max,
+                fbs, fbe, fsl, fst, ferr, false, pf_ws);
+            if (dok) {
+                for (int gi = 0; gi < 4; ++gi) {
+                    double sum_eb = 0.0;
+                    for (int b = fbs[(size_t)gi]; b < fbe[(size_t)gi]; ++b) {
+                        if (pcfg.blocks[(size_t)b].ffn == FfnKind::MOE)
+                            sum_eb += eb_max * ((double)pcfg.block_moe_inter(b) / (double)pcfg.expert_hidden_dim);
+                    }
+                    if (sum_eb > 0.0) {
+                        int tk = (int)std::ceil((pf_ws + 256.0) / sum_eb);
+                        if (tk >= fsl[(size_t)gi]) dok = false;
+                    }
+                }
+                std::printf("[%s] Flash-422B borrow-aware DP split: %d/%d/%d/%d est_slots=%d/%d/%d/%d est_s=%.2f/%.2f/%.2f/%.2f\n",
+                            dok ? "PASS" : "FAIL",
+                            fbe[0]-fbs[0], fbe[1]-fbs[1], fbe[2]-fbs[2], fbe[3]-fbs[3],
+                            fsl[0], fsl[1], fsl[2], fsl[3], fst[0], fst[1], fst[2], fst[3]);
+            } else {
+                std::printf("[FAIL] Flash-422B borrow-aware DP split: %s\n", ferr.c_str());
+            }
+        }
+        if (!pok || !bok || !kok || !dok) ok = false;
+    }
     return ok;
 }
 

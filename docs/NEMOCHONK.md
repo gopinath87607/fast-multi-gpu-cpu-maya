@@ -209,15 +209,31 @@ cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_BATCH_MTP=1 exec /usr/bin/numac
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```
 
-And for `NemoChonk-Flash-422B-A24B-Preview` (`52` blocks, `idx_heads=8`, `FfnKind::NONE` block 2, `POSIX_FADV_DONTNEED` streaming load; `258.31 GB` native safetensors or `RTorney/NemoChonk-Flash-422B-A24B-Strata-Q148` `S4_K`/`S3_K`/`S2_K`, use `--promote 0` on 256 GiB host RAM to avoid duplicate host/VRAM expert copies):
+And for `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300` (`196 GB`, `52` blocks, `idx_heads=8`, `FfnKind::NONE` block 2, `ml5_mxfp4_pruned_v1` pruned MXFP4 widths `1792..7040` on 16 early blocks, `7.64 GiB` FP8 KV @ `1M`, `POSIX_FADV_DONTNEED` streaming load) or native `NemoChonk-Flash-422B-A24B-Preview` (`258.31 GB`; use `--promote 0` on 256 GiB host RAM to avoid duplicate host/VRAM expert copies):
 
 ```sh
+# Verified 1M config (nemochonk-flash-422b-1m.json: STRATA_NC_PIN_HOST=0, STRATA_NC_MOE_TASK_CAP=8192, auto DP split 11/18/15/8):
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/project-maya/.venv/bin/python" \
+  "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
+  --engine nemochonk \
+  --config "/path/to/fast-multi-gpu-cpu-maya/nemochonk-flash-422b-1m.json" \
+  --port 8080 --open
+
+# Or direct binary:
+cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_PIN_HOST=0 STRATA_NC_MOE_TASK_CAP=8192 exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
-  --model "/path/to/NemoChonk-Flash-422B-A24B-Preview" \
-  --gpu-ids 0,1,2,3 --ctx 131072 --chunk 4096 --vram-reserve-gb 0.40 \
-  --promote 0 --eprof 1 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
-  --mtp 0 --spec auto --lookup-max-t 12 --vision 1 \
+  --model "/path/to/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300" \
+  --gpu-ids 2,3,0,1 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
+  --promote 0 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
+  --mtp 0 --spec auto --lookup-max-t 16 --spec-max 15 --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```
+
+Verified `TTGAI` Flash-422B @ `1M` on `2x RTX 5060 8GB (PCIe 3.0 x8) + 2x RTX 3060 12GB (x16)` + `247 GiB` DDR4-2400 dual-NUMA:
+
+| Config | Split | VRAM exp | Host RAM (`VmRSS` / `VmSwap`) | Load / `SIGTERM` | Plain decode | Verbatim Suffix copy | Prefill `9K` / `18K` |
+|---|---|---|---|---|---|---|---|
+| `--chunk 2048`, pinned | `10/17/17/8` (manual) | `1,359/18,432 (7.4%)` | `178.5 GB` / `0 kB` | `353.3s` / `8.08s` | `11.37 tok/s` | `16.39 tok/s` (`98.6%`) | `362.9` / `443.3 tok/s` |
+| `--chunk 4096`, `PIN_HOST=0` | `11/18/15/8` (auto) | `1,189/18,432 (6.5%)` | `181.7 GB` / `0 kB` | `327.9s` / `2.77s` | **`11.77 tok/s`** | `14.35 tok/s` (`85.4%`) | **`406.1` / `560.4 tok/s`** |
