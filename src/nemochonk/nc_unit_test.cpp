@@ -3294,7 +3294,7 @@ static bool test_opt_kernels_and_cost_split() {
         bool s_ok = compute_block_splits_cost_aware(
             cfg, fv, bw, csc, 0.35 * GiB, 262144.0 * 4096.0 * 1.03125,
             40e6 + 16.0 * 1048576.0 * 4.0 + 1050628.0 * 4.0,
-            dsa_kv, gdp_st, 1.03125, 3190784.0, bs, be, sl, st, err);
+            dsa_kv, gdp_st, 1.03125, 3342336.0, bs, be, sl, st, err, false);
         if (!s_ok) {
             std::printf("[FAIL] Cost-aware DP split: %s\n", err.c_str());
             ok = false;
@@ -3307,6 +3307,75 @@ static bool test_opt_kernels_and_cost_split() {
                         sl[0], sl[1], sl[2], sl[3],
                         st[0], st[1], st[2], st[3]);
         }
+        std::vector<int> bsm, bem, slm;
+        std::vector<double> stm;
+        const double lm_res_mtp = 262144.0 * 3072.0 * (1.03125 + 0.53125) + 180e6 + 1048576.0 * 680.0;
+        bool sm_ok = compute_block_splits_cost_aware(
+            cfg, fv, bw, csc, 0.35 * GiB, lm_res_mtp,
+            40e6 + 16.0 * 1048576.0 * 4.0 + 1050628.0 * 4.0,
+            dsa_kv, gdp_st, 1.03125, 3342336.0, bsm, bem, slm, stm, err, true);
+        if (!sm_ok) {
+            std::printf("[FAIL] Cost-aware DP split (mtp=1): %s\n", err.c_str());
+            ok = false;
+        } else {
+            // Verify last GPU's slot estimate actually accounts for the extra MTP MoE layer.
+            int nm_last = 0;
+            for (int b = bsm[3]; b < bem[3]; ++b) if (cfg.blocks[(size_t)b].ffn == FfnKind::MOE) ++nm_last;
+            std::printf("[PASS] Cost-aware DP split (mtp=1): %d/%d/%d/%d last_moe=%d+1 est_slots=%d/%d/%d/%d est_s=%.2f/%.2f/%.2f/%.2f\n",
+                        bem[0]-bsm[0], bem[1]-bsm[1], bem[2]-bsm[2], bem[3]-bsm[3],
+                        nm_last, slm[0], slm[1], slm[2], slm[3],
+                        stm[0], stm[1], stm[2], stm[3]);
+        }
+    }
+    // 4) Draft-only MXFP4 block-32 LM head quant + GEMV parity (M=1 and M=4 vs exact BF16 dot)
+    {
+        const int N = 256, K = 3072, M = 4;
+        std::mt19937 rng(77);
+        std::normal_distribution<float> nd(0.0f, 0.3f);
+        std::vector<uint16_t> h_w((size_t)N * K), h_a((size_t)M * K);
+        for (auto& x : h_w) x = f32_to_bf16(nd(rng));
+        for (auto& x : h_a) x = f32_to_bf16(nd(rng));
+
+        __nv_bfloat16 *d_w = nullptr, *d_a = nullptr;
+        uint8_t *d_pk = nullptr, *d_sc = nullptr;
+        float* d_c = nullptr;
+        cudaMalloc(&d_w, h_w.size() * 2);
+        cudaMalloc(&d_a, h_a.size() * 2);
+        cudaMalloc(&d_pk, (size_t)N * (K >> 1));
+        cudaMalloc(&d_sc, (size_t)N * (K >> 5));
+        cudaMalloc(&d_c, (size_t)M * N * 4);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice);
+
+        NcLinearWeight W{};
+        W.N = N; W.K = K; W.is_fp8 = false; W.qtype = NcQuantType::BF16; W.bf16 = d_w;
+        nc_quant_to_mxfp4_blk32(W, d_pk, d_sc, 0);
+
+        auto check_m = [&](int mm) -> double {
+            nc_mxfp4_head_gemv_f32(d_a, d_pk, d_sc, d_c, mm, N, K, 0);
+            cudaDeviceSynchronize();
+            std::vector<float> out((size_t)mm * N);
+            cudaMemcpy(out.data(), d_c, out.size() * 4, cudaMemcpyDeviceToHost);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int m = 0; m < mm; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        ref += (double)bf16_to_f32(h_a[(size_t)m * K + k]) * (double)bf16_to_f32(h_w[(size_t)n * K + k]);
+                    }
+                    double g = out[(size_t)m * N + n];
+                    dot += ref * g; na += ref * ref; nb += g * g;
+                }
+            }
+            return dot / (std::sqrt(na * nb) + 1e-12);
+        };
+        const double c1 = check_m(1);
+        const double c4 = check_m(4);
+        cudaFree(d_w); cudaFree(d_a); cudaFree(d_pk); cudaFree(d_sc); cudaFree(d_c);
+        const bool hok = (c1 > 0.99 && c4 > 0.99);
+        std::printf("[%s] Draft-only MXFP4-B32 LM head (M=1 cos=%.6f, M=4 cos=%.6f)\n",
+                    hok ? "PASS" : "FAIL", c1, c4);
+        if (!hok) ok = false;
     }
     return ok;
 }

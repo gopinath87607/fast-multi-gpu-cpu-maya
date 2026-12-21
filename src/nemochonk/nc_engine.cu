@@ -719,6 +719,10 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    uint8_t*       d_draft_head_packed = nullptr; // optional draft-only MXFP4 block-32 copy of output_w
+    uint8_t*       d_draft_head_scale = nullptr;
+    int            draft_head_n = 0;
+    int            draft_head_k = 0;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -870,6 +874,10 @@ struct GpuCtx {
         d_prefill_ws = nullptr;
         d_block_tables = nullptr;
         d_batch_meta = nullptr;
+        d_draft_head_packed = nullptr;
+        d_draft_head_scale = nullptr;
+        draft_head_n = 0;
+        draft_head_k = 0;
         num_slots_alloc = 1;
         max_pages_per_slot = 0;
         synced_slot_pages.clear();
@@ -1135,7 +1143,6 @@ struct NcEngine::Impl {
     std::vector<uint8_t> slot_ablate;   // [num_slots] per-slot toggle (server sets it per request)
     uint8_t*             h_ablate_flags = nullptr;  // pinned [max_chunk] row flags for one step
     int                  ablate_flags_cap = 0;
-    bool                 ablate_graphs_off = false;
     bool                 ablate_any_step = false;
     int  perm_T = 1;
     int  spec_verify_limit = 0;
@@ -3945,13 +3952,18 @@ struct NcEngine::Impl {
                                    st.v_conv_all + (size_t)prefill_slot * (size_t)dv * 3u, w.v_conv1d, dv,
                                    prefill_count, g.stream, nullptr, nullptr, nullptr);
 
+            static const bool use_gdp_prep_mix = []() {
+                const char* e = std::getenv("STRATA_NC_GDP_PREP");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
             nc_gdp_recurrence(g.d_gdp_q_c + (size_t)D * dq, g.d_gdp_k_c + (size_t)D * dk, g.d_gdp_v_c + (size_t)D * dv,
                               p_d + (size_t)D * dd, p_b + (size_t)D * db,
                               w.A_log, w.dt_bias, st.ssm_all + (size_t)prefill_slot * s_elems,
                               g.d_gdp_o + (size_t)D * do_dim,
                               prefill_count, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
                               cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream, nullptr,
-                              cfg.is_gguf, cfg.gdp_hh_outer);
+                              cfg.is_gguf, cfg.gdp_hh_outer,
+                              use_gdp_prep_mix ? g.d_gdp_prep : nullptr);
         }
 
         nc_gdp_o_norm_gated(g.d_gdp_o, p_g, w.o_norm, g.d_gdp_onorm,
@@ -5675,8 +5687,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.dense_fp8 = impl_->dense_fp8_active;
     placement_.borrow_enabled = opts.borrow;
 
-    const double mtp_fixed_res = (opts.load_mtp && (cfg_.has_mtp || !opts.mtp_dir.empty()))
-        ? (180e6 + (double)kv_pool_toks * (impl_->kv_fp8_active ? 680.0 : 1280.0))
+    const bool draft_head_q4_opt = []() {
+        const char* e = std::getenv("STRATA_NC_DRAFT_HEAD_Q4");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    const bool mtp_plan_active = opts.load_mtp && (cfg_.has_mtp || !opts.mtp_dir.empty());
+    const double draft_head_res = (mtp_plan_active && draft_head_q4_opt && !impl_->is_gguf && (cfg_.dim & 31) == 0)
+        ? ((double)cfg_.vocab_size * (double)cfg_.dim * 0.53125)
+        : 0.0;
+    const double mtp_fixed_res = mtp_plan_active
+        ? (180e6 + draft_head_res + (double)kv_pool_toks * (impl_->kv_fp8_active ? 680.0 : 1280.0))
         : 0.0;
     const bool eff_head_fp8 = (!impl_->is_gguf) && ((opts.head_fp8 < 0) ? opts.dense_fp8 : (opts.head_fp8 != 0));
     const double lm_head_reserve = (double)cfg_.vocab_size * (double)cfg_.dim *
@@ -5727,7 +5747,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                             lm_head_reserve, scratch_est, dsa_kv_bytes,
                                             gdp_slot_bytes, w_bytes, exp_bytes,
                                             placement_.block_start, placement_.block_end,
-                                            est_slots, est_stage_s, err)) {
+                                            est_slots, est_stage_s, err, mtp_plan_active)) {
             if (!opts.quiet) {
                 std::fprintf(stderr, "[nc] Cost-aware DP split:");
                 for (int gi = 0; gi < n_gpus; ++gi) {
@@ -6162,6 +6182,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
+            if (draft_head_q4_opt && (H & 31) == 0 &&
+                ((gl.output_w.is_fp8 && gl.output_w.fp8 && gl.output_w.e8m0) ||
+                 (!gl.output_w.is_fp8 && gl.output_w.qtype == NcQuantType::BF16 && gl.output_w.bf16))) {
+                const size_t pk_bytes = (size_t)cfg_.vocab_size * (size_t)(H >> 1);
+                const size_t sc_bytes = (size_t)cfg_.vocab_size * (size_t)(H >> 5);
+                gl.d_draft_head_packed = gl.dev_alloc<uint8_t>(pk_bytes, err);
+                gl.d_draft_head_scale  = gl.dev_alloc<uint8_t>(sc_bytes, err);
+                if (!gl.d_draft_head_packed || !gl.d_draft_head_scale) return false;
+                nc_quant_to_mxfp4_blk32(gl.output_w, gl.d_draft_head_packed, gl.d_draft_head_scale, gl.stream);
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                gl.draft_head_n = cfg_.vocab_size;
+                gl.draft_head_k = H;
+                if (!opts.quiet) {
+                    std::fprintf(stderr, "[nc] Draft-only MTP head quantized to MXFP4-B32 on GPU %d (%.1f MiB; trunk verify stays exact %s)\n",
+                                 gl.dev_id, (double)(pk_bytes + sc_bytes) / (1024.0 * 1024.0),
+                                 gl.output_w.is_fp8 ? "FP8" : "BF16");
+                }
+            }
         }
 
         size_t fb1 = 0;
@@ -7025,7 +7063,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         const int32_t* d_bt = g.slot_bt(slot_id);
         const bool can_graph_t1 = (slot_id >= 0 && slot_id < impl_->num_slots && chunk == 1 &&
                                    impl_->use_t1_graphs && !allow_dump && !impl_->record_gdp_hist &&
-                                   g.d_perm_ws != nullptr && !g.ws_on_tail && !impl_->ablate_graphs_off);
+                                   g.d_perm_ws != nullptr && !g.ws_on_tail);
         const bool moe_graph_ablate = impl_->ablate_loaded;
         auto slot_graph_ref = [&](std::vector<cudaGraphExec_t>& vec) -> cudaGraphExec_t& {
             if ((int)vec.size() <= slot_id) vec.resize((size_t)slot_id + 1u, nullptr);
@@ -7745,7 +7783,12 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         const char* e = std::getenv("STRATA_NC_BATCH_MTP");
         return e != nullptr && std::atoi(e) != 0;
     }();
-    if (!bm_enabled) return fallback_plain();
+    static const int bm_max_n = []() {
+        const char* e = std::getenv("STRATA_NC_BATCH_MTP_MAX_N");
+        int v = e ? std::atoi(e) : 3;
+        return (v <= 0) ? 16 : v;
+    }();
+    if (!bm_enabled || N > bm_max_n) return fallback_plain();
     const auto bm_t0 = std::chrono::steady_clock::now();
     // Concurrent-slot MTP speculation (greedy and lossless Leviathan stochastic sampling, up to 2
     // drafts per slot, batched MTP draft + batched trunk verify with per-slot GDP rollback).
@@ -7829,8 +7872,14 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
                                      N, gl.d_final_h, opts_.shortcut_overlap, opts_.promote_thresh, stats_);
         for (int i0 = 0; i0 < N; i0 += cap) {
             const int rc = std::min(cap, N - i0);
-            nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)i0 * (size_t)H, gl.output_w, gl.d_logits, rc,
-                          gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
+            if (gl.d_draft_head_packed && gl.d_draft_head_scale && gl.draft_head_n == cfg.vocab_size && gl.draft_head_k == H) {
+                nc_mxfp4_head_gemv_f32(gl.d_final_h + (size_t)i0 * (size_t)H,
+                                       gl.d_draft_head_packed, gl.d_draft_head_scale,
+                                       gl.d_logits, rc, cfg.vocab_size, H, gl.stream);
+            } else {
+                nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)i0 * (size_t)H, gl.output_w, gl.d_logits, rc,
+                              gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
+            }
             std::vector<int> row_idx((size_t)rc);
             for (int j = 0; j < rc; ++j) row_idx[(size_t)j] = i0 + j;
             std::vector<NcProbDist> dd;
@@ -8945,7 +8994,12 @@ bool NcEngine::draft_mtp(int last_token, int depth, float temp, float top_p, flo
                             opts_.shortcut_overlap, opts_.promote_thresh, stats_,
                             nullptr, &sl.mtp_pos, mbt);
         cur_h = gl.d_final_h;
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
+        if (gl.d_draft_head_packed && gl.d_draft_head_scale && gl.draft_head_n == cfg_.vocab_size && gl.draft_head_k == cfg_.dim) {
+            nc_mxfp4_head_gemv_f32(gl.d_final_h, gl.d_draft_head_packed, gl.d_draft_head_scale,
+                                   gl.d_logits, 1, cfg_.vocab_size, cfg_.dim, gl.stream);
+        } else {
+            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
+        }
         if (temp <= 0.0f) {
             nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
@@ -9263,7 +9317,8 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
                                      std::vector<int>& out_end,
                                      std::vector<int>& out_est_slots,
                                      std::vector<double>& out_stage_s,
-                                     std::string& err) {
+                                     std::string& err,
+                                     bool mtp_active) {
     const int n_gpus = (int)free_vram.size();
     const int n_blocks = cfg.num_blocks();
     if (n_gpus <= 0 || n_blocks < n_gpus || (int)cfg.blocks.size() != n_blocks) {
@@ -9314,19 +9369,22 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
         const int ng  = pf_gdp[(size_t)b] - pf_gdp[(size_t)a];
         const int nd  = pf_dsa[(size_t)b] - pf_dsa[(size_t)a];
         const int ndn = pf_den[(size_t)b] - pf_den[(size_t)a];
-        if (nm == 0 || exp_bytes <= 0.0) {
+        // Last GPU hosts the extra MTP DSA+MoE layer when --mtp 1 is active.
+        const int extra_mtp = (mtp_active && gi == n_gpus - 1) ? 1 : 0;
+        const int nm_vram = nm + extra_mtp;
+        if (nm_vram == 0 || exp_bytes <= 0.0) {
             out_slots = cfg.num_experts;
         } else {
-            out_slots = std::min(cfg.num_experts, (int)std::floor(avail / ((double)nm * exp_bytes)));
+            out_slots = std::min(cfg.num_experts, (int)std::floor(avail / ((double)nm_vram * exp_bytes)));
             if (out_slots < 1) return false;
         }
         const double csc = (gi < (int)compute_scale.size() && compute_scale[(size_t)gi] > 0.1)
                                ? compute_scale[(size_t)gi] : 1.0;
         const double bw_gbs = (gi < (int)pcie_bw_gbs.size() && pcie_bw_gbs[(size_t)gi] > 0.5)
                                   ? pcie_bw_gbs[(size_t)gi] : 12.0;
-        const double comp_non_moe = (ng * kGdpS + nd * kDsaS + ndn * kDenseS) / csc;
-        const double moe_tc = (nm * kMoeTcS) / csc;
-        const double cold_bytes = (double)nm * (double)std::max(0, cfg.num_experts - out_slots) *
+        const double comp_non_moe = (ng * kGdpS + (nd + extra_mtp) * kDsaS + ndn * kDenseS) / csc;
+        const double moe_tc = ((nm + extra_mtp) * kMoeTcS) / csc;
+        const double cold_bytes = (double)(nm + extra_mtp) * (double)std::max(0, cfg.num_experts - out_slots) *
                                   exp_bytes * kColdTouchFrac;
         const double stream_s = cold_bytes / (bw_gbs * 1e9);
         // Overlap model: hot TC compute runs concurrently with H2D streaming of cold batches.

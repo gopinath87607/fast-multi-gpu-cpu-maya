@@ -397,6 +397,14 @@ void nc_extract_candidates_f32(const float* logits, int rows, int V, float cut_d
                                cudaStream_t stream);
 
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
+// ---- Draft-only MXFP4 block-32 LM head (100% lossless when used only in MTP drafting) ----
+void nc_quant_to_mxfp4_blk32(const NcLinearWeight& W, uint8_t* out_packed, uint8_t* out_scale,
+                             cudaStream_t stream);
+
+void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
+                            const uint8_t* W_packed, const uint8_t* W_scale,
+                            float* C, int M, int N, int K, cudaStream_t stream);
+
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream);

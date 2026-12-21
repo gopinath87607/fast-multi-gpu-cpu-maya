@@ -5236,6 +5236,193 @@ __global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
     __threadfence_system();
 }
 
+// ============================================================================
+// Draft-only MXFP4-E2M1 block-32 LM head (for lossless MTP drafting only; trunk
+// verification/sampling remains exact FP8/BF16).
+// ============================================================================
+__device__ __forceinline__ uint32_t d_f32_to_e2m1_nib(float x) {
+    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    uint32_t mag = 0u;
+    if (a >= 5.0f)      mag = 7u; // 6.0
+    else if (a >= 3.5f) mag = 6u; // 4.0
+    else if (a >= 2.5f) mag = 5u; // 3.0
+    else if (a >= 1.75f) mag = 4u; // 2.0
+    else if (a >= 1.25f) mag = 3u; // 1.5
+    else if (a >= 0.75f) mag = 2u; // 1.0
+    else if (a >= 0.25f) mag = 1u; // 0.5
+    return sign | mag;
+}
+
+template <bool FROM_FP8>
+__global__ void __launch_bounds__(128, 4) k_quant_to_mxfp4_blk32(
+    const uint8_t* __restrict__ W_fp8,
+    const uint8_t* __restrict__ W_e8m0,
+    const __nv_bfloat16* __restrict__ W_bf16,
+    uint8_t* __restrict__ out_packed,
+    uint8_t* __restrict__ out_scale,
+    int64_t total_blocks) {
+
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int64_t blk     = (int64_t)blockIdx.x * 4 + warp_in_blk;
+    if (blk >= total_blocks) return;
+
+    const int64_t idx = (blk << 5) + lane;
+    float v;
+    if constexpr (FROM_FP8) {
+        v = d_fp8_e4m3_to_f32(W_fp8[idx]) * d_e8m0_to_f32(W_e8m0[blk]);
+    } else {
+        v = nc_bf16_to_f32_dev(W_bf16[idx]);
+    }
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    uint8_t e = 0;
+    float inv_s = 0.0f;
+    if (amax > 0.0f) {
+        int exp_i = (int)ceilf(log2f(fmaxf(amax, 1e-30f) / 6.0f)) + 127;
+        if (exp_i < 1) exp_i = 1;
+        if (exp_i > 254) exp_i = 254;
+        e = (uint8_t)exp_i;
+        inv_s = ldexpf(1.0f, 127 - exp_i);
+    }
+    const uint32_t nib = d_f32_to_e2m1_nib(v * inv_s);
+    const uint32_t nib_hi = __shfl_down_sync(0xFFFFFFFFu, nib, 1);
+    if ((lane & 1) == 0) {
+        out_packed[(blk << 4) + (lane >> 1)] = (uint8_t)(nib | (nib_hi << 4));
+    }
+    if (lane == 0) {
+        out_scale[blk] = e;
+    }
+}
+
+void nc_quant_to_mxfp4_blk32(const NcLinearWeight& W, uint8_t* out_packed, uint8_t* out_scale,
+                             cudaStream_t stream) {
+    if (!out_packed || !out_scale || (W.K & 31) != 0 || W.N <= 0 || W.K <= 0) return;
+    const int64_t total_blocks = (int64_t)W.N * (W.K >> 5);
+    const int grid = (int)((total_blocks + 3) / 4);
+    if (W.is_fp8 && W.fp8 && W.e8m0) {
+        k_quant_to_mxfp4_blk32<true><<<grid, 128, 0, stream>>>(
+            W.fp8, W.e8m0, nullptr, out_packed, out_scale, total_blocks);
+    } else if (W.bf16) {
+        k_quant_to_mxfp4_blk32<false><<<grid, 128, 0, stream>>>(
+            nullptr, nullptr, W.bf16, out_packed, out_scale, total_blocks);
+    }
+}
+
+// M=1 fast path: 4 rows per warp (reuses each uint4 BF16 activation load 4x across vocab rows).
+__global__ void __launch_bounds__(128, 8) k_mxfp4_head_gemv_m1_4r(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_packed,
+    const uint8_t* __restrict__ W_scale,
+    float* __restrict__ C,
+    int N, int K) {
+
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row0        = (blockIdx.x * 4 + warp_in_blk) * 4;
+    if (row0 >= N) return;
+
+    const int n_blocks = K >> 5;
+    const uint4* xp = reinterpret_cast<const uint4*>(A);
+    const uint4* w0 = reinterpret_cast<const uint4*>(W_packed + (int64_t)row0 * (K >> 1));
+    const uint8_t* s0 = W_scale + (int64_t)row0 * n_blocks;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        const uint4* x4 = xp + (blk << 2);
+        const uint4 x0 = __ldg(x4 + 0);
+        const uint4 x1 = __ldg(x4 + 1);
+        const uint4 x2 = __ldg(x4 + 2);
+        const uint4 x3 = __ldg(x4 + 3);
+
+        auto dot_row = [&](int r_off) {
+            const uint4 wv = __ldg(w0 + (int64_t)r_off * n_blocks + blk);
+            const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(s0 + (int64_t)r_off * n_blocks + blk));
+            float b = dot8_mxfp4_2x_bf16x8(wv.x, x0)
+                    + dot8_mxfp4_2x_bf16x8(wv.y, x1)
+                    + dot8_mxfp4_2x_bf16x8(wv.z, x2)
+                    + dot8_mxfp4_2x_bf16x8(wv.w, x3);
+            return b * sc_half;
+        };
+        acc0 += dot_row(0);
+        if (row0 + 1 < N) acc1 += dot_row(1);
+        if (row0 + 2 < N) acc2 += dot_row(2);
+        if (row0 + 3 < N) acc3 += dot_row(3);
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    acc2 = warp_reduce_sum(acc2);
+    acc3 = warp_reduce_sum(acc3);
+    if (lane == 0) {
+        C[row0] = acc0;
+        if (row0 + 1 < N) C[row0 + 1] = acc1;
+        if (row0 + 2 < N) C[row0 + 2] = acc2;
+        if (row0 + 3 < N) C[row0 + 3] = acc3;
+    }
+}
+
+// Multi-row path (M=2..16): 1 row per warp, loads each MXFP4 weight block ONCE for all M batch rows.
+template <int MAX_M>
+__global__ void __launch_bounds__(128, 4) k_mxfp4_head_gemv_vec(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_packed,
+    const uint8_t* __restrict__ W_scale,
+    float* __restrict__ C,
+    int M, int N, int K) {
+
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row         = blockIdx.x * 4 + warp_in_blk;
+    if (row >= N) return;
+
+    const int n_blocks = K >> 5;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_packed + (int64_t)row * (K >> 1));
+    const uint8_t* s_row = W_scale + (int64_t)row * n_blocks;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        const uint4 wv = __ldg(w_row + blk);
+        const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(s_row + blk));
+        const int x_off = blk << 2;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= M) break;
+            const uint4* xp = reinterpret_cast<const uint4*>(A + (int64_t)m * K) + x_off;
+            acc[m] += dot32_mxfp4_bf16(wv, sc_half, xp);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        float s = warp_reduce_sum(acc[m]);
+        if (lane == 0) C[(int64_t)m * N + row] = s;
+    }
+}
+
+void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
+                            const uint8_t* W_packed, const uint8_t* W_scale,
+                            float* C, int M, int N, int K, cudaStream_t stream) {
+    if (!A || !W_packed || !W_scale || !C || M <= 0 || N <= 0 || (K & 31) != 0) return;
+    if (M == 1) {
+        k_mxfp4_head_gemv_m1_4r<<<(N + 15) / 16, 128, 0, stream>>>(A, W_packed, W_scale, C, N, K);
+    } else if (M <= 8) {
+        k_mxfp4_head_gemv_vec<8><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = (M - m0 < 16) ? (M - m0) : 16;
+            k_mxfp4_head_gemv_vec<16><<<(N + 3) / 4, 128, 0, stream>>>(
+                A + (int64_t)m0 * K, W_packed, W_scale, C + (int64_t)m0 * N, mc, N, K);
+        }
+    }
+}
+
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream) {

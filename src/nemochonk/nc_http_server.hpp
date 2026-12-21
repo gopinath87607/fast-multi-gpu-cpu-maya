@@ -2031,6 +2031,10 @@ inline int run_openai_http_server(NcEngine& eng,
 
         auto last_eprof_flush = std::chrono::steady_clock::now();
         for (;;) {
+            if (stop_sched.load(std::memory_order_acquire) ||
+                (stop_flag && stop_flag->load(std::memory_order_acquire))) {
+                break;
+            }
             {
                 const auto now_ep = std::chrono::steady_clock::now();
                 if (std::chrono::duration<double>(now_ep - last_eprof_flush).count() >= 300.0) {
@@ -2639,6 +2643,22 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             if (sched_mode == 2 && burst_decoding && burst_dec_left > 0) --burst_dec_left;
             sync_live_metrics(q_left);
+        }
+        // Wake any in-flight or queued HTTP client threads so shutdown drains cleanly without hanging.
+        for (int i = 0; i < S; ++i) {
+            if (slots[(size_t)i]) finish_slot(i, true, false, "");
+        }
+        std::deque<std::shared_ptr<HttpGenJob>> leftover;
+        {
+            std::lock_guard<std::mutex> lk(sched_mu);
+            leftover.swap(pending_jobs);
+        }
+        for (auto& j : leftover) {
+            {
+                std::lock_guard<std::mutex> lk(j->mu);
+                j->done = true;
+            }
+            j->cv.notify_all();
         }
     });
     struct SchedGuard {
@@ -3712,6 +3732,15 @@ inline int run_openai_http_server(NcEngine& eng,
     }
 
     nc_close_sock(srv);
+    stop_sched.store(true, std::memory_order_release);
+    sched_cv.notify_all();
+    if (sched_thread.joinable()) sched_thread.join();
+    // Wait briefly for detached HTTP client threads to unwind before destroying server stack locals.
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (active_conns.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #ifdef _WIN32
     WSACleanup();
 #endif
