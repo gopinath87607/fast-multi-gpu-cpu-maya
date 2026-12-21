@@ -2,7 +2,7 @@
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
 import {SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
-import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, toast} from "./state.js";
+import {P, PENALTIES, S, busyCount, busyOf, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, syncBusy, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
@@ -137,7 +137,7 @@ export function newChat() {
   focusInput();
 }
 export async function deleteChat(c) {
-  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (busyOf(c)) { toast("warn", "Still writing", "Stop the answer in this chat first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken) {
@@ -299,7 +299,8 @@ export function estimateTokens(msgs, c = S.current) {   // an older server witho
 // while an answer is written in the open chat: the server's live count (every poll)
 export function liveCtx() {
   const live = S.metrics && S.metrics.live;
-  if (!S.busy || S.busy.chat !== S.current || !live || live.state === "idle" || live.prompt_tokens == null) return null;
+  if (!busyOf(S.current) || !live || live.state === "idle" || live.prompt_tokens == null) return null;
+  if (busyCount() > 1) return null;   // multi-chat mode: fall back to /api/tokens per chat rather than another slot's count
   return {tokens: live.prompt_tokens + (live.generated || 0), approx: false, why: "This request"};
 }
 export function updateCtxMeter() {
@@ -408,7 +409,9 @@ export async function answer(resumeJob = null) {
     messages.push(m);
   }
   const controller = new AbortController();
-  S.busy = {controller, msg: m, chat, job: resumeJob || undefined};
+  const entry = {controller, msg: m, chat, job: resumeJob || undefined, startedAt: Date.now()};
+  S.busyMap.set(chat, entry);
+  syncBusy();
   emit();
   scrollDown(true);
 
@@ -472,7 +475,7 @@ export async function answer(resumeJob = null) {
         nRecv++;
         if (j.id && !jobId) {
           jobId = j.id;
-          S.busy.job = jobId;
+          entry.job = jobId;
           m.job = jobId;
           m.pending = true;
           saveChat(chat);                                     // a reload can take this answer back up
@@ -566,17 +569,18 @@ export async function answer(resumeJob = null) {
   else { delete m.pending; delete m.job; delete m.lost; }
   if (m._md) m._md = null;
   ended = true;
-  S.busy = null;
+  if (S.busyMap.get(chat) === entry) S.busyMap.delete(chat);
+  syncBusy();
   saveChat(chat);
   emit();
   if (chat === S.current) { scrollDown(); updateCtxMeter(); }
-  resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
+  resumePending();
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
 // connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
 export function resumePending(again = false) {
-  const ms = S.current.messages, m = ms[ms.length - 1];
-  if (!S.busy && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
+  const c = S.current, ms = c.messages, m = ms[ms.length - 1];
+  if (!busyOf(c) && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) resumePending(true); });
 if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
@@ -585,8 +589,8 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
 export async function send() {
   const text = S.draft.trim();
   if (S.reload) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
-  if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
+  if ((!text && !S.attachments.length) || busyOf(c)) return;
   if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
@@ -600,14 +604,14 @@ export async function send() {
   await answer();
 }
 export function regenerate() {
-  const ms = S.current.messages;
-  if (S.busy || S.reload) return;
+  const c = S.current, ms = c.messages;
+  if (busyOf(c) || S.reload) return;
   while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
   if (!ms.length) return;
   answer();
 }
 export function editMessage(i) {
-  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (busyOf(S.current)) { toast("warn", "Still writing", "Stop the answer in this chat first."); return; }
   const m = S.current.messages[i];
   S.editIndex = i;
   S.draft = m.text || "";
@@ -624,10 +628,9 @@ export function cancelEdit(clear = true) {
   emit();
   updateCtxMeter();
 }
-export function stopAnswer() {
-  const b = S.busy;
+export function stopAnswer(c = S.current) {
+  const b = busyOf(c);
   if (!b) return;
-  // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();
 }
@@ -742,7 +745,7 @@ export async function clearBrowser() {
   if (!ok) return;
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {
-    for (const k of Object.keys(localStorage)) if ((k.startsWith("maya.") || k.startsWith("strata.")) && k !== "maya.theme" && k !== "maya.scheme") localStorage.removeItem(k);
+    for (const k of Object.keys(localStorage)) if ((k.startsWith("maya.") || k.startsWith("strata.") || k.startsWith("fastmaya.")) && k !== "maya.theme" && k !== "maya.scheme" && k !== "fastmaya.theme" && k !== "fastmaya.scheme") localStorage.removeItem(k);
   } catch (e) { /* ignore */ }
   location.reload();
 }

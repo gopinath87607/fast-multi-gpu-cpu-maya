@@ -3,7 +3,7 @@
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, timeStr, tokfmt} from "./lib.js";
-import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {LEVELS, P, PRESET_NAMES, S, busyCount, busyOf, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, levelLeftAtDefault, newChat, painters,
         regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
@@ -196,9 +196,10 @@ class Answer extends Component {
   }
   update({m, last}, force) {
     if (!this.base) return;
-    const streaming = !!S.busy && S.busy.msg === m;
+    const cb = busyOf(S.current);
+    const streaming = !!cb && cb.msg === m;
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
+                 m.error, m.meta, m.stopped, streaming, last, !!cb, P.show].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     const det = this.det;
@@ -242,7 +243,7 @@ class Answer extends Component {
       this.pop.replaceChildren(...lines.map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
     }
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last;   // the last answer only, when nothing runs
+    acts.querySelector("[data-a=regen]").hidden = streaming || !!cb || !last;   // the last answer only, when this chat is idle
     acts.hidden = streaming;
   }
   render() {
@@ -278,9 +279,10 @@ function Thread() {
     const f = painters.get(m);
     if (f) f();
   };
+  const cb = busyOf(S.current);
   return html`<div class="thread" onClick=${click}>
     ${ms.map((m, i) => m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
-                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`)}
+                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!cb}/>`)}
   </div>`;
 }
 
@@ -352,8 +354,8 @@ function Composer({center}) {
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const compactW = useRef(0);
   const text = S.draft;
-  const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const mine = !!busyOf(S.current);
+  const canSend = (text.trim() || S.attachments.length) && !mine && !S.reload;
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
@@ -405,9 +407,14 @@ function Composer({center}) {
 }
 function note() {
   if (S.hint) return S.hint;
-  if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
-  return S.health.mcp_tools && mcpOn() ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web."
-                                       : "Runs on this machine. Nothing leaves it.";
+  const n = busyCount(), mine = !!busyOf(S.current), others = n - (mine ? 1 : 0);
+  const maxSlots = (S.metrics && S.metrics.engine && S.metrics.engine.total_slots) || 0;
+  if (others > 0) {
+    return `${others} other ${others === 1 ? "chat is" : "chats are"} streaming in parallel` +
+      (mine ? "." : ` — send here to run concurrently${maxSlots > 1 ? ` (up to ${maxSlots} slots)` : ""}.`);
+  }
+  return S.health.mcp_tools && mcpOn() ? "Runs locally via FastMaya. Nothing leaves this machine unless an enabled MCP tool reaches the web."
+                                       : "Runs locally via FastMaya. Nothing leaves this machine.";
 }
 
 // ------------------------------------------------------------------ a new chat: the model, the box, ideas

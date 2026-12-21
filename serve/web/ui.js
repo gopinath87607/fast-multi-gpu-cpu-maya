@@ -8,9 +8,18 @@ export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
     <use href=${`${SPRITE}#i-${name}`}/></svg>`;
 
-// the Maya logo (the white M with its dots on indigo - the same picture as the tab and home-screen icons)
+// FastMaya geometric brand mark (parallel GPU+CPU lightning prism, cyan -> emerald gradient)
 export const MayaMark = ({size = 28}) => html`
-  <img class="maya-mark" src="web/icon-192.png" width=${size} height=${size} alt="" aria-hidden="true"/>`;
+  <svg class="maya-mark" viewBox="0 0 36 36" width=${size} height=${size} role="img" aria-hidden="true">
+    <defs>
+      <linearGradient id="fm-grad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="var(--st-accent)"/>
+        <stop offset="100%" stop-color="var(--st-accent-2)"/>
+      </linearGradient>
+    </defs>
+    <rect width="36" height="36" rx="10" fill="url(#fm-grad)"/>
+    <path d="M20.5 6.5L10.5 20h7l-2 9.5L25.5 16h-7l2-9.5z" fill="var(--st-accent-ink)" opacity=".92"/>
+  </svg>`;
 
 export function ModelLogo({model, size = 32, cls = ""}) {
   const l = modelLogo(model);

@@ -1,6 +1,6 @@
-/* Project Maya UI - design tokens, v2: neutral grays with Maya's violet as the one accent.
-   Dark is the default (:root); light with <html data-theme="light">.  The page sets data-theme before its first paint
-   from the saved choice ("maya.theme": dark, light or system).  Every name keeps the --st-* prefix. */
+/* FastMaya UI - design tokens (fast-multi-gpu-cpu-maya):
+   Default dark palette "Aurora" (obsidian slate + electric cyan & emerald), plus "Ember" (carbon + copper/amber)
+   and "Midnight" (deep indigo + emerald). Light mode uses cool alabaster + deep teal-cyan. */
 
 /* Outfit (SIL Open Font License 1.1, serve/web/fonts/OFL.txt): one variable font, weights 100-900 */
 @font-face{font-family:"Outfit";src:url("../fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:100 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
@@ -29,164 +29,174 @@
   /* layout */
   --maya-side:312px; --maya-read:768px;
 
-  /* color - dark (the default) */
-  --st-side:#111114;            /* the sidebar */
-  --st-bg:#19191d;              /* the page */
-  --st-surface:#222227;         /* the message box, cards, menus, dialogs */
-  --st-surface-2:#2a2a30;       /* a user's message, hover, chips */
-  --st-surface-3:#34343b;       /* tracks, a disabled send */
-  --st-open:rgba(255,255,255,.08);   /* the open chat's row, the open section: a wash, so it reads on the glass sidebar */
-  --st-glass-hover:rgba(255,255,255,.05);   /* hover on the glass sidebar */
-  --st-side-glass:color-mix(in srgb,#111114 88%,transparent);   /* the sidebar's glass: its own color, a little see-through */
-  --st-glass-sheen:rgba(255,255,255,.035);  /* the glass's light at the top */
-  --st-glass-edge:rgba(255,255,255,.06);    /* its right edge */
-  --st-line:#2e2e35;
-  --st-line-strong:#3d3d46;
-  /* the grouped look: cards and inset groups are fills, not outlines; a row's hairline inside a group; a strip set into a
-     card; the fill of a quiet button or a field; the selected choice of a segmented control */
-  --st-card:#222227;
-  --st-inset:#1b1b20;
-  --st-hair:#2e2e35;
-  --st-fill:#2a2a30;
-  --st-fill-hover:#34343b;
-  --st-seg-on:#3a3550;
+  /* color - dark default: Aurora (obsidian slate + electric cyan & emerald) */
+  --st-side:#070a0f;
+  --st-bg:#0a0e14;
+  --st-surface:#111722;
+  --st-surface-2:#172030;
+  --st-surface-3:#1e2a3f;
+  --st-open:rgba(34,211,238,.10);
+  --st-glass-hover:rgba(255,255,255,.05);
+  --st-side-glass:color-mix(in srgb,#070a0f 86%,transparent);
+  --st-glass-sheen:rgba(34,211,238,.055);
+  --st-glass-edge:rgba(34,211,238,.11);
+  --st-line:#1e2a3d;
+  --st-line-strong:#2b3b54;
+  --st-card:#111722;
+  --st-inset:#0c111a;
+  --st-hair:#1d283b;
+  --st-fill:#172030;
+  --st-fill-hover:#1f2b40;
+  --st-seg-on:#163344;
   --st-seg-shadow:none;
-  --st-ink:#ececf1;
-  --st-ink-soft:#c9c9d3;
-  --st-ink-muted:#9d9daa;
+  --st-ink:#e6eef8;
+  --st-ink-soft:#b4c3d8;
+  --st-ink-muted:#7d91ad;
 
-  --st-accent:#8b7cff;
-  --st-accent-2:#38bdf8;        /* the second stop of the logo's gradient (the logo only) */
-  --st-accent-hover:#9d90ff;
-  --st-accent-ink:#0b0c18;      /* text on the accent */
-  --st-accent-text:#b4aaff;     /* the accent as text */
-  --st-accent-tint:rgba(139,124,255,.14);
-  --st-focus:#a397ff;
+  --st-accent:#22d3ee;
+  --st-accent-2:#10b981;
+  --st-accent-hover:#4de0f5;
+  --st-accent-ink:#041318;
+  --st-accent-text:#67e8f9;
+  --st-accent-tint:rgba(34,211,238,.14);
+  --st-focus:#22d3ee;
 
   --st-info:#38bdf8;   --st-info-tint:rgba(56,189,248,.13);   --st-info-text:#7dd3fc;
-  --st-ok:#34d399;     --st-ok-tint:rgba(52,211,153,.13);     --st-ok-text:#6ee7b7;
-  --st-warn:#fbbf24;   --st-warn-tint:rgba(251,191,36,.13);   --st-warn-text:#fcd34d;
+  --st-ok:#10b981;     --st-ok-tint:rgba(16,185,129,.14);     --st-ok-text:#6ee7b7;
+  --st-warn:#f59e0b;   --st-warn-tint:rgba(245,158,11,.14);   --st-warn-text:#fcd34d;
   --st-danger:#fb7185; --st-danger-tint:rgba(251,113,133,.13); --st-danger-text:#fda4af;
 
-  --st-code-bg:#0f0f12; --st-code-head:#18181c; --st-code-ink:#e4e6f8; --st-code-dim:#9aa0c8;
+  --st-code-bg:#06090e; --st-code-head:#0e1520; --st-code-ink:#dbeafe; --st-code-dim:#7e98b8;
 
   --st-shadow-box:none;
-  --st-shadow-pop:0 0 0 1px #3d3d46,0 12px 32px rgba(0,0,0,.45);
-  --st-shadow-soft:0 0 0 1px #34343b,0 4px 14px rgba(0,0,0,.16);   /* (a small popover: an edge, a light lift) */
-  --st-shadow-sheet:0 -12px 40px rgba(0,0,0,.45);
-  --st-scrim:rgba(0,0,0,.55);
-  --st-push-dim:rgba(0,0,0,.42);   /* the page's edge beside the phone's chats */
-  --st-glass-bg:rgba(48,48,56,.42); --st-glass-line:rgba(255,255,255,.14);
-  --st-glass-bar:rgba(25,25,29,.74); --st-bar-shadow:0 6px 18px rgba(0,0,0,.32);   /* the phone's top bar */
+  --st-shadow-pop:0 0 0 1px #2b3b54,0 14px 36px rgba(0,0,0,.55);
+  --st-shadow-soft:0 0 0 1px #1e2a3d,0 4px 16px rgba(0,0,0,.22);
+  --st-shadow-sheet:0 -12px 40px rgba(0,0,0,.55);
+  --st-scrim:rgba(2,6,12,.62);
+  --st-push-dim:rgba(2,6,12,.48);
+  --st-glass-bg:rgba(23,32,48,.52); --st-glass-line:rgba(125,211,252,.16);
+  --st-glass-bar:rgba(10,14,20,.78); --st-bar-shadow:0 6px 20px rgba(0,0,0,.38);
   --st-switch-knob:#ffffff;
 
-  /* the names the earlier page used (kept so nothing reads an unset variable) */
   --st-line-soft:var(--st-line); --st-icon:var(--st-ink-soft);
-  --st-bg-glow-1:transparent; --st-bg-glow-2:transparent;
+  --st-bg-glow-1:rgba(34,211,238,.11); --st-bg-glow-2:rgba(16,185,129,.08);
   --st-sh-card:none; --st-sh-bar:var(--st-shadow-pop); --st-sh-pop:var(--st-shadow-pop); --st-glow:none;
   color-scheme:dark;
 }
 
 /* color - light */
 [data-theme="light"]{
-  --st-side:#f7f7f9;
-  --st-bg:#ffffff;
+  --st-side:#eef3f8;
+  --st-bg:#f7fafc;
   --st-surface:#ffffff;
-  --st-surface-2:#f2f2f5;
-  --st-surface-3:#e8e8ed;
-  --st-open:rgba(24,24,29,.06);
-  --st-glass-hover:rgba(24,24,29,.04);
-  --st-side-glass:color-mix(in srgb,#f7f7f9 88%,transparent);
-  --st-glass-sheen:rgba(255,255,255,.6);
-  --st-glass-edge:rgba(255,255,255,.8);
-  --st-line:#e6e6eb;
-  --st-line-strong:#d4d4dc;
-  --st-card:#f5f5f7;
-  --st-inset:#ffffff;
-  --st-hair:#e4e4ea;
-  --st-fill:#e9e9ee;
-  --st-fill-hover:#dedee5;
+  --st-surface-2:#edf2f7;
+  --st-surface-3:#dfe8f1;
+  --st-open:rgba(8,145,178,.10);
+  --st-glass-hover:rgba(15,23,42,.04);
+  --st-side-glass:color-mix(in srgb,#eef3f8 88%,transparent);
+  --st-glass-sheen:rgba(255,255,255,.72);
+  --st-glass-edge:rgba(15,23,42,.08);
+  --st-line:#d8e2ec;
+  --st-line-strong:#bcccdc;
+  --st-card:#ffffff;
+  --st-inset:#f1f5f9;
+  --st-hair:#e2e8f0;
+  --st-fill:#e7eef5;
+  --st-fill-hover:#dce6f0;
   --st-seg-on:#ffffff;
-  --st-seg-shadow:0 1px 3px rgba(24,24,29,.12),0 0 0 .5px rgba(24,24,29,.06);
-  --st-ink:#18181d;
-  --st-ink-soft:#3a3a44;
-  --st-ink-muted:#676773;
+  --st-seg-shadow:0 1px 3px rgba(15,23,42,.10),0 0 0 .5px rgba(15,23,42,.06);
+  --st-ink:#0f172a;
+  --st-ink-soft:#334155;
+  --st-ink-muted:#64748b;
 
-  --st-accent:#6d5cf6;
-  --st-accent-2:#0ea5e9;
-  --st-accent-hover:#5a48e8;
+  --st-accent:#0891b2;
+  --st-accent-2:#059669;
+  --st-accent-hover:#0e7490;
   --st-accent-ink:#ffffff;
-  --st-accent-text:#5143d9;
-  --st-accent-tint:#f0eeff;
-  --st-focus:#6d5cf6;
+  --st-accent-text:#0e7490;
+  --st-accent-tint:#e0f7fa;
+  --st-focus:#0891b2;
 
   --st-info:#0284c7;   --st-info-tint:#e0f2fe;   --st-info-text:#0369a1;
-  --st-ok:#10b981;     --st-ok-tint:#e7f8f1;     --st-ok-text:#047857;
+  --st-ok:#059669;     --st-ok-tint:#d1fae5;     --st-ok-text:#047857;
   --st-warn:#d97706;   --st-warn-tint:#fef3c7;   --st-warn-text:#92400e;
   --st-danger:#e11d48; --st-danger-tint:#ffe4e9; --st-danger-text:#be123c;
 
-  --st-code-bg:#17171b; --st-code-head:#222228;
+  --st-code-bg:#0f172a; --st-code-head:#1e293b;
 
-  --st-shadow-box:0 1px 2px rgba(24,24,29,.04),0 6px 24px rgba(24,24,29,.06);
-  --st-shadow-pop:0 0 0 1px #d4d4dc,0 12px 32px rgba(24,24,29,.12);
-  --st-shadow-soft:0 0 0 1px #e6e6eb,0 4px 14px rgba(24,24,29,.05);
-  --st-shadow-sheet:0 -12px 40px rgba(24,24,29,.16);
-  --st-scrim:rgba(24,24,29,.35);
-  --st-push-dim:rgba(24,24,29,.16);
-  --st-glass-bg:rgba(255,255,255,.55); --st-glass-line:rgba(24,24,29,.10);
-  --st-glass-bar:rgba(255,255,255,.76); --st-bar-shadow:0 6px 18px rgba(24,24,29,.08);
+  --st-shadow-box:0 1px 2px rgba(15,23,42,.04),0 6px 24px rgba(15,23,42,.06);
+  --st-shadow-pop:0 0 0 1px #cbd5e1,0 12px 32px rgba(15,23,42,.12);
+  --st-shadow-soft:0 0 0 1px #e2e8f0,0 4px 14px rgba(15,23,42,.05);
+  --st-shadow-sheet:0 -12px 40px rgba(15,23,42,.16);
+  --st-scrim:rgba(15,23,42,.35);
+  --st-push-dim:rgba(15,23,42,.16);
+  --st-glass-bg:rgba(255,255,255,.65); --st-glass-line:rgba(15,23,42,.10);
+  --st-glass-bar:rgba(247,250,252,.80); --st-bar-shadow:0 6px 18px rgba(15,23,42,.08);
+  --st-bg-glow-1:rgba(8,145,178,.08); --st-bg-glow-2:rgba(5,150,105,.06);
   color-scheme:light;
 }
 
-/* the Violet colours (Settings > General > Colours, <html data-scheme="violet">): the earlier dashboard's violet-tinted
-   surfaces and the page's two glows (violet top left, sky bottom right), in the dark theme and the light one; the glass
-   sidebar takes its tint, so the glows show through it */
-:root[data-scheme="violet"]:not([data-theme="light"]){
-  --st-side:#0c0d20;
-  --st-side-glass:color-mix(in srgb,#0c0d20 80%,transparent);
-  --st-bg:#090a14;
-  --st-surface:#11132a;
-  --st-surface-2:#171a34;
-  --st-surface-3:#1e2240;
-  --st-line:#252a4a;
-  --st-line-strong:#323865;
-  --st-card:#11132a;
-  --st-inset:#0c0e20;
-  --st-hair:#232847;
-  --st-fill:#1b1e3a;
-  --st-fill-hover:#242849;
-  --st-seg-on:#2e2c5e;
-  --st-ink:#eceefe;
-  --st-ink-soft:#c3c7e6;
-  --st-ink-muted:#8a8fb4;
-  --st-code-bg:#07080f; --st-code-head:#0f1122;
-  --st-shadow-pop:0 0 0 1px #323865,0 22px 60px rgba(0,0,0,.6);
-  --st-glass-bg:rgba(30,34,64,.42); --st-glass-bar:rgba(9,10,20,.74);
-  --st-bg-glow-1:rgba(124,108,255,.16); --st-bg-glow-2:rgba(14,165,233,.10);
+/* Aurora ambient glow (default scheme) */
+:root:not([data-scheme="ember"]):not([data-scheme="midnight"]) body,
+:root[data-scheme="aurora"] body{
+  background:radial-gradient(920px 600px at 0% -10%,var(--st-bg-glow-1),transparent 60%),
+             radial-gradient(760px 560px at 110% 110%,var(--st-bg-glow-2),transparent 60%),var(--st-bg);
+  background-attachment:fixed;
 }
-:root[data-scheme="violet"][data-theme="light"]{
-  --st-side:#eeeef8;
-  --st-side-glass:color-mix(in srgb,#eeeef8 80%,transparent);
-  --st-bg:#f4f4fa;
-  --st-surface:#ffffff;
-  --st-surface-2:#f0f0f8;
-  --st-surface-3:#e8e8f4;
-  --st-line:#e0e1ef;
-  --st-line-strong:#cfd1e6;
-  --st-card:#ffffff;
-  --st-inset:#f4f4fa;
-  --st-hair:#e6e7f2;
-  --st-fill:#ebebf5;
-  --st-fill-hover:#e0e0ee;
-  --st-ink:#14152b;
-  --st-ink-soft:#33365a;
-  --st-ink-muted:#62668a;
-  --st-glass-bar:rgba(244,244,250,.76);
-  --st-bg-glow-1:rgba(109,92,246,.10); --st-bg-glow-2:rgba(14,165,233,.08);
+:root:not([data-scheme="ember"]):not([data-scheme="midnight"]) .shell > .chat,
+:root:not([data-scheme="ember"]):not([data-scheme="midnight"]) .shell > .mon,
+:root[data-scheme="aurora"] .shell > .chat,
+:root[data-scheme="aurora"] .shell > .mon{ background:transparent; }
+
+/* Ember scheme: carbon graphite + warm copper/amber */
+:root[data-scheme="ember"]:not([data-theme="light"]){
+  --st-side:#0c0a09; --st-bg:#12100e; --st-surface:#1c1917; --st-surface-2:#26221e; --st-surface-3:#312c27;
+  --st-side-glass:color-mix(in srgb,#0c0a09 86%,transparent);
+  --st-glass-sheen:rgba(249,115,22,.05); --st-glass-edge:rgba(251,146,60,.11);
+  --st-line:#2e2823; --st-line-strong:#443b33; --st-card:#1c1917; --st-inset:#141210; --st-hair:#2b2520;
+  --st-fill:#26221e; --st-fill-hover:#312c27; --st-seg-on:#422a17;
+  --st-open:rgba(249,115,22,.12);
+  --st-ink:#f5efe9; --st-ink-soft:#d6cabf; --st-ink-muted:#9f8f82;
+  --st-accent:#f97316; --st-accent-2:#facc15; --st-accent-hover:#fb923c; --st-accent-ink:#1c0e04;
+  --st-accent-text:#fdba74; --st-accent-tint:rgba(249,115,22,.15); --st-focus:#fb923c;
+  --st-bg-glow-1:rgba(249,115,22,.11); --st-bg-glow-2:rgba(245,158,11,.07);
 }
-:root[data-scheme="violet"] body{
+:root[data-scheme="ember"][data-theme="light"]{
+  --st-side:#f6f1ec; --st-bg:#fcfaf7; --st-surface:#ffffff; --st-surface-2:#f2ebe4; --st-surface-3:#e6ddd3;
+  --st-open:rgba(234,88,12,.10); --st-line:#e2d7cc; --st-line-strong:#cbbba9; --st-hair:#e8ded4;
+  --st-accent:#ea580c; --st-accent-2:#d97706; --st-accent-hover:#c2410c; --st-accent-ink:#ffffff;
+  --st-accent-text:#c2410c; --st-accent-tint:#ffedd5; --st-focus:#ea580c;
+  --st-bg-glow-1:rgba(234,88,12,.08); --st-bg-glow-2:rgba(217,119,6,.06);
+}
+:root[data-scheme="ember"] body{
+  background:radial-gradient(900px 600px at 0% -10%,var(--st-bg-glow-1),transparent 60%),
+             radial-gradient(760px 560px at 110% 110%,var(--st-bg-glow-2),transparent 60%),var(--st-bg);
+  background-attachment:fixed;
+}
+:root[data-scheme="ember"] .shell > .chat, :root[data-scheme="ember"] .shell > .mon{ background:transparent; }
+
+/* Midnight scheme: deep indigo + emerald */
+:root[data-scheme="midnight"]:not([data-theme="light"]){
+  --st-side:#0a0c18; --st-side-glass:color-mix(in srgb,#0a0c18 82%,transparent);
+  --st-bg:#070913; --st-surface:#10142a; --st-surface-2:#171c38; --st-surface-3:#1e2547;
+  --st-line:#242b4d; --st-line-strong:#323c69; --st-card:#10142a; --st-inset:#0b0e1e; --st-hair:#212747;
+  --st-fill:#171c38; --st-fill-hover:#20274a; --st-seg-on:#22315c;
+  --st-open:rgba(52,211,153,.11);
+  --st-ink:#edf0ff; --st-ink-soft:#c0c6e8; --st-ink-muted:#858db8;
+  --st-accent:#6366f1; --st-accent-2:#34d399; --st-accent-hover:#818cf8; --st-accent-ink:#070913;
+  --st-accent-text:#a5b4fc; --st-accent-tint:rgba(99,102,241,.15); --st-focus:#818cf8;
+  --st-bg-glow-1:rgba(99,102,241,.16); --st-bg-glow-2:rgba(52,211,153,.10);
+}
+:root[data-scheme="midnight"][data-theme="light"]{
+  --st-side:#eef0f9; --st-bg:#f5f6fc; --st-surface:#ffffff; --st-surface-2:#ecedf7; --st-surface-3:#e0e2f2;
+  --st-line:#dcdfee; --st-line-strong:#c4c8e0; --st-hair:#e3e5f2;
+  --st-accent:#4f46e5; --st-accent-2:#059669; --st-accent-hover:#4338ca; --st-accent-ink:#ffffff;
+  --st-accent-text:#4338ca; --st-accent-tint:#e0e7ff; --st-focus:#4f46e5;
+  --st-bg-glow-1:rgba(79,70,229,.10); --st-bg-glow-2:rgba(5,150,105,.08);
+}
+:root[data-scheme="midnight"] body{
   background:radial-gradient(900px 600px at 0% -10%,var(--st-bg-glow-1),transparent 60%),
              radial-gradient(800px 600px at 110% 110%,var(--st-bg-glow-2),transparent 60%),var(--st-bg);
   background-attachment:fixed;
 }
-:root[data-scheme="violet"] .shell > .chat, :root[data-scheme="violet"] .shell > .mon{ background:transparent; }
+:root[data-scheme="midnight"] .shell > .chat, :root[data-scheme="midnight"] .shell > .mon{ background:transparent; }

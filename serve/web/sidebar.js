@@ -2,7 +2,7 @@
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {MOD, SUPPORT_URL, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
-import {S, confirmDialog, emit, toast} from "./state.js";
+import {S, busyCount, busyOf, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
 import {Icon, Kbd, MayaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
@@ -63,7 +63,7 @@ function ChatRow({c, indent}) {
   const btn = useRef(null);
   const close = () => { setOpen(false); if (btn.current) btn.current.focus(); };   // (a dialog then returns here)
   const cur = c === S.current && S.view === "chat";
-  const writing = S.busy && S.busy.chat === c;
+  const writing = !!busyOf(c);
   return html`<div class=${`row${cur ? " is-current" : ""}${open ? " is-menu" : ""}`}>
     <button type="button" class=${`row__open${indent ? " row__open--in" : ""}`} title=${chatTitle(c)} aria-current=${cur ? "page" : undefined}
       onClick=${() => openChat(c)}>${chatTitle(c)}</button>
@@ -147,7 +147,7 @@ function useSavings() {
 function SavedBody({r, setR, close, sheet}) {
   const reset = async () => {
     if (!await confirmDialog("Start over from $0?", "<p>Every model's count of tokens and what they would have cost goes back to zero. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Maya counts from $0 again."); }
+    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "FastMaya counts from $0 again."); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   if (!r) return html`<p class="saved-pop__note">Counting…</p>`;
@@ -159,7 +159,7 @@ function SavedBody({r, setR, close, sheet}) {
   const since = r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : null;
   const prices = r.prices && r.prices.length ? html`
     ${r.prices.map((p) => html`<div class="saved-pop__price"><span>${modelName(p.model)} (${p.custom ? "your prices" : p.api})</span><span>${dollars(p.input)} · ${dollars(p.cached)} · ${dollars(p.output)}</span></div>`)}
-    <span>${r.prices.some((p) => p.peak) ? "DeepSeek charges twice that at its peak hours (weekdays 01–04 and 06–10 UTC), and Maya counts those tokens at that price. " : ""}The prompt Maya reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
+    <span>${r.prices.some((p) => p.peak) ? "DeepSeek charges twice that at its peak hours (weekdays 01–04 and 06–10 UTC), and FastMaya counts those tokens at that price. " : ""}The prompt FastMaya reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
   const change = () => { close(); openSettings("savings"); };
   return html`
     <div class="saved-pop__head">${sheet ? null : html`<span>Saved, compared with the API</span>`}<b>${usd(r.usd)}</b>
@@ -281,8 +281,8 @@ function StatusCard() {
         <span class=${`status status--${st.tone}`}><i class="status__dot"></i>${st.text}</span></span>
     </button>
     ${/* a quiet way to support Maya, beside the model's name: a link, never a popup */ ""}
-    <a class="icon-btn icon-btn--sm heart-link" href=${SUPPORT_URL} target="_blank" rel="noopener" aria-label="Support Maya" title="Support Maya">
-      <${Icon} name="heart" sm/></a></div></div>`;
+    <a class="icon-btn icon-btn--sm" href=${SUPPORT_URL} target="_blank" rel="noopener" aria-label="FastMaya repository" title="FastMaya on GitHub">
+      <${Icon} name="link" sm/></a></div></div>`;
 }
 
 // drawer: the phone's chats (app.js's PhonePush), in the page whether open or not - shut, nothing in them is reached
@@ -301,10 +301,10 @@ export function Sidebar({drawer, open}) {
       if (back) back.focus({preventScroll: true});
     };
   }, [shown]);
-  return html`<nav ref=${nav} class=${`side${drawer ? " side--drawer" : ""}`} aria-label="Maya" role=${shown ? "dialog" : undefined}
+  return html`<nav ref=${nav} class=${`side${drawer ? " side--drawer" : ""}`} aria-label="FastMaya" role=${shown ? "dialog" : undefined}
     aria-modal=${shown ? "true" : undefined} inert=${drawer && !open}>
     <div class="side__head" ref=${head}>
-      <span class="side__brand"><${MayaMark}/><span>Maya</span></span>
+      <span class="side__brand"><${MayaMark}/><span>FastMaya</span>${busyCount() > 0 ? html`<span class="side__live-pill num" title="Active concurrent chats">${busyCount()} live</span>` : null}</span>
       ${drawer
         ? html`<button type="button" class="icon-btn" aria-label="Close the chats" onClick=${() => { S.drawer = false; emit(); }}><${Icon} name="close"/></button>`
         : html`<button type="button" class="icon-btn" aria-label="Close the sidebar" title="Close the sidebar" onClick=${() => setSide(false)}>

@@ -1,7 +1,7 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
 import {api, ctxfmt, esc, fmt, headers} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, anyBusy, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
 let onHealth = () => {};
@@ -219,7 +219,7 @@ export async function confirmContext(n, chatTokens) {
                  "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
                  "<li>Requests from other apps get a “try again” until the model is back.</li>" +
                  "<li>If the new size does not fit, the current one comes back by itself.</li>" +
-                 (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
+                 (anyBusy() ? "<li>Active answers finish first.</li>" : "") + "</ul>"];
   const q4cpu = qwen4moeOnCpu(S.metrics && S.metrics.engine);   // (maya-qwen4moe on the CPU: its cache in RAM, not pinned)
   if (q4cpu) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (QWEN4MOE_KV_BYTES.cpu * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
   else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
@@ -300,23 +300,23 @@ export async function loadPortInfo() {
 export async function confirmPort(n) {
   const now = S.portInfo.port, url = `${location.protocol}//${location.hostname}:${n}${location.pathname}`;
   if (n < 1024 || n > 65535) { toast("error", "The port did not change", "Use a number from 1024 to 65535.", 6000); return false; }
-  const ok = await confirmDialog(`Move Maya to port ${n}?`,
-    `<p>Maya listens on port <b>${esc(String(now))}</b> now. ` + (S.portInfo.restarts
+  const ok = await confirmDialog(`Move FastMaya to port ${n}?`,
+    `<p>FastMaya listens on port <b>${esc(String(now))}</b> now. ` + (S.portInfo.restarts
       ? `Saving starts it again on the new port: the model loads again, ${esc(loadTime())}.</p>` +
-        "<ul><li>This page moves to <b>" + esc(url) + "</b> when Maya is back.</li>" +
-        "<li>Apps that use the API need the new port.</li>" + (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
+        "<ul><li>This page moves to <b>" + esc(url) + "</b> when FastMaya is back.</li>" +
+        "<li>Apps that use the API need the new port.</li>" + (anyBusy() ? "<li>Active answers finish first.</li>" : "") + "</ul>"
       : "The new port is saved and applies from the next start.</p>"), `Use port ${n}`);
   if (!ok) return false;
   try {
     const out = await api("api/port", {method: "POST", body: {port: n}});
-    if (!out.restarts) { toast("success", "Port saved", `Maya uses port ${n} from its next start.`, 6000); loadPortInfo(); return true; }
+    if (!out.restarts) { toast("success", "Port saved", `FastMaya uses port ${n} from its next start.`, 6000); loadPortInfo(); return true; }
   } catch (err) {
     toast("error", "The port did not change", err.message, 6000);
     return false;
   }
-  S.hint = `Moving Maya to port ${n}…`;
+  S.hint = `Moving FastMaya to port ${n}…`;
   emit();
-  toast("info", "Starting again", `Maya moves to port ${n}; this page follows when it is back.`, 8000);
+  toast("info", "Starting again", `FastMaya moves to port ${n}; this page follows when it is back.`, 8000);
   // the new address answers once Maya is back (no-cors: another port is another origin; an answer at all is enough)
   for (let i = 0; i < 300; i++) {
     await new Promise((res) => setTimeout(res, 2000));
@@ -328,7 +328,7 @@ export async function confirmPort(n) {
   }
   S.hint = "";
   emit();
-  toast("error", "Maya is not back yet", `Open ${url} when it is.`, 30000);
+  toast("error", "FastMaya is not back yet", `Open ${url} when it is.`, 30000);
   return true;
 }
 
@@ -375,9 +375,9 @@ export async function loadUpdate(force = false) {
 export async function startUpdate() {
   const v = S.update && S.update.latest && S.update.latest.version;
   if (!v) return;
-  const ok = await confirmDialog(`Update Project Maya to v${v}?`,
-    "<p>Only Maya's code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
-    "chats in this browser stay.</p><p>Maya finishes the answer it is writing, downloads the new code (git), compiles " +
+  const ok = await confirmDialog(`Update FastMaya to v${v}?`,
+    "<p>Only the code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
+    "chats in this browser stay.</p><p>Active answers finish first, then the new code is downloaded (git), compiled " +
     "only the engine files that changed (usually a few minutes; the terminal shows the progress) and loads the model " +
     "again. Apps using the API are asked to try again meanwhile.</p>", `Update to v${v}`);
   if (!ok) return;
@@ -416,7 +416,7 @@ export async function watchUpdate(to) {
     S.updateWatch = null;
     await loadUpdate();
     if (!restarted) toast("error", "The update did not happen", (S.update && S.update.state && S.update.state.error) || "", 9000);
-    else toast("warn", "Maya started again on the same version", "The update's files did not arrive; the terminal shows why.", 9000);
+    else toast("warn", "FastMaya started again on the same version", "The update's files did not arrive; the terminal shows why.", 9000);
     return;
   }
 }

@@ -27,10 +27,17 @@ export const S = {
   dialog: null,             // a confirmation or a question
   toasts: [],
 
-  // the chats (chats.js)
+  // the chats (chats.js) — busyMap tracks one in-flight request per chat for concurrent multi-chat generation
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
-  busy: null, editIndex: null, attachments: [], draft: "", hint: "",
+  busy: null, busyMap: new Map(), editIndex: null, attachments: [], draft: "", hint: "",
   ctx: {tokens: null, approx: false, why: ""},
+};
+
+export const busyOf = (c = S.current) => (c && S.busyMap ? S.busyMap.get(c) || null : null);
+export const anyBusy = () => !!(S.busyMap && S.busyMap.size > 0);
+export const busyCount = () => (S.busyMap ? S.busyMap.size : 0);
+export const syncBusy = () => {
+  S.busy = busyOf(S.current) || (S.busyMap && S.busyMap.size ? S.busyMap.values().next().value : null);
 };
 
 // ------------------------------------------------------------------ change -> one repaint (batched)
@@ -103,32 +110,43 @@ export function promptDialog({title, label = "", value = "", placeholder = "", o
   });
 }
 
-// ------------------------------------------------------------------ the theme: dark, light, or the system's
-// (saved as "maya.theme"; the old dashboard's "maya.ui-theme" is not read - dark is the default for everyone)
-export function themeChoice() { try { return localStorage.getItem("maya.theme") || "dark"; } catch (e) { return "dark"; } }
+// ------------------------------------------------------------------ theme: dark, light, or system ("fastmaya.theme")
+export function themeChoice() {
+  try { return localStorage.getItem("fastmaya.theme") || localStorage.getItem("maya.theme") || "dark"; } catch (e) { return "dark"; }
+}
 export function applyTheme() {
   const c = themeChoice();
   const t = c === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : c;
   document.documentElement.dataset.theme = t;
+  const sc = schemeChoice();
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = t === "dark" ? "#19191d" : "#ffffff";
+  if (meta) {
+    meta.content = t === "light" ? "#f7fafc" : sc === "ember" ? "#12100e" : sc === "midnight" ? "#070913" : "#0a0e14";
+  }
 }
 export function setTheme(c) {
-  try { localStorage.setItem("maya.theme", c); localStorage.removeItem("maya.ui-theme"); } catch (e) { /* ignore */ }
+  try { localStorage.setItem("fastmaya.theme", c); } catch (e) { /* ignore */ }
   applyTheme();
   emit();
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (themeChoice() === "system") applyTheme(); });
-// the colours, in either theme: "default" (neutral greys, violet the accent) or "violet" (violet-tinted surfaces and a soft
-// glow, the earlier dashboard's look) - saved as "maya.scheme" in this browser; <html data-scheme="violet"> (tokens.css)
-export function schemeChoice() { try { return localStorage.getItem("maya.scheme") === "violet" ? "violet" : "default"; } catch (e) { return "default"; } }
+// Colour scheme: "aurora" (default: obsidian slate + electric cyan/emerald), "ember" (carbon + copper/amber), "midnight" (indigo + emerald)
+export function schemeChoice() {
+  try {
+    const v = localStorage.getItem("fastmaya.scheme");
+    if (v === "ember" || v === "midnight" || v === "aurora") return v;
+    if (localStorage.getItem("maya.scheme") === "violet") return "midnight";
+    return "aurora";
+  } catch (e) { return "aurora"; }
+}
 export function applyScheme() {
-  if (schemeChoice() === "violet") document.documentElement.dataset.scheme = "violet";
-  else delete document.documentElement.dataset.scheme;
+  document.documentElement.dataset.scheme = schemeChoice();
 }
 export function setScheme(c) {
-  try { if (c === "violet") localStorage.setItem("maya.scheme", c); else localStorage.removeItem("maya.scheme"); } catch (e) { /* ignore */ }
+  const valid = (c === "ember" || c === "midnight") ? c : "aurora";
+  try { localStorage.setItem("fastmaya.scheme", valid); } catch (e) { /* ignore */ }
   applyScheme();
+  applyTheme();
   emit();
 }
 

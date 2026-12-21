@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#19191d">
-<title>Project Maya</title>
+<meta name="theme-color" content="#0a0e14">
+<title>FastMaya</title>
 <link rel="manifest" href="web/manifest.webmanifest">
 <link rel="icon" href="web/icon-32.png" type="image/png" sizes="32x32">
 <link rel="icon" href="web/icon-192.png" type="image/png" sizes="192x192">
@@ -18,20 +18,20 @@
 <link rel="stylesheet" href="web/turbo.css">
 <link rel="modulepreload" href="web/preact.js">
 <script>
-  // the theme before the first paint: the saved choice ("maya.theme": dark, light or system), else dark (Maya's default).
-  // (The dashboard before the redesign kept its own in "maya.ui-theme": not carried over, so every browser starts dark.)
+  // Theme & colour palette before first paint ("fastmaya.theme" / "fastmaya.scheme", reading legacy keys as fallback).
   try {
-    let t = localStorage.getItem("maya.theme") || "dark";
+    let t = localStorage.getItem("fastmaya.theme") || localStorage.getItem("maya.theme") || "dark";
     if (t === "system") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
     document.documentElement.dataset.theme = t;
-    // (and the colours: "maya.scheme" violet, else the default)
-    if (localStorage.getItem("maya.scheme") === "violet") document.documentElement.dataset.scheme = "violet";
+    const sc = localStorage.getItem("fastmaya.scheme") || (localStorage.getItem("maya.scheme") === "violet" ? "midnight" : "aurora");
+    if (sc === "ember" || sc === "midnight") document.documentElement.dataset.scheme = sc;
+    else document.documentElement.dataset.scheme = "aurora";
   } catch (e) {}
 </script>
 </head>
 <body>
 <div id="app"></div>
-<noscript><p style="padding:24px;font-family:system-ui,sans-serif">Project Maya's page needs JavaScript. The API works without it.</p></noscript>
+<noscript><p style="padding:24px;font-family:system-ui,sans-serif">FastMaya's web interface needs JavaScript. The OpenAI-compatible API works without it.</p></noscript>
 <script type="module" src="web/app.js"></script>
 </body>
 </html>

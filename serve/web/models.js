@@ -7,7 +7,7 @@
 // after a switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef} from "./preact.js";
 import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
-import {S, confirmDialog, copyText, emit, toast} from "./state.js";
+import {S, anyBusy, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
 import {GLM_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
@@ -92,14 +92,14 @@ async function watchRestart(r) {
     } catch (e) { h = null; }
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
-      toast("success", r.why === "switch" ? `${r.name} is running` : "Maya is back", "Reloading the page…", 3000);
+      toast("success", r.why === "switch" ? `${r.name} is running` : "FastMaya is back", "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
     }
   }
   MS.restart = null;
   emit();
-  toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "FastMaya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
 }
 
 async function switchTo(m) {
@@ -107,12 +107,12 @@ async function switchTo(m) {
   const restarts = MS.data.restarts;
   const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
     (restarts
-      ? `<p>Maya stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
+      ? `<p>FastMaya stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
         `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>` +
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
         "level: a model's are not another's.</li>" +
         `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
-        (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
+        (anyBusy() ? "<li>Active answers finish first.</li>" : "") + "</ul>"
       : `<p><b>${esc(titleOf(m))}</b> becomes the model Maya starts next. This server was not started by maya.sh or ` +
         "START-MAYA.bat, so it cannot start again by itself: stop it and start Maya again.</p>"),
     restarts ? "Switch model" : "Start it next");
@@ -243,10 +243,10 @@ async function saveSettings(m) {
   // the running model's, where Maya starts again by itself: the reload is said and confirmed first, as a switch is
   if (m.running && MS.data.restarts) {
     const ok = await confirmDialog(`Restart ${titleOf(m)} with these engine settings?`,
-      `<p>Maya saves them into <code>${esc(m.file)}</code> and loads the model again with them. That takes a few minutes.</p>` +
+      `<p>FastMaya saves them into <code>${esc(m.file)}</code> and loads the model again with them. That takes a few minutes.</p>` +
       "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
       "<li>Apps using the API get a “try again” until it is back.</li>" +
-      (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>", "Save and restart");
+      (anyBusy() ? "<li>Active answers finish first.</li>" : "") + "</ul>", "Save and restart");
     if (!ok) return;
   }
   MS.saving = true;
@@ -840,7 +840,7 @@ function Editor({m}) {
                 onClick=${() => setEnv(rows.filter((_, j) => j !== i))}><${Icon} name="close" sm/></button></div>`)}
             <button type="button" class="btn btn--ghost btn--sm mdl-link" onClick=${() => setEnv([...rows, ["", ""]])}><${Icon} name="plus" sm/>Add a variable</button></div>`}/>
         <div class="mdl-field mdl-field--last"><span class="mdl-field__text"><span class="mdl-field__name"><span>The engine's command</span></span>
-          <span class="mdl-field__hint">What Maya runs from this config, changes in purple. A setup run again keeps these settings.</span></span>
+          <span class="mdl-field__hint">What FastMaya runs from this config, changes highlighted. A setup run again keeps these settings.</span></span>
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
@@ -1276,7 +1276,7 @@ export function ModelsPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
-        <div><h1>Models</h1><p>The models set up on this machine. Maya runs one at a time.</p></div>
+        <div><h1>Models</h1><p>The models set up on this machine. FastMaya runs one model at a time across concurrent chat slots.</p></div>
         <div class="mon__acts"><button type="button" class=${`btn btn--secondary btn--sm${MS.add ? " is-on" : ""}`} aria-expanded=${String(MS.add)}
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) loadCatalog(); }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>

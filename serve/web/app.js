@@ -1,9 +1,7 @@
-// serve/web/app.js - the Project Maya web app: the chat, the Monitor and Settings, built with Preact + htm (web/preact.js,
-// local: the page needs nothing from the network).  The state lives in state.js; the server's side in server.js; the chats
-// in chats.js.
+// serve/web/app.js - the FastMaya web app: concurrent multi-chat, Monitor and Settings, built with Preact + htm.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {isPhone} from "./lib.js";
-import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
+import {S, applyScheme, applyTheme, busyOf, closeDialog, emit, useStore} from "./state.js";
 import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
@@ -89,7 +87,7 @@ document.addEventListener("keydown", (e) => {
   if (S.settings) { S.settings = null; emit(); return; }
   if (S.drawer) { S.drawer = false; emit(); return; }
   if (S.editIndex != null) { cancelEdit(); return; }
-  if (S.busy && S.busy.chat === S.current && S.view === "chat") stopAnswer();
+  if (busyOf(S.current) && S.view === "chat") stopAnswer(S.current);
 });
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout

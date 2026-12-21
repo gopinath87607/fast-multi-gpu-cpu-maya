@@ -48,7 +48,7 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
 // the engines by their INFO engine_kind
 const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
                  hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)",
-                 qwen4moe: "Qwen4 MoE (maya-qwen4moe)"};
+                 qwen4moe: "Qwen4 MoE (maya-qwen4moe)", nemochonk: "Mistral 5 NemoChonk (strata-nemochonk)"};
 // maya-ling's INFO spec=: what its start decided (the measurement where --drafting is auto)
 const LING_SPEC = {"mtp+lookup": "MTP and the prompt lookup: the model's draft block and text copied from the chat propose tokens, the full model checks them",
                    mtp: "MTP: the model's draft block proposes the next tokens, the full model checks them",
@@ -70,9 +70,9 @@ function General() {
     <${Row} label="Theme" sub="System follows your computer's light or dark setting.">
       <${Seg} label="Theme" value=${themeChoice()} onChange=${setTheme}
         options=${[{id: "system", label: "System"}, {id: "dark", label: "Dark"}, {id: "light", label: "Light"}]}/><//>
-    <${Row} label="Colours" sub="Default: neutral greys with violet as the accent. Violet: violet-tinted surfaces and a soft glow.">
+    <${Row} label="Colours" sub="Aurora: obsidian slate with cyan & emerald. Ember: carbon with copper/amber. Midnight: deep indigo with emerald.">
       <${Seg} label="Colours" value=${schemeChoice()} onChange=${setScheme}
-        options=${[{id: "default", label: "Default"}, {id: "violet", label: "Violet"}]}/><//>
+        options=${[{id: "aurora", label: "Aurora"}, {id: "ember", label: "Ember"}, {id: "midnight", label: "Midnight"}]}/><//>
     <${Row} label="Show thinking as it's written" sub="It folds away into “Thought for …” once the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//><//>
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
@@ -113,7 +113,7 @@ function ModelCtx() {
   };
   return html`<${Group} cap="The running model">
     <div class="model-card"><${ModelLogo} model=${h.model} size=${36}/>
-      <span><b>${modelName(h.model)}</b><span>${[h.model, engine, h.version ? `Project Maya v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span></div>
+      <span><b>${modelName(h.model)}</b><span>${[h.model, engine, h.version ? `FastMaya · ${h.version}` : ""].filter(Boolean).join(" · ")}</span></span></div>
     ${c ? html`<div class="set-block">
       <${CtxSlider} id="set-ctx" value=${v} now=${c.context} stops=${stops} disabled=${!!S.reload} hint=${est}
         onChange=${(n) => setCtx(stops.indexOf(n))}/>
@@ -133,12 +133,12 @@ function Port() {
   const pi = S.portInfo, pv = /^\d+$/.test(port.trim()) ? +port.trim() : null;
   const portChanged = pi && pv != null && pv !== pi.port;
   return html`${pi && pi.port && pi.saved ? html`
-      <${Row} label="Port" htmlFor="set-port" sub="Where this page and the API listen. A new port starts Maya again there, and this page follows.">
+      <${Row} label="Port" htmlFor="set-port" sub="Where this page and the API listen. A new port restarts FastMaya there, and this page follows.">
         <input id="set-port" class="input input--num" inputmode="numeric" value=${port} onInput=${(ev) => setPort(ev.target.value)}/><//>
       ${portChanged ? html`<div class="callout callout--warn">
         <span>${pv < 1024 || pv > 65535 ? "Use a number from 1024 to 65535."
-          : pi.restarts ? `Maya starts again on port ${pv} (${loadTime()}). Apps that use the API need the new address too.`
-                        : `Saved for the next start: this server was not started by Maya's start script, so it stays on ${pi.port} until then.`}</span>
+          : pi.restarts ? `FastMaya starts again on port ${pv} (${loadTime()}). Apps that use the API need the new address too.`
+                        : `Saved for the next start: this server was not started by the launch script, so it stays on ${pi.port} until then.`}</span>
         ${pv >= 1024 && pv <= 65535 ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => confirmPort(pv)}>Move to ${pv}</button>` : null}
       </div>` : null}` : null}`;
 }
@@ -288,7 +288,7 @@ function Tools() {
         </div>`;
       })}<//>`
     : html`<p class="set-note">No MCP servers are set up. Add them to the run config (“mcpServers”, as Claude Desktop writes them)
-        or start Maya with --mcp-config, and their tools appear here.</p>`}`;
+        or start FastMaya with --mcp-config, and their tools appear here.</p>`}`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
@@ -378,11 +378,11 @@ function Savings() {
   useEffect(() => { api("api/savings").then(setR).catch((e) => setErr(e.message)); }, []);
   const reset = async () => {
     if (!await confirmDialog("Start over from $0?", "<p>Every model's count of tokens and what they would have cost goes back to zero. The prices stay. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Maya counts from $0 again."); }
+    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "FastMaya counts from $0 again."); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : "";
-  return html`<${Head} title="Usage and savings" intro="The sidebar's Saved line: what each model's own API would have charged for the same tokens. Change a price when the API's changes, or give one to a model without it. Maya keeps the tokens, so every total is counted again with the new prices."/>
+  return html`<${Head} title="Usage and savings" intro="The sidebar's Saved line: what each model's own API would have charged for the same tokens. Change a price when the API's changes, or give one to a model without it. FastMaya keeps the tokens, so every total is counted again with the new prices."/>
     ${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the prices…</p>`
       : !(r.price_list || []).length ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
       : html`<div class="prices">${r.price_list.map((p) => html`<${PriceCard} key=${p.model} p=${p} onSaved=${setR}/>`)}</div>
@@ -442,14 +442,14 @@ function Usage() {
   const pick = (p) => { setPeriod(p); store.set("usagePeriod", p); };
   const reset = async () => {
     if (!await confirmDialog("Start over from 0?", "<p>Every day's count of tokens read and written goes back to zero, for the web chats and every API client. Usage and savings keeps its own count. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api(`api/usage/reset?period=${period}`, {method: "POST", body: {}})); toast("success", "Started over", "Maya counts the tokens from 0 again."); }
+    try { setR(await api(`api/usage/reset?period=${period}`, {method: "POST", body: {}})); toast("success", "Started over", "FastMaya counts the tokens from 0 again."); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   const t = r && r.totals, name = PERIODS.find((p) => p.id === period).label.toLowerCase();
   const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"}) : "";
   const tile = (label, n, note, extra) => html`<div class="use-tile"><span class="use-tile__label">${label}</span>
     <span class="use-tile__value" title=${tok(n)}>${cfmt(n)}</span><span class="use-tile__note">${note}</span>${extra}</div>`;
-  return html`<${Head} title="Token usage" intro="Every token Maya read and wrote, from the web page's chats and from API clients.">
+  return html`<${Head} title="Token usage" intro="Every token FastMaya read and wrote, from the web page's chats and from API clients.">
       <${Seg} label="Period" options=${PERIODS} value=${period} onChange=${pick} cls="use-period"/><//>
     ${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the counts…</p>`
       : !t ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
@@ -473,9 +473,9 @@ function Usage() {
 // ------------------------------------------------------------------ About and updates
 // supporting Maya (GitHub Sponsors): one warm line on About, never a popup (the sidebar's heart is the other way in).  No
 // leading heart icon: the line ends with one
-const SupportLine = () => html`<p class="set-support"><span>I build Maya because I believe everyone should have access to great
-  local AI. If you enjoy what I'm building, consider${" "}<a class="support-link" href=${SUPPORT_URL} target="_blank" rel="noopener"
-  title="Sponsor Maya on GitHub">supporting me</a>. Every little bit helps keep the project alive and growing. ❤️</span></p>`;
+const SupportLine = () => html`<p class="set-support"><span><b>FastMaya</b> (<a class="support-link" href=${SUPPORT_URL} target="_blank" rel="noopener"
+  title="FastMaya on GitHub">fast-multi-gpu-cpu-maya</a>) — MIT-licensed heterogeneous multi-GPU + dual-socket CPU inference engine.
+  Foundational components credited to Project Maya, Strata, exllamav3, and llama.cpp / ggml.</span></p>`;
 function UpdateCard() {
   const u = S.update, w = S.updateWatch;
   if (!w && (!u || !u.enabled)) return null;
@@ -488,8 +488,8 @@ function UpdateCard() {
     const to = w ? w.to : state.to;
     tone = "accent"; icon = "download";
     title = `Updating to v${to}…`;
-    text = w && w.down ? "Maya is starting again: it compiles what changed in the engine and loads the model (a few minutes; the terminal shows the progress). This page reloads when it is back."
-                       : "Maya finishes the answer it is writing, then downloads the update.";
+    text = w && w.down ? "FastMaya is starting again: it compiles what changed in the engine and loads the model (a few minutes; the terminal shows the progress). This page reloads when it is back."
+                       : "FastMaya finishes active answers, then downloads the update.";
   } else if (state && state.state === "failed") {
     tone = "danger"; icon = "error";
     title = "The update did not happen";
@@ -497,14 +497,14 @@ function UpdateCard() {
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Try again</button>` : null}`;
   } else if (u.newer) {
     tone = "accent"; icon = "download";
-    title = `Project Maya v${latest.version} is out`;
+    title = `FastMaya v${latest.version} is out`;
     text = latest.summary || "";
     if (!u.can_update) how = `Update by hand: ${u.by_hand}. This page can't, because ${u.blocker}.`;
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Update to v${latest.version}</button>` : null}`;
   } else if (u.error) {
     icon = "warning";
     title = "Couldn't check for updates";
-    text = `${u.error}. Project Maya v${u.current || "?"} is running.`;
+    text = `${u.error}. FastMaya v${u.current || "?"} is running.`;
     acts = again("Try again");
   } else if (u.latest) {
     tone = "ok"; icon = "check";
@@ -565,7 +565,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                                   : gpus.map((g) => `GPU ${g.index}: ${link(g)}`).join(" · "))
              : (hw.gpu_pcie_gen_max || hw.gpu_pcie_gen) ? `Gen${hw.gpu_pcie_gen_max || hw.gpu_pcie_gen}${hw.gpu_pcie_width ? ` x${hw.gpu_pcie_width}` : ""}` : null;
   return [
-    ["Version", ver ? `Project Maya v${ver}${eng.version ? ` · engine ${eng.version}` : ""}` : null],
+    ["Version", ver ? `FastMaya · ${ver}${eng.version ? ` · engine ${eng.version}` : ""}` : null],
     ["Model", eng.model || S.health.model],
     ["Engine", eng.engine_kind ? (ENGINES[eng.engine_kind] || eng.engine_kind) : null],
     // (the Qwen4 engine's licence asks for its Attribution Notice wherever the program describes its engines:

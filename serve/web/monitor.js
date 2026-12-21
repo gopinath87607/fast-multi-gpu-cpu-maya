@@ -166,7 +166,8 @@ function RightNow({m}) {
       <span class="now__detail num">${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} (${Math.round(readPct)}%)${live.prefill_tok_s_mean ? ` · ${fmt(live.prefill_tok_s_mean)} tok/s` : ""}</span></div>
       <div class="bar" data-tone="info" role="progressbar" aria-valuenow=${Math.round(readPct)} aria-valuemin="0" aria-valuemax="100"
         aria-label="Prompt reading"><span style=${`width:${readPct}%`}></span></div>` : null}
-    ${slots.length > 1 ? html`<div class="slotrows" aria-label="Concurrent slots">
+    ${slots.length >= 1 ? html`<div class="slotrows" aria-label="Concurrent slots">
+      <div class="slotrows__head num"><span>Active slots</span><span>${fmt(slots.length)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</span></div>
       ${slots.map((sl) => {
         const isR = sl.state === "reading";
         const sp = isR
@@ -177,7 +178,7 @@ function RightNow({m}) {
           : `${fmt(sl.generated)} tok${sl.tok_s > 0 ? ` · ${fmt(sl.tok_s, 1)} tok/s` : ""}`;
         return html`<div class="slotrow num" key=${sl.id}>
           <div class="slotrow__head">
-            <span class=${`slotrow__tag slotrow__tag--${isR ? "info" : "accent"}`}>#${sl.req_id || sl.id} ${isR ? "Read" : "Write"}</span>
+            <span class=${`slotrow__tag slotrow__tag--${isR ? "info" : "accent"}`}>S${sl.id} · #${sl.req_id || sl.id} ${isR ? "Read" : "Write"}</span>
             <span class="slotrow__meta">${info}</span>
           </div>
           ${isR || sl.max_tokens > 0 ? html`<div class="bar bar--xs" data-tone=${isR ? "info" : "accent"}><span style=${`width:${Math.max(isR ? 2 : 4, sp)}%`}></span></div>` : null}
@@ -187,7 +188,7 @@ function RightNow({m}) {
     <dl class="kv">
       ${running && live.prompt_total ? html`<dt>Prompt read</dt><dd class="num">${fmt(live.prompt_read)} of ${fmt(live.prompt_total)}</dd>`
         : last ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
-      <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd>
+      <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</dd>
       <dt>Waiting</dt><dd class="num">${live.queued > 0 ? fmt(live.queued) : "none"}</dd>
     </dl>
   </section>`;
