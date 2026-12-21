@@ -198,7 +198,8 @@ function RightNow({m}) {
           : `${fmt(sl.generated)} tok${sl.tok_s > 0 ? ` · ${fmt(sl.tok_s, 1)} tok/s` : ""}`;
         let specLine = null;
         if (!isR && sl.spec_drafted > 0) {
-          const kindLbl = sl.spec_kind === "mtp" ? "MTP" : sl.spec_kind === "lookup" ? "Lookup" : "Spec";
+          const pausedLookup = slots.length > 1 && sl.spec_kind === "lookup";
+          const kindLbl = sl.spec_kind === "mtp" ? "MTP" : sl.spec_kind === "lookup" ? (pausedLookup ? "Lookup (paused)" : "Lookup") : "Spec";
           const sPct = sl.spec_pct != null ? Math.round(sl.spec_pct) : Math.round((100 * (sl.spec_accepted || 0)) / sl.spec_drafted);
           const parts = [`${kindLbl} ${sPct}% (${fmt(sl.spec_accepted || 0)}/${fmt(sl.spec_drafted)})`];
           if (sl.spec_draft_tok_s > 0) parts.push(`draft ${fmt(sl.spec_draft_tok_s)} tok/s`);
@@ -208,7 +209,7 @@ function RightNow({m}) {
           }
           specLine = html`<div class="slotrow__spec">${parts.join(" · ")}</div>`;
         } else if (!isR && eng.mtp_loaded && slots.length > 1) {
-          specLine = html`<div class="slotrow__spec is-muted">${eng.batch_mtp ? "Plain decode (non-greedy)" : "Plain decode (batch MTP off)"}</div>`;
+          specLine = html`<div class="slotrow__spec is-muted">${eng.batch_mtp ? "Plain decode (prefill borrow / pending)" : "Plain decode (batch MTP off)"}</div>`;
         }
         return html`<div class="slotrow num" key=${sl.id}>
           <div class="slotrow__head">

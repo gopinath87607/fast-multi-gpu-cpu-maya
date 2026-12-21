@@ -629,7 +629,8 @@ export function cancelEdit(clear = true) {
   updateCtxMeter();
 }
 export function stopAnswer(c = S.current) {
-  const b = busyOf(c);
+  const chat = (c && typeof c === "object" && Array.isArray(c.messages)) ? c : S.current;
+  const b = busyOf(chat);
   if (!b) return;
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();

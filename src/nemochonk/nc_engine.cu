@@ -5339,55 +5339,46 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool sample_batch_logits(GpuCtx& gl, const NcConfig& cfg, const std::vector<NcBatchStepItem>& items,
-                             std::vector<int>& out_tokens, std::string& err) {
-        const int B = (int)items.size();
-        out_tokens.assign((size_t)B, 0);
-        if (B <= 0) return true;
+    bool extract_dists_for_rows(GpuCtx& gl, const NcConfig& cfg,
+                                const int* item_idx, int rows,
+                                const std::vector<NcBatchStepItem>& items,
+                                std::vector<NcProbDist>& out, std::string& err) {
+        out.assign((size_t)std::max(0, rows), NcProbDist{});
+        if (rows <= 0) return true;
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
 
         bool all_greedy = true;
         bool all_same_stoch = true;
-        const float t0 = items[0].temp;
-        const float p0 = items[0].top_p;
-        const float mp0 = items[0].min_p;
-        const int k0 = items[0].top_k;
-        for (int i = 0; i < B; ++i) {
-            if (items[(size_t)i].temp > 0.0f) all_greedy = false;
+        const auto& it0 = items[(size_t)item_idx[0]];
+        for (int r = 0; r < rows; ++r) {
+            const auto& it = items[(size_t)item_idx[r]];
+            if (it.temp > 0.0f) all_greedy = false;
             else all_same_stoch = false;
-            if (items[(size_t)i].temp != t0 || items[(size_t)i].top_p != p0 ||
-                items[(size_t)i].min_p != mp0 || items[(size_t)i].top_k != k0) {
+            if (it.temp != it0.temp || it.top_p != it0.top_p ||
+                it.min_p != it0.min_p || it.top_k != it0.top_k) {
                 all_same_stoch = false;
             }
         }
         if (all_greedy) {
-            std::vector<NcProbDist> dists;
-            if (!extract_and_build_dists(gl, cfg, B, 0.0f, 1.0f, 0.0f, 0, dists, err)) return false;
-            for (int i = 0; i < B; ++i) out_tokens[(size_t)i] = dists[(size_t)i].greedy_id;
-            return true;
+            return extract_and_build_dists(gl, cfg, rows, 0.0f, 1.0f, 0.0f, 0, out, err);
         }
         if (all_same_stoch) {
-            std::vector<NcProbDist> dists;
-            if (!extract_and_build_dists(gl, cfg, B, t0, p0, mp0, k0, dists, err)) return false;
-            for (int i = 0; i < B; ++i) {
-                out_tokens[(size_t)i] = items[(size_t)i].rng
-                    ? nc_sample_from_dist(dists[(size_t)i], *items[(size_t)i].rng)
-                    : dists[(size_t)i].greedy_id;
-            }
-            return true;
+            return extract_and_build_dists(gl, cfg, rows, it0.temp, it0.top_p, it0.min_p, it0.top_k, out, err);
         }
 
-        // Heterogeneous sampling parameters across concurrent agents:
         const int mc = GpuCtx::MAX_VERIFY_CANDS;
-        for (int r = 0; r < B; ++r) {
-            const auto& it = items[(size_t)r];
+        for (int r = 0; r < rows; ++r) {
+            const auto& it = items[(size_t)item_idx[r]];
             const float* row_logits = gl.d_logits + (size_t)r * (size_t)cfg.vocab_size;
             if (it.temp <= 0.0f) {
                 nc_argmax_f32(row_logits, cfg.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
                 int32_t gid = 0;
                 NC_CUDA_CHECK(cudaMemcpyAsync(&gid, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-                out_tokens[(size_t)r] = gid;
+                out[(size_t)r].ids.assign(1, gid);
+                out[(size_t)r].probs.assign(1, 1.0);
+                out[(size_t)r].greedy_id = gid;
+                out[(size_t)r].top_prob = 1.0f;
                 continue;
             }
             const float cut_delta = (it.min_p > 0.0f && it.min_p < 1.0f) ? (it.temp * std::log(it.min_p)) : -1e30f;
@@ -5398,27 +5389,42 @@ struct NcEngine::Impl {
             NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
             NC_CUDA_CHECK(cudaMemcpyAsync(&max_l, gl.d_cand_max_l, sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            NcProbDist dist;
             if (cnt > 0 && cnt <= mc) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_ids, gl.d_cand_ids, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_vals, gl.d_cand_vals, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
                 std::vector<NcCand> cands((size_t)cnt);
                 for (int i = 0; i < cnt; ++i) cands[(size_t)i] = {gl.h_cand_ids[i], gl.h_cand_vals[i]};
-                nc_build_dist_from_cands(cands, max_l, it.temp, it.top_p, it.top_k, dist);
+                nc_build_dist_from_cands(cands, max_l, it.temp, it.top_p, it.top_k, out[(size_t)r]);
             } else {
                 const size_t vbytes = (size_t)cfg.vocab_size * sizeof(float);
                 if (gl.h_logits_pinned) {
                     NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_logits_pinned, row_logits, vbytes, cudaMemcpyDeviceToHost, gl.stream));
                     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-                    nc_build_dist_from_logits(gl.h_logits_pinned, cfg.vocab_size, it.temp, it.top_p, it.min_p, it.top_k, dist);
+                    nc_build_dist_from_logits(gl.h_logits_pinned, cfg.vocab_size, it.temp, it.top_p, it.min_p, it.top_k, out[(size_t)r]);
                 } else {
                     std::vector<float> tmp((size_t)cfg.vocab_size);
                     NC_CUDA_CHECK(cudaMemcpy(tmp.data(), row_logits, vbytes, cudaMemcpyDeviceToHost));
-                    nc_build_dist_from_logits(tmp.data(), cfg.vocab_size, it.temp, it.top_p, it.min_p, it.top_k, dist);
+                    nc_build_dist_from_logits(tmp.data(), cfg.vocab_size, it.temp, it.top_p, it.min_p, it.top_k, out[(size_t)r]);
                 }
             }
-            out_tokens[(size_t)r] = it.rng ? nc_sample_from_dist(dist, *it.rng) : dist.greedy_id;
+        }
+        return true;
+    }
+
+    bool sample_batch_logits(GpuCtx& gl, const NcConfig& cfg, const std::vector<NcBatchStepItem>& items,
+                             std::vector<int>& out_tokens, std::string& err) {
+        const int B = (int)items.size();
+        out_tokens.assign((size_t)B, 0);
+        if (B <= 0) return true;
+        std::vector<int> idxs((size_t)B);
+        for (int i = 0; i < B; ++i) idxs[(size_t)i] = i;
+        std::vector<NcProbDist> dists;
+        if (!extract_dists_for_rows(gl, cfg, idxs.data(), B, items, dists, err)) return false;
+        for (int i = 0; i < B; ++i) {
+            out_tokens[(size_t)i] = (items[(size_t)i].temp > 0.0f && items[(size_t)i].rng)
+                ? nc_sample_from_dist(dists[(size_t)i], *items[(size_t)i].rng)
+                : dists[(size_t)i].greedy_id;
         }
         return true;
     }
@@ -7741,8 +7747,9 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     }();
     if (!bm_enabled) return fallback_plain();
     const auto bm_t0 = std::chrono::steady_clock::now();
-    // Concurrent-slot greedy MTP speculation (up to 2 drafts per slot, batched MTP draft +
-    // batched trunk verify with per-slot GDP rollback). Unsupported conditions fall back to plain.
+    // Concurrent-slot MTP speculation (greedy and lossless Leviathan stochastic sampling, up to 2
+    // drafts per slot, batched MTP draft + batched trunk verify with per-slot GDP rollback).
+    // Unsupported conditions fall back to plain step_batch_slots.
     if (!impl_ || N < 2 || max_depth < 1 || !impl_->mtp.loaded || impl_->mtp.gpu_slot < 0 ||
         impl_->spec_verify_limit < 1 || impl_->record_gdp_hist || impl_->hold_borrow) {
         return fallback_plain();
@@ -7753,10 +7760,12 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     const int Vlen = 1 + depth;
     const int B = N * Vlen;
     if (B > opts_.max_chunk) return fallback_plain();
+    bool all_greedy = true;
     for (const auto& it : items) {
-        if (it.temp > 0.0f || it.slot_id < 0 || it.slot_id >= impl_->num_slots) {
+        if (it.slot_id < 0 || it.slot_id >= impl_->num_slots || (it.temp > 0.0f && !it.rng)) {
             return fallback_plain();
         }
+        if (it.temp > 0.0f) all_greedy = false;
     }
     const auto& cfg = cfg_;
     const int H = cfg.dim;
@@ -7793,6 +7802,11 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         if (e0 != cudaSuccess) { err = cudaGetErrorString(e0); return false; }
     }
     std::vector<std::vector<int>> drafts((size_t)depth, std::vector<int>((size_t)N, 0));
+    std::vector<std::vector<NcProbDist>> draft_dists;
+    if (!all_greedy) {
+        draft_dists.assign((size_t)depth, std::vector<NcProbDist>((size_t)N));
+    }
+    const int cap = std::max(1, impl_->logits_rows_cap);
     for (int d = 0; d < depth; ++d) {
         std::vector<int32_t> d_slots((size_t)N), d_pos((size_t)N), d_phys((size_t)N);
         std::vector<const __nv_bfloat16*> prev_h((size_t)N);
@@ -7813,18 +7827,26 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         impl_->run_mtp_forward_multi(gl, cfg, step_toks.data(), prev_h.data(),
                                      d_slots.data(), d_pos.data(), d_phys.data(),
                                      N, gl.d_final_h, opts_.shortcut_overlap, opts_.promote_thresh, stats_);
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, N,
-                      gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
-        for (int i = 0; i < N; ++i) {
-            nc_argmax_f32(gl.d_logits + (size_t)i * (size_t)cfg.vocab_size, cfg.vocab_size,
-                          gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+        for (int i0 = 0; i0 < N; i0 += cap) {
+            const int rc = std::min(cap, N - i0);
+            nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)i0 * (size_t)H, gl.output_w, gl.d_logits, rc,
+                          gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
+            std::vector<int> row_idx((size_t)rc);
+            for (int j = 0; j < rc; ++j) row_idx[(size_t)j] = i0 + j;
+            std::vector<NcProbDist> dd;
+            if (!impl_->extract_dists_for_rows(gl, cfg, row_idx.data(), rc, items, dd, err)) return false;
+            for (int j = 0; j < rc; ++j) {
+                const int i = i0 + j;
+                const auto& it = items[(size_t)i];
+                if (it.temp <= 0.0f) {
+                    drafts[(size_t)d][(size_t)i] = dd[(size_t)j].greedy_id;
+                } else {
+                    drafts[(size_t)d][(size_t)i] = nc_sample_from_dist(dd[(size_t)j], *it.rng);
+                    draft_dists[(size_t)d][(size_t)i] = std::move(dd[(size_t)j]);
+                }
+            }
         }
-        std::vector<int32_t> tmp((size_t)N, 0);
-        NC_CUDA_CHECK(cudaMemcpyAsync(tmp.data(), gl.d_argmax_id, (size_t)N * sizeof(int32_t),
-                                      cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         for (int i = 0; i < N; ++i) {
-            drafts[(size_t)d][(size_t)i] = tmp[(size_t)i];
             impl_->slots[(size_t)sids[(size_t)i]].mtp_pos += 1;
         }
     }
@@ -7994,20 +8016,17 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit,
                          gl.d_final_norm_w, gl.d_final_h,
                          B, H, R, cfg.norm_eps, gl.stream, pb, nullptr);
-    std::vector<int32_t> arg((size_t)B, 0);
-    const int cap = std::max(1, impl_->logits_rows_cap);
+    std::vector<NcProbDist> target_dists((size_t)B);
     for (int r0 = 0; r0 < B; r0 += cap) {
         const int rc = std::min(cap, B - r0);
         nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)r0 * (size_t)H, gl.output_w,
                       gl.d_logits, rc, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
-        for (int j = 0; j < rc; ++j) {
-            nc_argmax_f32(gl.d_logits + (size_t)j * (size_t)cfg.vocab_size, cfg.vocab_size,
-                          gl.d_argmax_id + r0 + j, gl.d_argmax_val + r0 + j, gl.stream);
-        }
+        std::vector<int> row_idx((size_t)rc);
+        for (int j = 0; j < rc; ++j) row_idx[(size_t)j] = (r0 + j) % N;
+        std::vector<NcProbDist> chunk_dists;
+        if (!impl_->extract_dists_for_rows(gl, cfg, row_idx.data(), rc, items, chunk_dists, err)) return false;
+        for (int j = 0; j < rc; ++j) target_dists[(size_t)(r0 + j)] = std::move(chunk_dists[(size_t)j]);
     }
-    NC_CUDA_CHECK(cudaMemcpyAsync(arg.data(), gl.d_argmax_id, (size_t)B * sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost, gl.stream));
-    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
     impl_->mtp.loaded = old_mtp_loaded;
     const auto bm_tverify = std::chrono::steady_clock::now();
     const double bm_draft_ms = std::chrono::duration<double, std::milli>(bm_tdraft - bm_t0).count();
@@ -8018,23 +8037,22 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
             static int dbg_calls = 0;
             if (dbg_calls < 8) {
                 ++dbg_calls;
-                std::fprintf(stderr, "[bm debug] call=%d N=%d depth=%d draft=%.1fms verify=%.1fms", dbg_calls, N, depth, std::chrono::duration<double,std::milli>(bm_tdraft-bm_t0).count(), std::chrono::duration<double,std::milli>(bm_tverify-bm_tdraft).count());
+                std::fprintf(stderr, "[bm debug] call=%d N=%d depth=%d stoch=%d draft=%.1fms verify=%.1fms",
+                             dbg_calls, N, depth, all_greedy ? 0 : 1, bm_draft_ms, bm_verify_ms);
                 for (int i = 0; i < N; ++i) {
-                    std::fprintf(stderr, " s%d(pos=%d", sids[(size_t)i], saved_pos[(size_t)i]);
+                    std::fprintf(stderr, " s%d(pos=%d,t=%.2f", sids[(size_t)i], saved_pos[(size_t)i], items[(size_t)i].temp);
                     for (int d = 0; d < depth; ++d) {
-                        std::fprintf(stderr, " d%d=%d/t%d=%d", d, drafts[(size_t)d][(size_t)i],
-                                     d, arg[(size_t)(d * N + i)]);
+                        std::fprintf(stderr, " d%d=%d/g%d=%d", d, drafts[(size_t)d][(size_t)i],
+                                     d, target_dists[(size_t)(d * N + i)].greedy_id);
                     }
-                    const int lastd = depth - 1;
-                    std::fprintf(stderr, " bonus_t=%d)", arg[(size_t)(depth * N + i)]);
-                    (void)lastd;
+                    std::fprintf(stderr, " bonus_g=%d)", target_dists[(size_t)(depth * N + i)].greedy_id);
                 }
                 std::fprintf(stderr, "\n");
             }
         }
     }
 
-    // --- 3. Accept / reject per slot, rollback GDP history for partial accepts, update trackers ---
+    // --- 3. Accept / reject per slot (exact greedy or lossless Leviathan), rollback GDP history ---
     std::vector<int> acc_all_idx;
     const size_t q_sz = (size_t)cfg.gdp_q_dim() * 3u;
     const size_t k_sz = (size_t)cfg.gdp_k_dim() * 3u;
@@ -8042,26 +8060,35 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     const size_t s_sz = (size_t)cfg.gdp_n_v_heads * (size_t)cfg.gdp_v_head_dim * (size_t)cfg.gdp_qk_head_dim;
     const int64_t s_elems = (int64_t)s_sz;
     int total_acc = 0;
+    std::mt19937_64 dummy_rng(0);
     for (int i = 0; i < N; ++i) {
+        const auto& it = items[(size_t)i];
+        std::mt19937_64& rng = it.rng ? *it.rng : dummy_rng;
         const int s = sids[(size_t)i];
         auto& sl = impl_->slots[(size_t)s];
         constexpr int kEos = 2; // TekkenTokenizer::ID_EOS
         int accepted = 0;
         int bonus = -1;
         for (int d = 0; d < depth; ++d) {
-            const int target = arg[(size_t)(d * N + i)];
-            if (drafts[(size_t)d][(size_t)i] == target) {
+            const NcProbDist& pdist = target_dists[(size_t)(d * N + i)];
+            const NcProbDist* qptr = (!all_greedy && it.temp > 0.0f) ? &draft_dists[(size_t)d][(size_t)i] : nullptr;
+            bool acc = false;
+            const int tok = nc_verify_dist_step(pdist, drafts[(size_t)d][(size_t)i], qptr, it.temp, rng, acc);
+            if (acc) {
                 if (drafts[(size_t)d][(size_t)i] == kEos) {
                     bonus = kEos;
                     break;
                 }
                 ++accepted;
             } else {
-                bonus = target;
+                bonus = tok;
                 break;
             }
         }
-        if (bonus < 0) bonus = arg[(size_t)(depth * N + i)];
+        if (bonus < 0) {
+            const NcProbDist& bdist = target_dists[(size_t)(depth * N + i)];
+            bonus = (it.temp <= 0.0f) ? bdist.greedy_id : nc_sample_from_dist(bdist, rng);
+        }
         total_acc += accepted;
         if (out_slot_stats) {
             auto& ss = (*out_slot_stats)[(size_t)i];
