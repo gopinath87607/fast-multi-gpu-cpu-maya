@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <mutex>
 #include <condition_variable>
@@ -665,6 +666,8 @@ struct GpuCtx {
     cudaEvent_t    ev_h2d_groups = nullptr;
     cudaEvent_t    ev_bridge = nullptr;
     cudaEvent_t    ev_mixer_done = nullptr;
+    cudaEvent_t    ev_batch_meta = nullptr;
+    bool           batch_meta_pending = false;
     bool           h2d_groups_pending = false;
     float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
@@ -872,6 +875,8 @@ struct GpuCtx {
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
         if (ev_bridge) { cudaEventDestroy(ev_bridge); ev_bridge = nullptr; }
         if (ev_mixer_done) { cudaEventDestroy(ev_mixer_done); ev_mixer_done = nullptr; }
+        if (ev_batch_meta) { cudaEventDestroy(ev_batch_meta); ev_batch_meta = nullptr; }
+        batch_meta_pending = false;
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -1011,6 +1016,7 @@ struct NcEngine::Impl {
         int pos = 0;
         int mtp_pos = 0;
         uint64_t last_use = 0;
+        int kv_variant = 0;   // model-state variant of resident KV (e.g. ablate on/off)
         bool resident = true;
         bool active = false;
         std::vector<int32_t> pages;
@@ -1021,6 +1027,7 @@ struct NcEngine::Impl {
     struct SwappedSlot {
         int pos = 0;
         int mtp_pos = 0;
+        int kv_variant = 0;
         std::vector<int> kv_toks;
         std::vector<uint64_t> kv_hashes;
         std::vector<std::vector<__nv_bfloat16>> q_conv, k_conv, v_conv;
@@ -1039,11 +1046,15 @@ struct NcEngine::Impl {
         int slot_id = 0;
         int pos = 0;
         int mtp_pos = 0;
+        int kv_variant = 0;
         uint64_t use_clock = 0;
         std::vector<uint64_t> hashes;
         std::vector<std::vector<__nv_bfloat16>> q_conv, k_conv, v_conv;
         std::vector<std::vector<float>> ssm;
         std::vector<uint16_t> saved_last_h;
+        // Detached cross-slot prefix checkpoints own refcounted references to the
+        // physical DSA KV pages covering [0, pos).
+        std::vector<int32_t> pages;
     };
     int num_slots = 1;
     int kv_pool_tokens = 0;
@@ -1051,10 +1062,19 @@ struct NcEngine::Impl {
     int max_pages_per_slot = 0;
     std::vector<SlotState> slots;
     std::vector<int32_t> free_kv_pages;
+    // Reference counts for shared prefix pages. A physical page returns to
+    // free_kv_pages only when the last slot referencing it drops its claim.
+    std::vector<int32_t> kv_page_ref;
     uint64_t slot_lru_clock = 0;
     std::unordered_map<int, SwappedSlot> swapped_slots;
     std::vector<GdpCheckpoint> kv_ckpts;
     uint64_t kv_ckpt_clock = 0;
+    // Detached aligned prefix snapshots for cross-slot sharing (prefix pages are
+    // refcounted; only the host GDP state + hashes live here).
+    std::vector<GdpCheckpoint> prefix_ckpts;
+    uint64_t prefix_ckpt_clock = 0;
+    static constexpr int PREFIX_CKPT_STRIDE = 16384;
+    static constexpr size_t MAX_PREFIX_CKPTS = 32;
 
     std::unique_ptr<uint8_t[]> tok_emb_raw;
     NcQuantType tok_emb_qtype = NcQuantType::BF16;
@@ -1858,12 +1878,154 @@ struct NcEngine::Impl {
         }
     }
 
+    int32_t alloc_kv_page_from_free() {
+        int32_t p = free_kv_pages.back();
+        free_kv_pages.pop_back();
+        if (p >= 0 && p < (int)kv_page_ref.size()) kv_page_ref[(size_t)p] = 1;
+        return p;
+    }
+
+    void retain_kv_page(int32_t p) {
+        if (p >= 0 && p < (int)kv_page_ref.size()) ++kv_page_ref[(size_t)p];
+    }
+
+    void release_kv_page(int32_t p) {
+        if (p < 0 || p >= (int)kv_page_ref.size()) return;
+        int32_t& r = kv_page_ref[(size_t)p];
+        if (r <= 0) return; // defensive: never double-free a page
+        if (r > 1) {
+            --r;
+        } else {
+            r = 0;
+            free_kv_pages.push_back(p);
+        }
+    }
+
+    void release_prefix_pages(GdpCheckpoint& cp) {
+        for (int32_t p : cp.pages) release_kv_page(p);
+        cp.pages.clear();
+    }
+
+    void clear_prefix_checkpoints() {
+        for (auto& cp : prefix_ckpts) release_prefix_pages(cp);
+        prefix_ckpts.clear();
+    }
+
+    static void report_cuda_error(cudaError_t e, const char* what, int line) {
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[nc] CUDA error at %s:%d: %s\n", what, line, cudaGetErrorString(e));
+        }
+    }
+
+    void copy_dsa_cache_page(GpuCtx& g, DsaCache& c, int src_page, int dst_page, const NcConfig& cfg) {
+        const size_t n = (size_t)KV_PAGE_SIZE;
+        const size_t hd = (size_t)cfg.head_dim;
+        const size_t ihd = (size_t)cfg.dsa_head_dim;
+        const size_t sp = (size_t)src_page * n;
+        const size_t dp = (size_t)dst_page * n;
+        auto cp = [&](void* dst, const void* src, size_t bytes) {
+            report_cuda_error(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g.stream), __FILE__, __LINE__);
+        };
+        if (c.kv_fp8) {
+            if (c.k_cache_fp8) cp(c.k_cache_fp8 + dp * hd, c.k_cache_fp8 + sp * hd, n * hd);
+            if (c.v_cache_fp8) cp(c.v_cache_fp8 + dp * hd, c.v_cache_fp8 + sp * hd, n * hd);
+            if (c.idx_k_cache_fp8) cp(c.idx_k_cache_fp8 + dp * ihd, c.idx_k_cache_fp8 + sp * ihd, n * ihd);
+            if (c.k_scale) cp(c.k_scale + dp, c.k_scale + sp, n * sizeof(float));
+            if (c.v_scale) cp(c.v_scale + dp, c.v_scale + sp, n * sizeof(float));
+            if (c.idx_k_scale) cp(c.idx_k_scale + dp, c.idx_k_scale + sp, n * sizeof(float));
+        } else {
+            if (c.k_cache) cp(c.k_cache + dp * hd, c.k_cache + sp * hd, n * hd * 2u);
+            if (c.v_cache) cp(c.v_cache + dp * hd, c.v_cache + sp * hd, n * hd * 2u);
+            if (c.idx_k_cache) cp(c.idx_k_cache + dp * ihd, c.idx_k_cache + sp * ihd, n * ihd * 2u);
+        }
+    }
+
+    void copy_physical_page(int src_page, int dst_page, const NcConfig& cfg) {
+        for (const auto& bw : blocks) {
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            copy_dsa_cache_page(g, dsa_caches[(size_t)bw.spec.dsa_idx], src_page, dst_page, cfg);
+        }
+        if (mtp.loaded) {
+            auto& g = gpus[(size_t)mtp.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            copy_dsa_cache_page(g, mtp.cache, src_page, dst_page, cfg);
+        }
+    }
+
+    void capture_gdp_state_gpu(int slot, int gi, const NcConfig& cfg, GdpCheckpoint& ck) {
+        auto& g = gpus[(size_t)gi];
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+        const size_t q_sz = (size_t)cfg.gdp_q_dim() * 3u;
+        const size_t k_sz = (size_t)cfg.gdp_k_dim() * 3u;
+        const size_t v_sz = (size_t)cfg.gdp_v_dim() * 3u;
+        const size_t s_sz = (size_t)cfg.gdp_n_v_heads * (size_t)cfg.gdp_v_head_dim * (size_t)cfg.gdp_qk_head_dim;
+        const int n_gdp = (int)gdp_states.size();
+        if ((int)ck.q_conv.size() != n_gdp) return;
+        bool queued = false;
+        for (const auto& bw : blocks) {
+            if (bw.spec.mixer != MixerKind::GDP || bw.gpu_slot != gi) continue;
+            const int gidx = bw.spec.gdp_idx;
+            const auto& gs = gdp_states[(size_t)gidx];
+            ck.q_conv[(size_t)gidx].resize(q_sz);
+            ck.k_conv[(size_t)gidx].resize(k_sz);
+            ck.v_conv[(size_t)gidx].resize(v_sz);
+            ck.ssm[(size_t)gidx].resize(s_sz);
+            report_cuda_error(cudaMemcpyAsync(ck.q_conv[(size_t)gidx].data(), gs.q_conv_slot(slot, cfg.gdp_q_dim()), q_sz * 2u, cudaMemcpyDeviceToHost, g.stream), __FILE__, __LINE__);
+            report_cuda_error(cudaMemcpyAsync(ck.k_conv[(size_t)gidx].data(), gs.k_conv_slot(slot, cfg.gdp_k_dim()), k_sz * 2u, cudaMemcpyDeviceToHost, g.stream), __FILE__, __LINE__);
+            report_cuda_error(cudaMemcpyAsync(ck.v_conv[(size_t)gidx].data(), gs.v_conv_slot(slot, cfg.gdp_v_dim()), v_sz * 2u, cudaMemcpyDeviceToHost, g.stream), __FILE__, __LINE__);
+            report_cuda_error(cudaMemcpyAsync(ck.ssm[(size_t)gidx].data(),    gs.ssm_slot(slot, s_sz),               s_sz * 4u, cudaMemcpyDeviceToHost, g.stream), __FILE__, __LINE__);
+            queued = true;
+        }
+        if (queued) cudaStreamSynchronize(g.stream);
+    }
+
+    void capture_saved_last_h(int slot, const NcConfig& cfg, GdpCheckpoint& ck) {
+        auto& gl = gpus.back();
+        cudaSetDevice(gl.dev_id);
+        cudaStreamSynchronize(gl.stream);
+        ck.saved_last_h.resize((size_t)cfg.dim);
+        report_cuda_error(cudaMemcpyAsync(ck.saved_last_h.data(), gl.saved_last_h_slot(slot, cfg.dim),
+                                          (size_t)cfg.dim * 2u, cudaMemcpyDeviceToHost, gl.stream), __FILE__, __LINE__);
+        cudaStreamSynchronize(gl.stream);
+    }
+
+    void store_prefix_checkpoint(GdpCheckpoint&& cp) {
+        cp.slot_id = -1;
+        cp.use_clock = ++prefix_ckpt_clock;
+        for (auto& old : prefix_ckpts) {
+            if (old.pos == cp.pos && old.kv_variant == cp.kv_variant && old.hashes == cp.hashes) {
+                release_prefix_pages(old);
+                old.use_clock = cp.use_clock;
+                old.mtp_pos = cp.mtp_pos;
+                old.q_conv = std::move(cp.q_conv);
+                old.k_conv = std::move(cp.k_conv);
+                old.v_conv = std::move(cp.v_conv);
+                old.ssm = std::move(cp.ssm);
+                old.saved_last_h = std::move(cp.saved_last_h);
+                old.pages = std::move(cp.pages);
+                return;
+            }
+        }
+        if (prefix_ckpts.size() >= MAX_PREFIX_CKPTS) {
+            size_t victim = 0;
+            for (size_t i = 1; i < prefix_ckpts.size(); ++i) {
+                if (prefix_ckpts[i].use_clock < prefix_ckpts[victim].use_clock) victim = i;
+            }
+            release_prefix_pages(prefix_ckpts[victim]);
+            prefix_ckpts.erase(prefix_ckpts.begin() + (ptrdiff_t)victim);
+        }
+        prefix_ckpts.push_back(std::move(cp));
+    }
+
     void shrink_slot_pages(int s, int new_pos) {
-        if (s < 0 || s >= num_slots) return;
+        if (s < 0 || s >= num_slots || new_pos < 0) return;
         auto& sl = slots[(size_t)s];
         const int keep_pages = (new_pos > 0) ? ((new_pos + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) : 0;
         while ((int)sl.pages.size() > keep_pages) {
-            free_kv_pages.push_back(sl.pages.back());
+            release_kv_page(sl.pages.back());
             sl.pages.pop_back();
         }
         for (auto& g : gpus) {
@@ -1871,12 +2033,22 @@ struct NcEngine::Impl {
                 g.synced_slot_pages[(size_t)s] = std::min(g.synced_slot_pages[(size_t)s], (int)sl.pages.size());
             }
         }
+        // A rewind (e.g. speculative draft rejection or checkpoint restore) invalidates
+        // token/hash trackers and per-slot checkpoints beyond the new position; otherwise
+        // a later prefix request could select a checkpoint whose DSA pages were released.
+        if ((int)sl.kv_toks.size() > new_pos) sl.kv_toks.resize((size_t)new_pos);
+        if ((int)sl.kv_hashes.size() > new_pos) sl.kv_hashes.resize((size_t)new_pos);
+        if ((int)sl.dsa_resident_hashes.size() > new_pos) sl.dsa_resident_hashes.resize((size_t)new_pos);
+        for (auto it = kv_ckpts.begin(); it != kv_ckpts.end();) {
+            if (it->slot_id == s && it->pos > new_pos) it = kv_ckpts.erase(it);
+            else ++it;
+        }
     }
 
     void reset_slot_internal(int s, const NcConfig& cfg) {
         if (s < 0 || s >= num_slots) return;
         auto& sl = slots[(size_t)s];
-        for (int32_t p : sl.pages) free_kv_pages.push_back(p);
+        for (int32_t p : sl.pages) release_kv_page(p);
         sl.pages.clear();
         for (auto& g : gpus) {
             if ((int)g.synced_slot_pages.size() > s) g.synced_slot_pages[(size_t)s] = 0;
@@ -1888,6 +2060,7 @@ struct NcEngine::Impl {
         }
         sl.pos = 0;
         sl.mtp_pos = 0;
+        sl.kv_variant = 0;
         sl.resident = true;
         sl.active = false;
         sl.kv_toks.clear();
@@ -1925,6 +2098,7 @@ struct NcEngine::Impl {
         const int max_mtp_pos = (int)sl.pages.size() * KV_PAGE_SIZE;
         sw.pos = sl.pos;
         sw.mtp_pos = std::max(0, std::min(sl.mtp_pos, std::min(sl.pos, max_mtp_pos)));
+        sw.kv_variant = sl.kv_variant;
         sw.kv_toks = sl.kv_toks;
         sw.kv_hashes = sl.kv_hashes;
 
@@ -2010,7 +2184,7 @@ struct NcEngine::Impl {
             NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
         }
 
-        for (int32_t p : sl.pages) free_kv_pages.push_back(p);
+        for (int32_t p : sl.pages) release_kv_page(p);
         sl.pages.clear();
         for (auto& g : gpus) {
             if ((int)g.synced_slot_pages.size() > s) g.synced_slot_pages[(size_t)s] = 0;
@@ -2060,6 +2234,17 @@ struct NcEngine::Impl {
                 }
                 continue;
             }
+            // Last resort: drop the least-recently-used detached prefix checkpoint so its
+            // refcounted pages return to the shared pool.
+            if (!prefix_ckpts.empty()) {
+                size_t victim = 0;
+                for (size_t i = 1; i < prefix_ckpts.size(); ++i) {
+                    if (prefix_ckpts[i].use_clock < prefix_ckpts[victim].use_clock) victim = i;
+                }
+                release_prefix_pages(prefix_ckpts[victim]);
+                prefix_ckpts.erase(prefix_ckpts.begin() + (ptrdiff_t)victim);
+                continue;
+            }
             err = "Shared KV page pool exhausted (" + std::to_string(kv_pool_pages) + " pages / " +
                   std::to_string(kv_pool_tokens) + " tokens)";
             return false;
@@ -2075,7 +2260,7 @@ struct NcEngine::Impl {
         auto it = swapped_slots.find(s);
         if (it == swapped_slots.end()) {
             // No host dump exists: drop any stale pages and start this slot cleanly at pos 0.
-            for (int32_t p : sl.pages) free_kv_pages.push_back(p);
+            for (int32_t p : sl.pages) release_kv_page(p);
             sl.pages.clear();
             for (auto& g : gpus) {
                 if ((int)g.synced_slot_pages.size() > s) g.synced_slot_pages[(size_t)s] = 0;
@@ -2083,6 +2268,7 @@ struct NcEngine::Impl {
             sl.resident = true;
             sl.pos = 0;
             sl.mtp_pos = 0;
+            sl.kv_variant = 0;
             sl.kv_toks.clear();
             sl.kv_hashes.clear();
             sl.dsa_resident_hashes.clear();
@@ -2121,8 +2307,7 @@ struct NcEngine::Impl {
         }
         sl.pages.resize((size_t)need_pages);
         for (int i = 0; i < need_pages; ++i) {
-            sl.pages[(size_t)i] = free_kv_pages.back();
-            free_kv_pages.pop_back();
+            sl.pages[(size_t)i] = alloc_kv_page_from_free();
         }
 
         const size_t q_sz = (size_t)cfg.gdp_q_dim() * 3u;
@@ -2175,6 +2360,7 @@ struct NcEngine::Impl {
 
         sl.pos = sw.pos;
         sl.mtp_pos = sw.mtp_pos;
+        sl.kv_variant = sw.kv_variant;
         sl.kv_toks = sw.kv_toks;
         sl.kv_hashes = sw.kv_hashes;
         sl.dsa_resident_hashes = sw.kv_hashes;
@@ -2192,6 +2378,27 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // Logical page indices in this slot that are currently shared and sit under the write
+    // frontier. Such pages must be copied private before a forward/MTP write touches them.
+    int collect_frontier_cow_pages(int s, int out_idx[2]) const {
+        int n = 0;
+        if (s < 0 || s >= num_slots) return 0;
+        const auto& sl = slots[(size_t)s];
+        if (!sl.resident || sl.pages.empty()) return 0;
+        auto consider = [&](int tok_pos) {
+            if (tok_pos < 0) return;
+            const int pg = tok_pos / KV_PAGE_SIZE;
+            if (pg < 0 || pg >= (int)sl.pages.size()) return;
+            const int32_t p = sl.pages[(size_t)pg];
+            if (p < 0 || p >= (int)kv_page_ref.size() || kv_page_ref[(size_t)p] <= 1) return;
+            for (int i = 0; i < n; ++i) if (out_idx[i] == pg) return;
+            if (n < 2) out_idx[n++] = pg;
+        };
+        if (sl.pos > 0 && (sl.pos % KV_PAGE_SIZE) != 0) consider(sl.pos);
+        if (mtp.loaded && sl.pos > 0) consider(sl.pos - 1);
+        return n;
+    }
+
     bool ensure_slot_pages(int s, int needed_end_pos, const std::vector<bool>* busy_flags,
                            const NcConfig& cfg, std::string& err) {
         if (!restore_slot_from_host(s, busy_flags, cfg, err)) return false;
@@ -2201,15 +2408,28 @@ struct NcEngine::Impl {
             err = "Context overflow: need " + std::to_string(need_pages) + " pages > max_pages " + std::to_string(max_pages_per_slot);
             return false;
         }
-        if ((int)sl.pages.size() < need_pages) {
-            const int add = need_pages - (int)sl.pages.size();
-            if ((int)free_kv_pages.size() < add) {
-                if (!reclaim_kv_pages(add, s, busy_flags, cfg, err)) return false;
+        int cow_idx[2] = {-1, -1};
+        const int n_cow = collect_frontier_cow_pages(s, cow_idx);
+        const int add = std::max(0, need_pages - (int)sl.pages.size());
+        const int need_new = add + n_cow;
+        if (need_new > 0 && (int)free_kv_pages.size() < need_new) {
+            if (!reclaim_kv_pages(need_new, s, busy_flags, cfg, err)) return false;
+        }
+        if (n_cow > 0) {
+            for (int i = 0; i < n_cow; ++i) {
+                const int pg = cow_idx[i];
+                const int32_t old_p = sl.pages[(size_t)pg];
+                const int32_t new_p = alloc_kv_page_from_free();
+                copy_physical_page(old_p, new_p, cfg);
+                sl.pages[(size_t)pg] = new_p;
+                release_kv_page(old_p);
             }
-            for (int i = 0; i < add; ++i) {
-                sl.pages.push_back(free_kv_pages.back());
-                free_kv_pages.pop_back();
+            for (auto& g : gpus) {
+                if ((int)g.synced_slot_pages.size() > s) g.synced_slot_pages[(size_t)s] = 0;
             }
+        }
+        for (int i = 0; i < add; ++i) {
+            sl.pages.push_back(alloc_kv_page_from_free());
         }
         sync_slot_page_tables(s);
         sl.last_use = ++slot_lru_clock;
@@ -2219,13 +2439,39 @@ struct NcEngine::Impl {
     void upload_batch_meta(GpuCtx& g, int B, const int32_t* slots_arr, const int32_t* pos_arr, const int32_t* phys_arr) {
         if (!g.d_batch_meta || !g.h_batch_meta || B <= 0) return;
         const int ns = g.batch_meta_stride;
+        // The pinned host staging buffer must not be overwritten while the previous
+        // step's async H2D copy is still reading it. Wait for that copy's completion
+        // event first (the tiny meta copy is almost always long finished by now).
+        if (g.batch_meta_pending && g.ev_batch_meta) {
+            cudaError_t we = cudaEventSynchronize(g.ev_batch_meta);
+            if (we != cudaSuccess) {
+                report_cuda_error(we, "upload_batch_meta(event)", __LINE__);
+                return;
+            }
+            g.batch_meta_pending = false;
+        }
         for (int i = 0; i < B; ++i) {
             g.h_batch_meta[0 * ns + i] = slots_arr[i];
             g.h_batch_meta[1 * ns + i] = pos_arr[i];
             g.h_batch_meta[2 * ns + i] = phys_arr[i];
         }
-        cudaMemcpyAsync(g.d_batch_meta, g.h_batch_meta, (size_t)(3 * ns) * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, g.stream);
+        cudaError_t ce = cudaMemcpyAsync(g.d_batch_meta, g.h_batch_meta, (size_t)(3 * ns) * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, g.stream);
+        if (ce != cudaSuccess) {
+            report_cuda_error(ce, "upload_batch_meta(copy)", __LINE__);
+            return;
+        }
+        if (g.ev_batch_meta) {
+            cudaError_t ee = cudaEventRecord(g.ev_batch_meta, g.stream);
+            if (ee != cudaSuccess) {
+                report_cuda_error(ee, "upload_batch_meta(record)", __LINE__);
+                cudaStreamSynchronize(g.stream);
+                return;
+            }
+            g.batch_meta_pending = true;
+        } else {
+            cudaStreamSynchronize(g.stream);
+        }
     }
 
     // Refusal-direction ablation: projects the unit direction out of one sublayer output buffer in place,
@@ -5128,8 +5374,10 @@ void NcEngine::unload() {
     impl_->vision.unload();
     impl_->slots.clear();
     impl_->free_kv_pages.clear();
+    impl_->kv_page_ref.clear();
     impl_->swapped_slots.clear();
     impl_->kv_ckpts.clear();
+    impl_->clear_prefix_checkpoints();
     impl_->num_slots = 1;
     impl_->kv_pool_tokens = 0;
     impl_->kv_pool_pages = 0;
@@ -5543,6 +5791,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_mixer_done, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_batch_meta, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
             NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
@@ -6102,7 +6351,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->slots.resize((size_t)eff_par);
     impl_->free_kv_pages.resize((size_t)kv_pool_pages);
     for (int p = 0; p < kv_pool_pages; ++p) impl_->free_kv_pages[(size_t)p] = kv_pool_pages - 1 - p;
+    impl_->kv_page_ref.assign((size_t)kv_pool_pages, 0);
     impl_->swapped_slots.clear();
+    impl_->clear_prefix_checkpoints();
     impl_->slot_lru_clock = 0;
     cur_slot_ = 0;
     reset_state();
@@ -6227,7 +6478,8 @@ void NcEngine::release_slot_active(int slot_id) {
 }
 
 int NcEngine::acquire_slot_for_prompt(const int* token_ids, int len, const uint64_t* token_hashes,
-                                      const std::vector<bool>& slot_busy, std::string& err) {
+                                      const std::vector<bool>& slot_busy, std::string& err,
+                                      int kv_variant) {
     (void)err;
     if (!impl_ || impl_->num_slots <= 0) return -1;
     auto is_busy = [&](int s) -> bool {
@@ -6238,12 +6490,16 @@ int NcEngine::acquire_slot_for_prompt(const int* token_ids, int len, const uint6
     auto hash_at = [&](int i) -> uint64_t {
         return token_hashes ? token_hashes[i] : (uint64_t)(uint32_t)token_ids[i];
     };
-    const int max_keep = (token_ids && len > 1) ? (len - 1) : 0;
+    // Full-prompt reuse is allowed: a checkpoint at pos == len already carries the
+    // hidden state of the last prompt token (saved_last_h), so the server can emit
+    // the first output token without re-running the prompt.
+    const int max_keep = (token_ids && len > 0) ? len : 0;
 
     int best_exact = -1;
     int best_exact_len = 0;
     int best_ckpt = -1;
     int best_ckpt_len = 0;
+    int best_prefix_len = 0;
     int first_empty = -1;
     int lru_idle = -1;
 
@@ -6256,7 +6512,8 @@ int NcEngine::acquire_slot_for_prompt(const int* token_ids, int len, const uint6
         if (lru_idle < 0 || sl.last_use < impl_->slots[(size_t)lru_idle].last_use) {
             lru_idle = s;
         }
-        if (max_keep > 0 && sl.resident && sl.pos > 0 && sl.pos <= max_keep &&
+        if (max_keep > 0 && sl.resident && sl.kv_variant == kv_variant &&
+            sl.pos > 0 && sl.pos <= max_keep &&
             (int)sl.kv_hashes.size() >= sl.pos && sl.pos > best_exact_len) {
             bool ok = true;
             for (int i = 0; i < sl.pos; ++i) {
@@ -6269,9 +6526,10 @@ int NcEngine::acquire_slot_for_prompt(const int* token_ids, int len, const uint6
     if (max_keep > 0) {
         for (const auto& cp : impl_->kv_ckpts) {
             const int s = cp.slot_id;
-            if (is_busy(s) || cp.pos <= 0 || cp.pos > max_keep || cp.pos <= best_ckpt_len) continue;
+            if (is_busy(s) || cp.kv_variant != kv_variant || cp.pos <= 0 ||
+                cp.pos > max_keep || cp.pos <= best_ckpt_len) continue;
             const auto& sl = impl_->slots[(size_t)s];
-            if (!sl.resident || cp.pos > (int)sl.dsa_resident_hashes.size()) continue;
+            if (!sl.resident || cp.pos > sl.pos || cp.pos > (int)sl.dsa_resident_hashes.size()) continue;
             bool ok = true;
             for (int p = 0; p < cp.pos; ++p) {
                 if (cp.hashes[(size_t)p] != hash_at(p) ||
@@ -6281,17 +6539,31 @@ int NcEngine::acquire_slot_for_prompt(const int* token_ids, int len, const uint6
             }
             if (ok) { best_ckpt = s; best_ckpt_len = cp.pos; }
         }
+        for (const auto& cp : impl_->prefix_ckpts) {
+            if (cp.kv_variant != kv_variant || cp.pos <= 0 ||
+                cp.pos > max_keep || cp.pos <= best_prefix_len) continue;
+            if ((int)cp.hashes.size() != cp.pos) continue;
+            const int npg = (cp.pos + Impl::KV_PAGE_SIZE - 1) / Impl::KV_PAGE_SIZE;
+            if ((int)cp.pages.size() != npg) continue;
+            bool ok = true;
+            for (int p = 0; p < cp.pos; ++p) {
+                if (cp.hashes[(size_t)p] != hash_at(p)) { ok = false; break; }
+            }
+            if (ok) best_prefix_len = cp.pos;
+        }
     }
 
     int chosen = -1;
-    if (best_exact >= 0) chosen = best_exact;
+    if (best_prefix_len > best_exact_len && best_prefix_len > best_ckpt_len) {
+        chosen = (first_empty >= 0) ? first_empty : lru_idle;
+    } else if (best_exact >= 0) chosen = best_exact;
     else if (best_ckpt >= 0) chosen = best_ckpt;
     else if (first_empty >= 0) chosen = first_empty;
     else if (lru_idle >= 0) chosen = lru_idle;
     if (chosen < 0) return -1;
 
     set_active_slot(chosen);
-    prepare_kv_prefix(token_ids, len, token_hashes);
+    prepare_kv_prefix(token_ids, len, token_hashes, kv_variant);
     impl_->slots[(size_t)chosen].active = true;
     impl_->slots[(size_t)chosen].last_use = ++impl_->slot_lru_clock;
     cur_pos_ = impl_->slots[(size_t)chosen].pos;
@@ -6304,6 +6576,7 @@ void NcEngine::reset_state() {
         impl_->reset_slot_internal(s, cfg_);
     }
     impl_->kv_ckpts.clear();
+    impl_->clear_prefix_checkpoints();
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
     cur_slot_ = 0;
     cur_pos_ = 0;
@@ -6444,6 +6717,87 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                              : opts_.max_chunk;
     const int max_chunk_run = std::min(T, pipe_chunk);
     const bool use_borrow = (max_chunk_run > impl_->perm_T);
+
+    // Periodic aligned prefix checkpoints for cross-slot KV prefix sharing.
+    static const bool prefix_ckpt_disabled = []() {
+        const char* e = std::getenv("STRATA_NC_PREFIX_CKPT");
+        return e != nullptr && std::atoi(e) == 0;
+    }();
+    struct PrefixCkptBuild {
+        Impl::GdpCheckpoint ck;
+        std::atomic<int> parts{0};
+    };
+    std::map<int, std::shared_ptr<PrefixCkptBuild>> prefix_builds;
+    std::vector<uint64_t> prefix_base_hashes;
+    std::vector<uint64_t> prefix_input_hashes;
+    const bool pipe_wavefront = (T > pipe_chunk && n_gpus > 1 && !do_dump);
+    if (!prefix_ckpt_disabled && !impl_->record_gdp_hist && !do_dump && T > 1 &&
+        (int)sl.kv_hashes.size() == orig_pos) {
+        const int step = pipe_wavefront ? pipe_chunk : opts_.max_chunk;
+        const int first = ((orig_pos / Impl::PREFIX_CKPT_STRIDE) + 1) * Impl::PREFIX_CKPT_STRIDE;
+        const int end = orig_pos + T;
+        const int n_gdp = (int)impl_->gdp_states.size();
+        for (int p = first; p <= end; p += Impl::PREFIX_CKPT_STRIDE) {
+            if (p <= orig_pos) continue;
+            if (((p - orig_pos) % step) != 0 && p != end) continue;
+            auto b = std::make_shared<PrefixCkptBuild>();
+            b->ck.slot_id = -1;
+            b->ck.pos = p;
+            b->ck.kv_variant = sl.kv_variant;
+            b->ck.mtp_pos = 0;
+            b->ck.q_conv.resize((size_t)n_gdp);
+            b->ck.k_conv.resize((size_t)n_gdp);
+            b->ck.v_conv.resize((size_t)n_gdp);
+            b->ck.ssm.resize((size_t)n_gdp);
+            prefix_builds.emplace(p, std::move(b));
+        }
+        if (!prefix_builds.empty()) {
+            prefix_base_hashes.assign(sl.kv_hashes.begin(), sl.kv_hashes.begin() + orig_pos);
+            prefix_input_hashes.resize((size_t)T);
+            for (int i = 0; i < T; ++i) {
+                prefix_input_hashes[(size_t)i] = token_hashes ? token_hashes[i] : (uint64_t)(uint32_t)token_ids[i];
+            }
+        }
+    }
+    auto finalize_prefix_builds = [&]() {
+        for (auto& kvp : prefix_builds) {
+            auto& b = kvp.second;
+            if (b->parts.load(std::memory_order_acquire) != n_gpus) continue;
+            if (impl_->mtp.loaded && b->ck.mtp_pos != b->ck.pos - 1) continue;
+            std::vector<uint64_t> hs;
+            hs.reserve((size_t)b->ck.pos);
+            hs.insert(hs.end(), prefix_base_hashes.begin(), prefix_base_hashes.end());
+            const int need = b->ck.pos - orig_pos;
+            if (need < 0 || need > (int)prefix_input_hashes.size()) continue;
+            hs.insert(hs.end(), prefix_input_hashes.begin(), prefix_input_hashes.begin() + need);
+            if ((int)hs.size() != b->ck.pos) continue;
+            const int npg = (b->ck.pos + Impl::KV_PAGE_SIZE - 1) / Impl::KV_PAGE_SIZE;
+            if ((int)sl.pages.size() < npg) continue;
+            b->ck.hashes = std::move(hs);
+            b->ck.pages.clear();
+            b->ck.pages.reserve((size_t)npg);
+            for (int i = 0; i < npg; ++i) {
+                const int32_t pg = sl.pages[(size_t)i];
+                impl_->retain_kv_page(pg);
+                b->ck.pages.push_back(pg);
+            }
+            impl_->store_prefix_checkpoint(std::move(b->ck));
+        }
+    };
+    auto capture_prefix_build_sync = [&](PrefixCkptBuild& b) {
+        for (int gi = 0; gi < n_gpus; ++gi) impl_->capture_gdp_state_gpu(slot_id, gi, cfg_, b.ck);
+        impl_->capture_saved_last_h(slot_id, cfg_, b.ck);
+        b.ck.mtp_pos = sl.mtp_pos;
+        b.parts.store(n_gpus, std::memory_order_release);
+    };
+    auto capture_prefix_build_gpu = [&](int gi, const std::shared_ptr<PrefixCkptBuild>& b) {
+        impl_->capture_gdp_state_gpu(slot_id, gi, cfg_, b->ck);
+        if (gi == n_gpus - 1) {
+            impl_->capture_saved_last_h(slot_id, cfg_, b->ck);
+            b->ck.mtp_pos = sl.mtp_pos;
+        }
+        b->parts.fetch_add(1, std::memory_order_acq_rel);
+    };
     auto tpp_all0 = (impl_->prof_enabled && T > 1) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (impl_->prof_enabled && T > 1) {
         impl_->prof_pp_router_ms = 0.0; impl_->prof_pp_mixer_ms = 0.0;
@@ -6895,6 +7249,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                         }
                     }
 
+                    if (!prefix_builds.empty()) {
+                        auto pit = prefix_builds.find(orig_pos + off + chunk);
+                        if (pit != prefix_builds.end()) capture_prefix_build_gpu(gi, pit->second);
+                    }
+
                     cudaError_t ke = cudaGetLastError();
                     if (ke != cudaSuccess) {
                         stage_err[(size_t)gi] = std::string("CUDA pipeline error on stage ") + std::to_string(gi) + ": " + cudaGetErrorString(ke);
@@ -6919,6 +7278,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         }
         sl.pos += T;
         cur_pos_ = sl.pos;
+        finalize_prefix_builds();
         record_kv_committed();
         borrow_guard.active = false;
         auto tb1 = std::chrono::steady_clock::now();
@@ -7072,7 +7432,12 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
             const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
             cudaMemcpyAsync(gl.saved_last_h_slot(slot_id, H), last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         }
+        if (!prefix_builds.empty()) {
+            auto pit = prefix_builds.find(sl.pos);
+            if (pit != prefix_builds.end()) capture_prefix_build_sync(*pit->second);
+        }
     }
+    finalize_prefix_builds();
     borrow_guard.active = false;
     auto tb1 = std::chrono::steady_clock::now();
     if (use_borrow) {
@@ -7110,6 +7475,20 @@ int NcEngine::spec_verify_max() const {
 bool NcEngine::sample_slot_last_logits_gpu(int slot_id, float temp, float top_p, float min_p, int top_k,
                                            std::mt19937_64& rng, int& out_token, std::string& err) {
     set_active_slot(slot_id);
+    return sample_last_logits_gpu(temp, top_p, min_p, top_k, rng, out_token, err);
+}
+
+bool NcEngine::sample_saved_h_logits(int slot_id, float temp, float top_p, float min_p, int top_k,
+                                     std::mt19937_64& rng, int& out_token, std::string& err) {
+    if (!impl_ || slot_id < 0 || slot_id >= impl_->num_slots) {
+        err = "invalid slot_id: " + std::to_string(slot_id);
+        return false;
+    }
+    set_active_slot(slot_id);
+    auto& gl = impl_->gpus.back();
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    nc_linear_f32(gl.cublas, gl.saved_last_h_slot(slot_id, cfg_.dim), gl.output_w, gl.d_logits,
+                  1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
     return sample_last_logits_gpu(temp, top_p, min_p, top_k, rng, out_token, err);
 }
 
@@ -7970,7 +8349,8 @@ void NcEngine::save_slot_kv_checkpoint(int slot_id) {
     const auto& sl = impl_->slots[(size_t)slot_id];
     if (!sl.resident || sl.pos <= 0 || (int)sl.kv_hashes.size() != sl.pos) return;
     for (auto& cp : impl_->kv_ckpts) {
-        if (cp.slot_id == slot_id && cp.pos == sl.pos && cp.hashes == sl.kv_hashes) {
+        if (cp.slot_id == slot_id && cp.kv_variant == sl.kv_variant &&
+            cp.pos == sl.pos && cp.hashes == sl.kv_hashes) {
             cp.use_clock = ++impl_->kv_ckpt_clock;
             return;
         }
@@ -7980,6 +8360,7 @@ void NcEngine::save_slot_kv_checkpoint(int slot_id) {
     cp.slot_id = slot_id;
     cp.pos = sl.pos;
     cp.mtp_pos = sl.mtp_pos;
+    cp.kv_variant = sl.kv_variant;
     cp.use_clock = ++impl_->kv_ckpt_clock;
     cp.hashes = sl.kv_hashes;
 
@@ -8028,7 +8409,8 @@ void NcEngine::save_slot_kv_checkpoint(int slot_id) {
     impl_->kv_ckpts.push_back(std::move(cp));
 }
 
-int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes) {
+int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes,
+                                int kv_variant) {
     if (!impl_ || cur_slot_ < 0 || cur_slot_ >= impl_->num_slots) return 0;
     const int s = cur_slot_;
     std::string rerr;
@@ -8036,18 +8418,20 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
         if (!impl_->restore_slot_from_host(s, nullptr, cfg_, rerr)) {
             // Do not fall through with stale kv_hashes/pos on a non-resident slot whose pages are gone.
             reset_slot_state(s);
+            impl_->slots[(size_t)s].kv_variant = kv_variant;
             return 0;
         }
     }
     auto& sl = impl_->slots[(size_t)s];
-    if (!token_ids || len <= 1) {
+    if (!token_ids || len <= 0) {
         reset_slot_state(s);
+        impl_->slots[(size_t)s].kv_variant = kv_variant;
         return 0;
     }
     auto hash_at = [&](int i) -> uint64_t {
         return token_hashes ? token_hashes[i] : (uint64_t)(uint32_t)token_ids[i];
     };
-    const int max_keep = len - 1;
+    const int max_keep = len;
 
     // 1. Exact continuation of live KV state in `cur_slot_` (zero GPU copy overhead!)
     int live_lcp = 0;
@@ -8056,19 +8440,18 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
            sl.kv_hashes[(size_t)live_lcp] == hash_at(live_lcp)) {
         ++live_lcp;
     }
-    if (live_lcp == sl.pos && sl.pos > 0) {
-        cur_pos_ = sl.pos;
-        return sl.pos;
-    }
+    const bool live_exact = (sl.kv_variant == kv_variant && live_lcp == sl.pos && sl.pos > 0);
+    int best_len = live_exact ? sl.pos : 0;
+    int mode = live_exact ? 1 : 0; // 1=live, 2=per-slot host checkpoint, 3=detached prefix checkpoint
 
     // 2. Best saved host GDP checkpoint whose prefix is still intact in `cur_slot_` GPU DSA pages!
     const Impl::GdpCheckpoint* best_cp = nullptr;
     int best_idx = -1;
     for (int i = 0; i < (int)impl_->kv_ckpts.size(); ++i) {
         const auto& cp = impl_->kv_ckpts[(size_t)i];
-        if (cp.slot_id != s || cp.pos <= 0 || cp.pos > max_keep) continue;
-        if (!sl.resident || cp.pos > (int)sl.dsa_resident_hashes.size()) continue;
-        if (best_cp && cp.pos <= best_cp->pos) continue;
+        if (cp.slot_id != s || cp.kv_variant != kv_variant || cp.pos <= 0 ||
+            cp.pos > max_keep || cp.pos <= best_len) continue;
+        if (!sl.resident || cp.pos > sl.pos || cp.pos > (int)sl.dsa_resident_hashes.size()) continue;
         bool ok = true;
         for (int p = 0; p < cp.pos; ++p) {
             if (cp.hashes[(size_t)p] != hash_at(p) ||
@@ -8077,10 +8460,31 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
                 break;
             }
         }
-        if (ok) { best_cp = &cp; best_idx = i; }
+        if (ok) { best_cp = &cp; best_idx = i; best_len = cp.pos; mode = 2; }
     }
 
-    if (best_cp != nullptr) {
+    // 3. Detached aligned prefix checkpoint (cross-slot: pages are refcounted and immutable).
+    int best_prefix_idx = -1;
+    for (int i = 0; i < (int)impl_->prefix_ckpts.size(); ++i) {
+        const auto& cp = impl_->prefix_ckpts[(size_t)i];
+        if (cp.kv_variant != kv_variant || cp.pos <= 0 ||
+            cp.pos > max_keep || cp.pos <= best_len) continue;
+        if ((int)cp.hashes.size() != cp.pos) continue;
+        const int npg = (cp.pos + Impl::KV_PAGE_SIZE - 1) / Impl::KV_PAGE_SIZE;
+        if ((int)cp.pages.size() != npg) continue;
+        bool ok = true;
+        for (int p = 0; p < cp.pos; ++p) {
+            if (cp.hashes[(size_t)p] != hash_at(p)) { ok = false; break; }
+        }
+        if (ok) { best_prefix_idx = i; best_len = cp.pos; mode = 3; }
+    }
+
+    if (mode == 1) {
+        cur_pos_ = sl.pos;
+        return sl.pos;
+    }
+
+    if (mode == 2 && best_cp != nullptr) {
         impl_->kv_ckpts[(size_t)best_idx].use_clock = ++impl_->kv_ckpt_clock;
         const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3u;
         const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3u;
@@ -8108,16 +8512,82 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
             cudaSetDevice(g.dev_id);
             cudaStreamSynchronize(g.stream);
         }
-        sl.pos = best_cp->pos;
-        sl.mtp_pos = best_cp->mtp_pos;
-        if (impl_->mtp.loaded) impl_->mtp.pos = best_cp->mtp_pos;
+        const int restored_pos = best_cp->pos;
+        const int restored_mtp_pos = best_cp->mtp_pos;
+        const std::vector<uint64_t> restored_hashes(best_cp->hashes.begin(),
+                                                    best_cp->hashes.begin() + restored_pos);
+        // Release KV pages beyond the restored checkpoint so rewound slots do not hold
+        // stale tail capacity in the shared paged-KV pool.
+        impl_->shrink_slot_pages(s, restored_pos);
+        // Any later per-slot checkpoint depended on the pages we just released and on
+        // hashes past the restored position; drop it so it can never be selected again.
+        for (auto it = impl_->kv_ckpts.begin(); it != impl_->kv_ckpts.end();) {
+            if (it->slot_id == s && it->pos > restored_pos) it = impl_->kv_ckpts.erase(it);
+            else ++it;
+        }
+        sl.pos = restored_pos;
+        sl.mtp_pos = restored_mtp_pos;
+        sl.kv_variant = kv_variant;
+        if (impl_->mtp.loaded) impl_->mtp.pos = restored_mtp_pos;
         cur_pos_ = sl.pos;
         sl.kv_toks.assign(token_ids, token_ids + sl.pos);
-        sl.kv_hashes.assign(best_cp->hashes.begin(), best_cp->hashes.begin() + sl.pos);
+        sl.kv_hashes = restored_hashes;
+        sl.dsa_resident_hashes = restored_hashes;
         return sl.pos;
     }
 
+    if (mode == 3 && best_prefix_idx >= 0) {
+        auto& pc = impl_->prefix_ckpts[(size_t)best_prefix_idx];
+        pc.use_clock = ++impl_->prefix_ckpt_clock;
+        // Drop this slot's prior KV state/checkpoints, then attach references to the
+        // immutable prefix pages and restore the matching host GDP snapshot.
+        impl_->reset_slot_internal(s, cfg_);
+        auto& sl2 = impl_->slots[(size_t)s];
+        sl2.pages.reserve(pc.pages.size());
+        for (int32_t pg : pc.pages) {
+            impl_->retain_kv_page(pg);
+            sl2.pages.push_back(pg);
+        }
+        const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3u;
+        const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3u;
+        const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3u;
+        const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * (size_t)cfg_.gdp_v_head_dim * (size_t)cfg_.gdp_qk_head_dim;
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            const int gi = bw.spec.gdp_idx;
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            auto& gs = impl_->gdp_states[(size_t)gi];
+            cudaSetDevice(g.dev_id);
+            cudaMemcpyAsync(gs.q_conv_slot(s, cfg_.gdp_q_dim()), pc.q_conv[(size_t)gi].data(), q_sz * 2u, cudaMemcpyHostToDevice, g.stream);
+            cudaMemcpyAsync(gs.k_conv_slot(s, cfg_.gdp_k_dim()), pc.k_conv[(size_t)gi].data(), k_sz * 2u, cudaMemcpyHostToDevice, g.stream);
+            cudaMemcpyAsync(gs.v_conv_slot(s, cfg_.gdp_v_dim()), pc.v_conv[(size_t)gi].data(), v_sz * 2u, cudaMemcpyHostToDevice, g.stream);
+            cudaMemcpyAsync(gs.ssm_slot(s, s_sz),               pc.ssm[(size_t)gi].data(),    s_sz * 4u, cudaMemcpyHostToDevice, g.stream);
+        }
+        auto& gl = impl_->gpus.back();
+        cudaSetDevice(gl.dev_id);
+        if (!pc.saved_last_h.empty()) {
+            cudaMemcpyAsync(gl.saved_last_h_slot(s, cfg_.dim), pc.saved_last_h.data(),
+                            (size_t)cfg_.dim * 2u, cudaMemcpyHostToDevice, gl.stream);
+        }
+        impl_->sync_slot_page_tables(s);
+        for (auto& g : impl_->gpus) {
+            cudaSetDevice(g.dev_id);
+            cudaStreamSynchronize(g.stream);
+        }
+        sl2.pos = pc.pos;
+        sl2.mtp_pos = pc.mtp_pos;
+        sl2.kv_variant = kv_variant;
+        if (impl_->mtp.loaded) impl_->mtp.pos = pc.mtp_pos;
+        cur_pos_ = sl2.pos;
+        sl2.kv_toks.assign(token_ids, token_ids + sl2.pos);
+        sl2.kv_hashes = pc.hashes;
+        sl2.dsa_resident_hashes = pc.hashes;
+        return sl2.pos;
+    }
+
     reset_slot_state(s);
+    impl_->slots[(size_t)s].kv_variant = kv_variant;
     return 0;
 }
 

@@ -507,13 +507,24 @@ struct TekkenTokenizer {
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") continue;
             if (m.role == "assistant") {
+                // With reasoning_effort=="none" the turn-start prompt contains an empty
+                // [THINK][/THINK] block after the final user message; historical assistant
+                // turns must reproduce that block so multi-turn KV prefixes stay aligned.
+                const bool need_empty_think = (reasoning_effort == "none" && m.reasoning_content.empty());
                 if (!m.exact_tokens.empty()) {
+                    if (need_empty_think) {
+                        push_tok(ID_THINK, (uint64_t)(uint32_t)ID_THINK);
+                        push_tok(ID_THINK_END, (uint64_t)(uint32_t)ID_THINK_END);
+                    }
                     for (int t : m.exact_tokens) push_tok(t, (uint64_t)(uint32_t)t);
                     if (m.exact_tokens.back() != ID_EOS) push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
                 } else {
                     if (!m.reasoning_content.empty()) {
                         push_tok(ID_THINK, (uint64_t)(uint32_t)ID_THINK);
                         push_plain(m.reasoning_content);
+                        push_tok(ID_THINK_END, (uint64_t)(uint32_t)ID_THINK_END);
+                    } else if (need_empty_think) {
+                        push_tok(ID_THINK, (uint64_t)(uint32_t)ID_THINK);
                         push_tok(ID_THINK_END, (uint64_t)(uint32_t)ID_THINK_END);
                     }
                     if (!m.content.empty()) {

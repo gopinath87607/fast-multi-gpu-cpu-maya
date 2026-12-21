@@ -178,7 +178,8 @@ public:
     bool encode_image(const NcVisionImage& img, NcEncodedImage& out, std::string& err);
 
     // Prompt KV prefix cache: returns reused prefix token count (0ms on continuation, ~2ms on host GDP checkpoint restore).
-    int prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes = nullptr);
+    int prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes = nullptr,
+                          int kv_variant = 0);
     void save_kv_checkpoint();
 
     int spec_verify_max() const;
@@ -225,7 +226,8 @@ public:
     void reset_slot_state(int slot_id);
     void release_slot_active(int slot_id);
     int  acquire_slot_for_prompt(const int* token_ids, int len, const uint64_t* token_hashes,
-                                 const std::vector<bool>& slot_busy, std::string& err);
+                                 const std::vector<bool>& slot_busy, std::string& err,
+                                 int kv_variant = 0);
     void save_slot_kv_checkpoint(int slot_id);
     bool forward_slot_tokens(int slot_id, const int* token_ids, int T,
                              bool need_full_logits,
@@ -237,6 +239,11 @@ public:
                              const uint64_t* token_hashes = nullptr);
     bool sample_slot_last_logits_gpu(int slot_id, float temp, float top_p, float min_p, int top_k,
                                      std::mt19937_64& rng, int& out_token, std::string& err);
+    // Project a restored slot's saved hidden state through the LM head and sample the next
+    // token. Used when a full-prompt KV checkpoint (pos == prompt length) is reused so no
+    // tokens remain to prefill.
+    bool sample_saved_h_logits(int slot_id, float temp, float top_p, float min_p, int top_k,
+                               std::mt19937_64& rng, int& out_token, std::string& err);
     bool step_batch_slots(const std::vector<NcBatchStepItem>& items,
                           std::vector<int>& out_next_tokens,
                           std::string& err);

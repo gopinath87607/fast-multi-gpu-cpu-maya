@@ -1565,8 +1565,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 std::string aerr;
                 const int pp_tot = (int)next_job->prompt_ids.size();
+                const int kv_variant = (eng.ablate_active() && next_job->ablate_on) ? 1 : 0;
                 int s = eng.acquire_slot_for_prompt(next_job->prompt_ids.data(), pp_tot,
-                                                    next_job->prompt_hashes.data(), slot_busy, aerr);
+                                                    next_job->prompt_hashes.data(), slot_busy, aerr,
+                                                    kv_variant);
                 if (s < 0) {
                     std::lock_guard<std::mutex> lk(sched_mu);
                     pending_jobs.push_front(std::move(next_job));
@@ -1773,6 +1775,28 @@ inline int run_openai_http_server(NcEngine& eng,
                 job.cv.notify_one();
                 if (done_tok) finish_slot(s, false, false, "");
             };
+
+            // Full-prompt KV cache hit (reused == prompt length): there are no prompt tokens left
+            // to run. The restored checkpoint already holds the hidden state of the final prompt
+            // token, so project it through the LM head to obtain the first output token.
+            if (prefill_s >= 0 && slots[(size_t)prefill_s]) {
+                auto& as = *slots[(size_t)prefill_s];
+                if (as.prefilling && as.rem == as.pp_done) {
+                    auto& job = *as.job;
+                    int first_tok = 0;
+                    std::string serr;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (!eng.sample_saved_h_logits(prefill_s, job.temp, job.top_p, job.min_p, job.top_k,
+                                                   as.rng, first_tok, serr)) {
+                        finish_slot(prefill_s, false, true, serr);
+                    } else {
+                        const double step_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        commit_prefill_progress(prefill_s, 0, step_ms, true, first_tok, dec_slots.empty());
+                    }
+                    continue;
+                }
+            }
 
             if (sched_mode == 2 && (prefill_s < 0 || dec_slots.empty())) {
                 burst_dec_left = 0;

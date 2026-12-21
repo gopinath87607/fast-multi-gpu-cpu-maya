@@ -1977,6 +1977,47 @@ static bool test_gpu_sampler_and_lossless_spec() {
     return ok;
 }
 
+static bool test_chat_template_prefix_reuse() {
+    bool ok = true;
+    TekkenTokenizer tok;
+    tok.vocab_size = 131072;
+    tok.num_special_tokens = 1000;
+    tok.id_to_bytes.resize(1000, "x");
+
+    TekkenTokenizer::ChatMessage u1, a_plain, a_exact, u2;
+    u1.role = "user"; u1.content = "hello";
+    a_plain.role = "assistant"; a_plain.content = "world";
+    a_exact.role = "assistant"; a_exact.exact_tokens = {111, 222};
+    u2.role = "user"; u2.content = "again";
+
+    std::vector<uint64_t> h1, h2;
+    auto ids1 = tok.encode_chat_v15_messages({u1}, "none", &h1);
+    auto ids2 = tok.encode_chat_v15_messages({u1, a_plain, u2}, "none", &h2);
+    bool plain_ok = ids2.size() > ids1.size() &&
+                    std::equal(ids1.begin(), ids1.end(), ids2.begin()) &&
+                    std::equal(h1.begin(), h1.end(), h2.begin());
+    if (!plain_ok) {
+        std::printf("[CHECK] chat template none-mode prefix: ids1=%zu ids2=%zu prefix_ok=%d hash_ok=%d\n",
+                    ids1.size(), ids2.size(),
+                    (int)(ids2.size() >= ids1.size() && std::equal(ids1.begin(), ids1.end(), ids2.begin())),
+                    (int)(h2.size() >= h1.size() && std::equal(h1.begin(), h1.end(), h2.begin())));
+        ok = false;
+    }
+
+    auto ids3 = tok.encode_chat_v15_messages({u1, a_exact, u2}, "none");
+    bool exact_ok = ids3.size() >= ids1.size() + 3 &&
+                    std::equal(ids1.begin(), ids1.end(), ids3.begin()) &&
+                    ids3[ids1.size() + 0] == 111 &&
+                    ids3[ids1.size() + 1] == 222 &&
+                    ids3[ids1.size() + 2] == TekkenTokenizer::ID_EOS;
+    if (!exact_ok) ok = false;
+
+    std::printf("[PASS/CHECK] Chat template reasoning_effort=none multi-turn prefix alignment "
+                "(plain=%d exact=%d): %s\n",
+                plain_ok ? 1 : 0, exact_ok ? 1 : 0, (plain_ok && exact_ok) ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_vision_preprocess_and_kv_hashes() {
     bool ok = true;
     NcConfig cfg;
@@ -2940,6 +2981,7 @@ int main(int argc, char** argv) {
         ok &= test_lend_borrow_workspace();
         ok &= test_tc_moe_and_fp8_lut_parity();
         ok &= test_gpu_sampler_and_lossless_spec();
+        ok &= test_chat_template_prefix_reuse();
         ok &= test_vision_preprocess_and_kv_hashes();
         ok &= test_flash422_and_lookup16_kernels();
     }
