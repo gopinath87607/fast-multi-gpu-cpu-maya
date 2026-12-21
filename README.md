@@ -29,6 +29,7 @@ MIT licensed. Copyright © 2026 Gopi (`gopinath87607`) — see [Credits, Attribu
 | **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3`, `RING=320,384,384,320`, `SLAB=16`, `W16=32`, `ENGRAM=1536`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `CE=0`, `AVX2_SHUF=1` | **29.9 / 18.36 tok/s** | **28.1 / 20.16 tok/s** | **749.9 / 17.28 tok/s** (**+7.0%** vs `701.0`) | **1,288.9 tok/s** (`121.3K` read, `94.2 s`) | **33.8 / 16.64 tok/s** | **18.45 tok/s** (`93.5K` trace: **1,169.5 tok/s**, **+8.3%** vs `1,079.7`) |
 | **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
 | **Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`)** | `4 GPUs` het-DP `10,9,10,11`, `1M` ctx, `--kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --promote 4 --eprof 1 --spec auto --lookup-max-t 12 --vision 1`, NUMA `22.31+22.31 GiB / 13+13t` | **49.86 tok/s** Base (`pp256`, **`+49.0%`** vs `33.47`) / **55.13 tok/s** Spec (`code`) | **49.17 tok/s** (`temp=1.0`, **`59.29`** peak) | `10K+3K`: **1,403.0 / 42.05 tok/s** · `439/476` KV reuse | `4K`: **869.3** · `64K`: **2,999.8** · `300K`: **3,342.5 tok/s** (**43.76 tok/s** @ `10K` dec) | `420x280`: **278.4 / 31.38 tok/s** (`0B` perm VRAM) | **46.9–55.13 tok/s** (`92.0%` warm `.nc_eprof` hit, `0.0%` idle CPU, `VmSwap: 0 kB`) |
+| **Mistral 5 NemoChonk-Flash-422B (`TTGAI`, `strata-nemochonk`)** | `4 GPUs` auto-DP `11,18,15,8`, `1M` ctx, `--chunk 4096 --promote 0 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --mtp 0 --spec auto --lookup-max-t 16 --spec-max 15`, `STRATA_NC_PIN_HOST=0`, `STRATA_NC_MOE_TASK_CAP=8192` | **11.77 tok/s** plain (`code_sanity`) | **14.35–16.39 tok/s** verbatim Suffix copy (`85–99%` accept) | `9K`: **406.1 tok/s** (`18K`: **560.4 tok/s**) | `18K`: **560.4 tok/s** (`chunk=4096`, `1,189/18,432` VRAM exp) | `--vision 1` enabled | **11.77 tok/s** plain / `14.4–16.4` copy (`VmRSS=181.7 GB`, `VmSwap=0 kB`) |
 
 > [!TIP]
 > **YOCO + Heterogeneous Prefill Tuning:**
@@ -234,6 +235,19 @@ cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_BATCH_MTP=1 exec /usr/bin/numac
   --mtp 1 --mtp-depth 2 --spec auto --lookup-max-t 12 --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
+```
+
+### Run Mistral 5 NemoChonk-Flash-422B (`TTGAI`, `1M` Context, Unpinned Config)
+
+Runs `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300` (`ml5_mxfp4_pruned_v1` early-layer pruning, `196 GB`, `7.64 GiB` FP8 KV @ `1M`) with **Suffix Lookup ON** (`--spec auto --lookup-max-t 16 --spec-max 15`), **MTP OFF** (`--mtp 0`, saving `~6 GiB` RAM and tight last-GPU VRAM), **`STRATA_NC_PIN_HOST=0`** (no `cudaHostRegister` pinning), **`STRATA_NC_MOE_TASK_CAP=8192`**, and borrow-aware auto DP splitting (`11/18/15/8` on `2× RTX 5060 8 GB + 2× RTX 3060 12 GB`):
+
+```bash
+cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/project-maya/.venv/bin/python" \
+  "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
+  --engine nemochonk \
+  --config "/path/to/fast-multi-gpu-cpu-maya/nemochonk-flash-422b-1m.json" \
+  --port 8080 --open
 ```
 
 > [!NOTE]
