@@ -1631,7 +1631,16 @@ inline int run_openai_http_server(NcEngine& eng,
                             }
                             row_cursor = r_end;
                         }
-                        if (img_ok) as->rem_images.push_back(std::move(slice));
+                        if (img_ok) {
+                            const size_t got_rows = slice.embeddings_bf16.size() / (size_t)std::max(1, H);
+                            if ((int)got_rows != rem_img_rows) {
+                                img_ok = false;
+                                img_err = "image embedding count mismatch with [IMG] tokens: encoded " +
+                                          std::to_string(got_rows) + " rows for " + std::to_string(rem_img_rows) + " tokens";
+                            } else {
+                                as->rem_images.push_back(std::move(slice));
+                            }
+                        }
                     }
                 }
                 slots[(size_t)s] = std::move(as);
@@ -1904,23 +1913,35 @@ inline int run_openai_http_server(NcEngine& eng,
                 const int take = (sched_mode == 2 && !dec_slots.empty())
                                ? std::min(left, burst_prefill_q) : left;
                 const bool is_final = (as.pp_done + take == as.rem);
+                const int off = as.reused + as.pp_done;
                 std::vector<NcEncodedImage> rem_img_slice;
                 const std::vector<NcEncodedImage>* img_p = nullptr;
+                size_t next_img_cursor = as.img_tok_cursor;
                 if (!as.rem_images.empty()) {
-                    if (as.img_tok_cursor == 0) {
-                        img_p = &as.rem_images;
-                    } else {
-                        const int H_dim = eng.config().dim;
-                        const size_t start_elem = as.img_tok_cursor * (size_t)H_dim;
-                        if (start_elem < as.rem_images[0].embeddings_bf16.size()) {
-                            NcEncodedImage sl_im;
-                            sl_im.embeddings_bf16.assign(as.rem_images[0].embeddings_bf16.begin() + (ptrdiff_t)start_elem,
-                                                         as.rem_images[0].embeddings_bf16.end());
-                            sl_im.grid_w = (int)(sl_im.embeddings_bf16.size() / (size_t)std::max(1, H_dim));
-                            sl_im.grid_h = 1;
-                            rem_img_slice.push_back(std::move(sl_im));
-                            img_p = &rem_img_slice;
+                    const int img_tok_id = eng.config().vis_image_token_id;
+                    const int H_dim = eng.config().dim;
+                    const auto& flat = as.rem_images[0].embeddings_bf16;
+                    const size_t total_rows = flat.size() / (size_t)std::max(1, H_dim);
+                    int chunk_img_rows = 0;
+                    for (int j = 0; j < take; ++j) {
+                        if (job.prompt_ids[(size_t)(off + j)] == img_tok_id) ++chunk_img_rows;
+                    }
+                    if (chunk_img_rows > 0) {
+                        if (next_img_cursor + (size_t)chunk_img_rows > total_rows) {
+                            finish_slot(prefill_s, false, true,
+                                        "image embedding count mismatch with [IMG] tokens");
+                            continue;
                         }
+                        const size_t end_row = next_img_cursor + (size_t)chunk_img_rows;
+                        NcEncodedImage sl_im;
+                        sl_im.embeddings_bf16.assign(
+                            flat.data() + next_img_cursor * (size_t)H_dim,
+                            flat.data() + end_row * (size_t)H_dim);
+                        sl_im.grid_w = chunk_img_rows;
+                        sl_im.grid_h = 1;
+                        rem_img_slice.push_back(std::move(sl_im));
+                        img_p = &rem_img_slice;
+                        next_img_cursor = end_row;
                     }
                 }
                 bool more_pf = !is_final;
@@ -1972,7 +1993,6 @@ inline int run_openai_http_server(NcEngine& eng,
 
                 std::string ferr;
                 int tmp_id = 0;
-                const int off = as.reused + as.pp_done;
                 const auto t_pf0 = std::chrono::steady_clock::now();
                 if (!eng.forward_slot_tokens(prefill_s, job.prompt_ids.data() + off, take, false,
                                              nullptr, is_final ? &tmp_id : nullptr, ferr, on_pp_prog,
@@ -1980,6 +2000,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     finish_slot(prefill_s, false, true, ferr);
                     continue;
                 }
+                as.img_tok_cursor = next_img_cursor;
                 if (is_final && job.temp > 0.0f) {
                     if (!eng.sample_slot_last_logits_gpu(prefill_s, job.temp, job.top_p, job.min_p, job.top_k, as.rng, tmp_id, ferr)) {
                         finish_slot(prefill_s, false, true, ferr);
