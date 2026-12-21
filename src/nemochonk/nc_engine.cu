@@ -590,7 +590,6 @@ struct GpuCtx {
 
     // Refusal-direction ablation per-GPU table ([n_blocks][dim] unit rows + per-layer scale + row flags)
     float*   d_ablate_dir = nullptr;
-    float*   d_ablate_scale = nullptr;
     uint8_t* d_ablate_flags = nullptr;
 
     __nv_bfloat16* d_gdp_fused = nullptr;
@@ -1408,6 +1407,7 @@ struct NcEngine::Impl {
         mtp.moe.host_arena.reset();
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
+        if (h_ablate_flags) { cudaFreeHost(h_ablate_flags); h_ablate_flags = nullptr; }
     }
 
     void dump_f32_device(int gpu_slot, const float* d_ptr, size_t n, const std::string& path) {
@@ -2474,20 +2474,22 @@ struct NcEngine::Impl {
         }
     }
 
-    // Refusal-direction ablation: projects the unit direction out of one sublayer output buffer in place,
-    // right before the wide residual write reads it. Skipped entirely unless a table is loaded.
+    // Refusal-direction ablation: upload row flags once per step/chunk per GPU, then project
+    // the unit direction out of sublayer output buffers in place before wide residual writes.
+    void upload_ablate_flags(GpuCtx& g, int T) {
+        if (!ablate_loaded || !ablate_any_step || !h_ablate_flags || !g.d_ablate_flags) return;
+        if (T <= 0 || T > ablate_flags_cap) return;
+        cudaSetDevice(g.dev_id);
+        cudaMemcpyAsync(g.d_ablate_flags, h_ablate_flags, (size_t)T,
+                        cudaMemcpyHostToDevice, g.stream);
+    }
+
     void ablate_pre_write(GpuCtx& g, __nv_bfloat16* buf, int layer, int T, int H) {
-        if (!ablate_loaded || buf == nullptr) return;
+        if (!ablate_loaded || !ablate_any_step || buf == nullptr || !g.d_ablate_flags) return;
         if (layer < 0 || layer >= (int)ablate_scale.size()) return;
         const float sc = ablate_scale[(size_t)layer];
-        if (sc == 0.0f || T <= 0) return;
-        if (T > ablate_flags_cap) return;   // oversized direct call: leave unprojected rather than read past flags
+        if (sc == 0.0f || T <= 0 || T > ablate_flags_cap) return;
         cudaSetDevice(g.dev_id);
-        const int nup = (T < ablate_flags_cap) ? T : ablate_flags_cap;
-        if (nup > 0) {
-            cudaMemcpyAsync(g.d_ablate_flags, h_ablate_flags, (size_t)nup,
-                            cudaMemcpyHostToDevice, g.stream);
-        }
         float* dir = g.d_ablate_dir + (size_t)layer * (size_t)H;
         nc_ablate_rows_bf16(buf, dir, g.d_ablate_flags, sc, T, H, g.stream);
     }
@@ -6879,6 +6881,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
             fn();
         };
 
+        impl_->upload_ablate_flags(g, chunk);
         for (int b = b0; b < b1; ++b) {
             auto& bw = impl_->blocks[(size_t)b];
             const auto& spec = bw.spec;
@@ -7047,11 +7050,18 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                         });
                     } else {
                         impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, st_out, moe_plan, lock_cpu_pool);
-                        impl_->ablate_pre_write(g, g.d_routed_out, b, chunk, H);
-                        impl_->ablate_pre_write(g, g.d_shared_out, b, chunk, H);
-                        nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
-                                      bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
-                                      cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        if (impl_->ablate_any_step && b >= 0 && b < (int)impl_->ablate_scale.size() &&
+                            impl_->ablate_scale[(size_t)b] != 0.0f) {
+                            nc_add_bf16(g.d_routed_out, g.d_shared_out, g.d_ffn_out, (int64_t)chunk * H, g.stream);
+                            impl_->ablate_pre_write(g, g.d_ffn_out, b, chunk, H);
+                            nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
+                                          bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                          cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        } else {
+                            nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
+                                          bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                          cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                        }
                     }
                     if (impl_->prof_detail && chunk > 1) {
                         cudaStreamSynchronize(g.stream);
@@ -8102,6 +8112,7 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
         }
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         impl_->upload_batch_meta(g, B, h_slots.data(), h_pos.data(), h_phys.data());
+        impl_->upload_ablate_flags(g, B);
 
         if (gi > 0) {
             auto& gprev = impl_->gpus[(size_t)(gi - 1)];
@@ -8168,11 +8179,18 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
                 impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, B, opts_.shortcut_overlap, opts_.promote_thresh,
                                              stats_, moe_plan, false);
                 impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, B, stats_, moe_plan, false);
-                impl_->ablate_pre_write(g, g.d_routed_out, b, B, H);
-                impl_->ablate_pre_write(g, g.d_shared_out, b, B, H);
-                nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
-                              bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
-                              cfg_.wide_max_forget, B, H, R, g.stream, pb);
+                if (impl_->ablate_any_step && b >= 0 && b < (int)impl_->ablate_scale.size() &&
+                    impl_->ablate_scale[(size_t)b] != 0.0f) {
+                    nc_add_bf16(g.d_routed_out, g.d_shared_out, g.d_ffn_out, (int64_t)B * H, g.stream);
+                    impl_->ablate_pre_write(g, g.d_ffn_out, b, B, H);
+                    nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
+                                  bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                  cfg_.wide_max_forget, B, H, R, g.stream, pb);
+                } else {
+                    nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
+                                  bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                  cfg_.wide_max_forget, B, H, R, g.stream, pb);
+                }
             }
         }
 
@@ -9037,13 +9055,10 @@ bool NcEngine::set_ablate(const std::string& file, int layer, double scale, bool
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         std::string e2;
         g.d_ablate_dir = g.dev_alloc<float>((size_t)nL * (size_t)H, e2);
-        g.d_ablate_scale = g.dev_alloc<float>((size_t)nL, e2);
         g.d_ablate_flags = g.dev_alloc<uint8_t>((size_t)cap, e2);
-        if (!g.d_ablate_dir || !g.d_ablate_scale || !g.d_ablate_flags) { err = e2; return false; }
+        if (!g.d_ablate_dir || !g.d_ablate_flags) { err = e2; return false; }
         NC_CUDA_CHECK(cudaMemcpy(g.d_ablate_dir, impl_->ablate_dir.data(),
                                 (size_t)nL * (size_t)H * sizeof(float), cudaMemcpyHostToDevice));
-        NC_CUDA_CHECK(cudaMemcpy(g.d_ablate_scale, impl_->ablate_scale.data(),
-                                (size_t)nL * sizeof(float), cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemset(g.d_ablate_flags, 0, (size_t)cap));
     }
     std::fprintf(stderr, "[nc] refusal direction ablate:0-%d scale %g from %s; default %s\n", nL - 1, sc,

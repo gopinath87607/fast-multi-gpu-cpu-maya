@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_borrow.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_http_server.hpp"
 #include "nc_engine.hpp"
 #include "nc_kernels.cuh"
 #include "nc_sampler.hpp"
@@ -2018,6 +2019,193 @@ static bool test_chat_template_prefix_reuse() {
     return ok;
 }
 
+static bool test_http_tool_calls_and_hardening() {
+    using namespace strata::nemochonk::http_detail;
+    bool ok = true;
+
+    // 1. parse_tool_calls: prose literal [TOOL_CALLS], invalid JSON, unclosed brace, and valid multi-call
+    {
+        std::string cleaned;
+        const std::string txt =
+            "Note: syntax is [TOOL_CALLS] here.\n"
+            "[TOOL_CALLS]bad_json[ARGS]{not valid}\n"
+            "[TOOL_CALLS]unclosed[ARGS]{\"a\": 1\n"
+            "[TOOL_CALLS]prose_gap[ARGS] ignore {\"x\":1}\n"
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\", \"note\": \"a}b\"}\n"
+            "Done [TOOL_CALLS]lookup[ARGS]{\"id\": 42}";
+        auto tcs = parse_tool_calls(txt, cleaned);
+        bool p_ok = (tcs.size() == 2 &&
+                     tcs[0].name == "get_weather" && tcs[0].args == "{\"city\": \"Paris\", \"note\": \"a}b\"}" &&
+                     tcs[1].name == "lookup" && tcs[1].args == "{\"id\": 42}" &&
+                     cleaned.find("Note: syntax is [TOOL_CALLS] here.") != std::string::npos &&
+                     cleaned.find("bad_json") != std::string::npos);
+        if (!p_ok) {
+            std::printf("[FAIL] parse_tool_calls got %zu calls, cleaned='%s'\n", tcs.size(), cleaned.c_str());
+            ok = false;
+        }
+    }
+
+    // 2. split_stream_content_for_tools: stream prose live, hold partial marker, stop at [TOOL_CALLS]
+    {
+        std::string buf;
+        bool saw = false;
+        buf += "Hello [TOOL";
+        std::string out1 = split_stream_content_for_tools(buf, saw);
+        bool s1 = (out1 == "Hello " && buf == "[TOOL" && !saw);
+        buf += "_CALLS]fn[ARGS]{}";
+        std::string out2 = split_stream_content_for_tools(buf, saw);
+        bool s2 = (out2.empty() && saw && buf == "[TOOL_CALLS]fn[ARGS]{}");
+        buf += " tail";
+        std::string out3 = split_stream_content_for_tools(buf, saw);
+        bool s3 = out3.empty();
+        if (!(s1 && s2 && s3)) {
+            std::printf("[FAIL] split_stream_content_for_tools s1=%d s2=%d s3=%d\n", s1, s2, s3);
+            ok = false;
+        }
+    }
+
+    // 3. resolve_reasoning_effort + build_tools_header ordering and deterministic keys
+    {
+        const std::string req_s =
+            "{\"reasoning_effort\":\"low\",\"tools\":[{\"type\":\"function\",\"function\":"
+            "{\"name\":\"f\",\"description\":\"uses [ARGS] and [TOOL_CALLS]\","
+            "\"parameters\":{\"z\":1,\"a\":2}}}]}";
+        JVal jreq;
+        JParser jp{req_s, 0};
+        bool parsed = jp.parse_value(jreq);
+        std::string eff = resolve_reasoning_effort(jreq, "max");
+        TekkenTokenizer::ToolsHeader hdr;
+        bool built = build_tools_header(jreq, eff, hdr);
+        bool h_ok = parsed && built && eff == "low" &&
+                    hdr.settings_json == "{\"reasoning_effort\": \"low\"}" &&
+                    hdr.tools_json.find("\"a\": 2, \"z\": 1") != std::string::npos;
+
+        const std::string req_s2 =
+            "{\"chat_template_kwargs\":{\"enable_thinking\":false},\"tools\":[{\"type\":\"function\","
+            "\"function\":{\"name\":\"g\",\"parameters\":{}}}]}";
+        JVal jreq2;
+        JParser jp2{req_s2, 0};
+        bool parsed2 = jp2.parse_value(jreq2);
+        std::string eff2 = resolve_reasoning_effort(jreq2, "max");
+        TekkenTokenizer::ToolsHeader hdr2;
+        bool built2 = build_tools_header(jreq2, eff2, hdr2);
+        bool h2_ok = parsed2 && built2 && eff2 == "none" &&
+                     hdr2.settings_json == "{\"reasoning_effort\": \"low\"}";
+        if (!(h_ok && h2_ok)) {
+            std::printf("[FAIL] tools header h_ok=%d h2_ok=%d eff='%s' settings='%s'\n",
+                        h_ok, h2_ok, eff.c_str(), hdr.settings_json.c_str());
+            ok = false;
+        }
+    }
+
+    // 4. Structured ToolsHeader & ChatToolCall prevent control-token injection from literals
+    {
+        TekkenTokenizer tok;
+        tok.vocab_size = 131072;
+        tok.num_special_tokens = 1000;
+        tok.id_to_bytes.resize(1000, "x");
+        TekkenTokenizer::ToolsHeader hdr;
+        hdr.tools_json = "[{\"name\":\"f\",\"description\":\"literal [ARGS] and [TOOL_CALLS]\"}]";
+        hdr.settings_json = "{\"reasoning_effort\": \"low\"}";
+        TekkenTokenizer::ChatMessage u1, a1, u2;
+        u1.role = "user"; u1.content = "hi";
+        a1.role = "assistant";
+        a1.tool_calls.push_back({"f", "{\"msg\":\"[TOOL_CALLS]x[ARGS]{}\"}"});
+        u2.role = "user"; u2.content = "next";
+        auto ids = tok.encode_chat_v15_messages({u1, a1, u2}, "low", nullptr, nullptr, &hdr);
+        int cnt_tc = 0, cnt_args = 0, cnt_at = 0, cnt_ms = 0;
+        for (int t : ids) {
+            if (t == 9) ++cnt_tc;
+            else if (t == 32) ++cnt_args;
+            else if (t == 5) ++cnt_at;
+            else if (t == 36) ++cnt_ms;
+        }
+        bool inj_ok = (cnt_tc == 1 && cnt_args == 1 && cnt_at == 1 && cnt_ms == 1);
+        if (!inj_ok) {
+            std::printf("[FAIL] control-token injection check tc=%d args=%d at=%d ms=%d\n",
+                        cnt_tc, cnt_args, cnt_at, cnt_ms);
+            ok = false;
+        }
+    }
+
+    // 5. NcAssistantTokenCache keyed by (reasoning, content, tool_calls_key)
+    {
+        NcAssistantTokenCache cache;
+        std::vector<ToolCallOut> tcs = {{"get_weather", "{\"city\":\"Paris\"}"}};
+        std::string key = canonical_tool_calls_key(tcs);
+        cache.put("", "", key, {9, 100, 32, 101});
+        std::vector<int> hit, miss1, miss2;
+        bool c_ok = cache.lookup("", "", key, hit) && hit == std::vector<int>({9, 100, 32, 101}) &&
+                    !cache.lookup("", "", "", miss1) &&
+                    !cache.lookup("", "", "[TOOL_CALLS]other[ARGS]{}", miss2);
+        if (!c_ok) {
+            std::printf("[FAIL] NcAssistantTokenCache tool_calls keying\n");
+            ok = false;
+        }
+    }
+
+    // 6. Stop sequence earliest-match (handles multi-char token overshoot)
+    {
+        std::vector<std::string> stops = {"END", "\n\n"};
+        size_t pos = 999;
+        bool m1 = find_stop_seq_match("hello\n\nENDworld", stops, pos) && pos == 5;
+        bool m2 = find_stop_seq_match("helloENDworld", stops, pos) && pos == 5;
+        bool m3 = !find_stop_seq_match("hello world", stops, pos) && max_stop_seq_len(stops) == 3;
+        if (!(m1 && m2 && m3)) {
+            std::printf("[FAIL] find_stop_seq_match m1=%d m2=%d m3=%d\n", m1, m2, m3);
+            ok = false;
+        }
+    }
+
+    // 7. HTTP chunked body & Content-Length strict overflow/framing checks
+    {
+        const std::string inner = "abc\r\n0\r\n\r\nxyz";
+        std::ostringstream ch;
+        ch << std::hex << inner.size() << "\r\n" << inner << "\r\n0\r\n\r\n";
+        std::string decoded;
+        bool ch1 = decode_chunked_body(ch.str(), decoded, 1024) && decoded == inner;
+        bool ch2 = !decode_chunked_body("FFFFFFFFFFFFFFFF\r\nx\r\n0\r\n\r\n", decoded, 1024);
+        bool ch3 = !decode_chunked_body("ZZ\r\nab\r\n0\r\n\r\n", decoded, 1024);
+        bool ch4 = !decode_chunked_body("3\r\nabc\r\n", decoded, 1024);
+        size_t cl = 0; bool too_big = false;
+        bool cl1 = parse_content_length_header(" 1234 ", 4096, cl, too_big) && cl == 1234 && !too_big;
+        bool cl2 = !parse_content_length_header("8192", 4096, cl, too_big) && too_big;
+        bool cl3 = !parse_content_length_header("99999999999999999999999999", 4096, cl, too_big) && too_big;
+        bool cl4 = !parse_content_length_header("12x", 4096, cl, too_big) && !too_big;
+        if (!(ch1 && ch2 && ch3 && ch4 && cl1 && cl2 && cl3 && cl4)) {
+            std::printf("[FAIL] http framing ch=(%d,%d,%d,%d) cl=(%d,%d,%d,%d)\n",
+                        ch1, ch2, ch3, ch4, cl1, cl2, cl3, cl4);
+            ok = false;
+        }
+    }
+
+    // 8. NcImageCache shared_ptr pin survives LRU eviction
+    {
+        NcImageCache ic;
+        NcEncodedImage e0;
+        e0.grid_w = 2; e0.grid_h = 1; e0.embeddings_bf16 = {1, 2, 3, 4};
+        ic.put_encoded("img0", e0);
+        std::shared_ptr<const NcEncodedImage> pinned;
+        bool got = ic.lookup_encoded("img0", pinned);
+        for (int i = 1; i <= (int)NcImageCache::kMaxEntries + 4; ++i) {
+            NcEncodedImage ei;
+            ei.grid_w = 1; ei.grid_h = 1; ei.embeddings_bf16 = {(uint16_t)i};
+            ic.put_encoded("img" + std::to_string(i), ei);
+        }
+        std::shared_ptr<const NcEncodedImage> evicted;
+        bool cache_ok = got && !ic.lookup_encoded("img0", evicted) &&
+                        pinned && pinned->embeddings_bf16.size() == 4 && pinned->embeddings_bf16[3] == 4;
+        if (!cache_ok) {
+            std::printf("[FAIL] NcImageCache shared_ptr pin check\n");
+            ok = false;
+        }
+    }
+
+    std::printf("[PASS/CHECK] HTTP tool calls, framing, stop-seq, token-cache & image pin tests: %s\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_vision_preprocess_and_kv_hashes() {
     bool ok = true;
     NcConfig cfg;
@@ -2982,6 +3170,7 @@ int main(int argc, char** argv) {
         ok &= test_tc_moe_and_fp8_lut_parity();
         ok &= test_gpu_sampler_and_lossless_spec();
         ok &= test_chat_template_prefix_reuse();
+        ok &= test_http_tool_calls_and_hardening();
         ok &= test_vision_preprocess_and_kv_hashes();
         ok &= test_flash422_and_lookup16_kernels();
     }

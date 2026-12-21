@@ -442,19 +442,31 @@ struct TekkenTokenizer {
         uint64_t image_hash = 0;
     };
 
+    struct ChatToolCall {
+        std::string name;
+        std::string arguments;
+    };
+
+    struct ToolsHeader {
+        std::string tools_json;     // serialized JSON array inside [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]
+        std::string settings_json;  // serialized JSON object inside [MODEL_SETTINGS]...[/MODEL_SETTINGS]
+    };
+
     struct ChatMessage {
         std::string role;
         std::string content;
         std::string reasoning_content;
         std::vector<ContentPart> parts; // optional ordered multimodal parts (overrides `content` when non-empty)
         std::vector<int> exact_tokens;  // optional exact model-generated tokens for 100% lossless KV prefix reuse
-        std::string tool_calls_text;    // assistant tool_calls rendered as [TOOL_CALLS]name[ARGS]{...} before EOS
+        std::vector<ChatToolCall> tool_calls; // structured assistant tool_calls (avoids control-tag injection)
+        std::string tool_calls_text;    // legacy assistant tool_calls fallback
     };
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "max",
                                               std::vector<uint64_t>* out_hashes = nullptr,
-                                              const std::string* tools_block = nullptr) const {
+                                              const std::string* tools_block = nullptr,
+                                              const ToolsHeader* tools_hdr = nullptr) const {
         std::vector<int> ids;
         if (out_hashes) out_hashes->clear();
         auto push_tok = [&](int t, uint64_t h) {
@@ -465,7 +477,7 @@ struct TekkenTokenizer {
             auto tids = encode_plain(txt);
             for (int t : tids) push_tok(t, (uint64_t)(uint32_t)t);
         };
-        // chat template tags as their special token ids ([TOOL_CALLS]=9, [ARGS]=32, ...) instead of plain BPE pieces
+        // Legacy fallback for callers passing pre-rendered [TAG]... strings.
         auto push_chat_tags = [&](const std::string& txt) {
             static const std::vector<std::pair<std::string,int>> tags = {
                 {"[AVAILABLE_TOOLS]",5},{"[/AVAILABLE_TOOLS]",6},{"[TOOL_RESULTS]",7},{"[/TOOL_RESULTS]",8},
@@ -483,6 +495,22 @@ struct TekkenTokenizer {
                 }
             }
         };
+        const bool has_tools_hdr = (tools_hdr != nullptr && !tools_hdr->tools_json.empty());
+        const bool has_legacy_tools = (!has_tools_hdr && tools_block != nullptr && !tools_block->empty());
+        auto emit_tools_section = [&]() {
+            if (has_tools_hdr) {
+                push_tok(5, (uint64_t)5);
+                push_plain(tools_hdr->tools_json);
+                push_tok(6, (uint64_t)6);
+                if (!tools_hdr->settings_json.empty()) {
+                    push_tok(ID_SETTINGS, (uint64_t)(uint32_t)ID_SETTINGS);
+                    push_plain(tools_hdr->settings_json);
+                    push_tok(ID_SETTINGS_END, (uint64_t)(uint32_t)ID_SETTINGS_END);
+                }
+            } else if (has_legacy_tools) {
+                push_chat_tags(*tools_block);
+            }
+        };
 
         push_tok(ID_BOS, (uint64_t)(uint32_t)ID_BOS);
         std::string sys_combined;
@@ -497,7 +525,7 @@ struct TekkenTokenizer {
             push_plain(sys_combined);
             push_tok(ID_SYS_END, (uint64_t)(uint32_t)ID_SYS_END);
         }
-        if (!reasoning_effort.empty() && reasoning_effort != "none" && (!tools_block || tools_block->empty())) {
+        if (!reasoning_effort.empty() && reasoning_effort != "none" && !has_tools_hdr && !has_legacy_tools) {
             std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
             push_tok(ID_SETTINGS, (uint64_t)(uint32_t)ID_SETTINGS);
             push_plain("{\"reasoning_effort\": \"" + eff + "\"}");
@@ -530,7 +558,15 @@ struct TekkenTokenizer {
                     if (!m.content.empty()) {
                         push_plain(m.content);
                     }
-                    if (!m.tool_calls_text.empty()) {
+                    if (!m.tool_calls.empty()) {
+                        for (const auto& tc : m.tool_calls) {
+                            if (tc.name.empty()) continue;
+                            push_tok(9, (uint64_t)9);
+                            push_plain(tc.name);
+                            push_tok(32, (uint64_t)32);
+                            push_plain(tc.arguments.empty() ? std::string("{}") : tc.arguments);
+                        }
+                    } else if (!m.tool_calls_text.empty()) {
                         push_chat_tags(m.tool_calls_text);
                     }
                     push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
@@ -540,8 +576,8 @@ struct TekkenTokenizer {
                 push_plain(m.content);
                 push_tok(8, (uint64_t)(uint32_t)8);
             } else {
-                if (tools_block && !tools_block->empty() && !tools_emitted) {
-                    push_chat_tags(*tools_block);
+                if ((has_tools_hdr || has_legacy_tools) && !tools_emitted) {
+                    emit_tools_section();
                     tools_emitted = true;
                 }
                 push_tok(ID_INST, (uint64_t)(uint32_t)ID_INST);

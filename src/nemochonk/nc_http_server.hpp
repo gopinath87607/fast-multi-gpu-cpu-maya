@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -19,12 +20,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -433,6 +437,40 @@ static inline std::string jval_to_json_spaced(const JVal& v) {
 
 struct ToolCallOut { std::string name; std::string args; };
 
+static inline bool json_is_valid_object(const std::string& s) {
+    JVal v;
+    JParser p{s, 0};
+    if (!p.parse_value(v) || v.type != JVal::Obj) return false;
+    p.skip_ws();
+    return p.pos == s.size();
+}
+
+static inline std::string canonical_tool_calls_key(const std::vector<ToolCallOut>& tcs) {
+    std::string out;
+    for (const auto& tc : tcs) {
+        if (tc.name.empty()) continue;
+        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + (tc.args.empty() ? std::string("{}") : tc.args);
+    }
+    return out;
+}
+
+static inline std::string canonical_tool_calls_key(const std::vector<TekkenTokenizer::ChatToolCall>& tcs) {
+    std::string out;
+    for (const auto& tc : tcs) {
+        if (tc.name.empty()) continue;
+        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + (tc.arguments.empty() ? std::string("{}") : tc.arguments);
+    }
+    return out;
+}
+
+static inline bool is_valid_tool_name(const std::string& name) {
+    if (name.empty() || name.size() > 256) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == '[' || c == ']') return false;
+    }
+    return true;
+}
+
 // Scans [TOOL_CALLS]name[ARGS]{...} call blocks out of generated text; malformed blocks are left as text.
 static std::vector<ToolCallOut> parse_tool_calls(const std::string& text, std::string& cleaned) {
     std::vector<ToolCallOut> out;
@@ -444,13 +482,27 @@ static std::vector<ToolCallOut> parse_tool_calls(const std::string& text, std::s
         size_t b = cleaned.find(open, pos);
         if (b == std::string::npos) break;
         size_t ns = b + open.size();
+        size_t next_open = cleaned.find(open, ns);
         size_t ak = cleaned.find(argk, ns);
         if (ak == std::string::npos) break;
+        // Literal [TOOL_CALLS] in prose before a real call: skip to the later marker instead of swallowing prose.
+        if (next_open != std::string::npos && next_open < ak) {
+            pos = next_open;
+            continue;
+        }
         std::string name = cleaned.substr(ns, ak - ns);
-        while (!name.empty() && (name.back() == ' ' || name.back() == '\n' || name.back() == '\t')) name.pop_back();
-        while (!name.empty() && (name.front() == ' ' || name.front() == '\n' || name.front() == '\t')) name.erase(0, 1);
-        size_t br = cleaned.find('{', ak + argk.size());
-        if (br == std::string::npos) break;
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\n' || name.back() == '\r' || name.back() == '\t')) name.pop_back();
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\n' || name.front() == '\r' || name.front() == '\t')) name.erase(0, 1);
+        if (!is_valid_tool_name(name)) {
+            pos = ak + argk.size();
+            continue;
+        }
+        size_t br = ak + argk.size();
+        while (br < cleaned.size() && (cleaned[br] == ' ' || cleaned[br] == '\n' || cleaned[br] == '\r' || cleaned[br] == '\t')) ++br;
+        if (br >= cleaned.size() || cleaned[br] != '{') {
+            pos = ak + argk.size();
+            continue;
+        }
         int depth = 0;
         size_t i = br;
         bool in_str = false, esc = false;
@@ -466,14 +518,137 @@ static std::vector<ToolCallOut> parse_tool_calls(const std::string& text, std::s
                 else if (c == '}') { --depth; if (depth == 0) { ++i; break; } }
             }
         }
-        if (depth != 0) break;
+        if (depth != 0) {
+            pos = ns;
+            continue;
+        }
         std::string args = cleaned.substr(br, i - br);
-        ToolCallOut tc; tc.name = name; tc.args = args;
-        out.push_back(tc);
+        if (!json_is_valid_object(args)) {
+            pos = ns;
+            continue;
+        }
+        ToolCallOut tc; tc.name = std::move(name); tc.args = std::move(args);
+        out.push_back(std::move(tc));
         cleaned.erase(b, i - b);
         pos = b;
     }
     return out;
+}
+
+// Holds back only a possible prefix of [TOOL_CALLS] while streaming prose with tools enabled.
+// Once [TOOL_CALLS] appears in `pending`, sets `saw_tool_marker = true` and buffers the remainder.
+static inline std::string split_stream_content_for_tools(std::string& pending, bool& saw_tool_marker) {
+    if (saw_tool_marker || pending.empty()) return {};
+    static const std::string kOpen = "[TOOL_CALLS]";
+    size_t hit = pending.find(kOpen);
+    if (hit != std::string::npos) {
+        std::string safe = pending.substr(0, hit);
+        pending.erase(0, hit);
+        saw_tool_marker = true;
+        return safe;
+    }
+    size_t hold = 0;
+    const size_t max_h = std::min(kOpen.size() - 1, pending.size());
+    for (size_t n = max_h; n > 0; --n) {
+        if (pending.compare(pending.size() - n, n, kOpen, 0, n) == 0) {
+            hold = n;
+            break;
+        }
+    }
+    const size_t emit_n = pending.size() - hold;
+    if (emit_n == 0) return {};
+    std::string ready = pending.substr(0, emit_n);
+    pending.erase(0, emit_n);
+    return ready;
+}
+
+static inline bool find_stop_seq_match(const std::string& text,
+                                       const std::vector<std::string>& stop_seqs,
+                                       size_t& out_pos) {
+    bool found = false;
+    size_t best = std::string::npos;
+    for (const auto& s : stop_seqs) {
+        if (s.empty()) continue;
+        size_t p = text.find(s);
+        if (p != std::string::npos && (!found || p < best)) {
+            found = true;
+            best = p;
+        }
+    }
+    if (found) out_pos = best;
+    return found;
+}
+
+static inline size_t max_stop_seq_len(const std::vector<std::string>& stop_seqs) {
+    size_t m = 0;
+    for (const auto& s : stop_seqs) m = std::max(m, s.size());
+    return m;
+}
+
+static inline std::string resolve_reasoning_effort(const JVal& jreq, const std::string& default_eff) {
+    std::string eff = default_eff;
+    if (const auto* re = jreq.get("reasoning_effort")) eff = re->as_str(eff);
+    if (const auto* ctk = jreq.get("chat_template_kwargs")) {
+        if (const auto* et = ctk->get("enable_thinking")) {
+            if (et->type == JVal::Bool && !et->b) eff = "none";
+        }
+        if (const auto* re2 = ctk->get("reasoning_effort")) eff = re2->as_str(eff);
+    }
+    return eff;
+}
+
+static inline bool build_tools_header(const JVal& jreq,
+                                      const std::string& reasoning_effort,
+                                      TekkenTokenizer::ToolsHeader& out_hdr) {
+    out_hdr = {};
+    const auto* jt = jreq.get("tools");
+    if (!jt || jt->type != JVal::Arr || jt->arr.empty()) return false;
+    std::string arr = "[";
+    bool first = true;
+    for (const auto& t : jt->arr) {
+        if (t.type != JVal::Obj) continue;
+        const auto* fn = t.get("function");
+        if (!fn || fn->type != JVal::Obj) continue;
+        const auto* nm = fn->get("name");
+        const auto* de = fn->get("description");
+        const auto* pa = fn->get("parameters");
+        std::string name = nm ? nm->as_str("") : "";
+        if (name.empty()) continue;
+        if (!first) arr += ", ";
+        first = false;
+        arr += "{\"type\": \"function\", \"function\": {\"name\": \"" + json_escape(name) +
+               "\", \"description\": \"" + json_escape(de ? de->as_str("") : "") + "\", \"parameters\": ";
+        arr += pa ? jval_to_json_spaced(*pa) : "{}";
+        arr += "}}";
+    }
+    arr += "]";
+    if (first) return false;
+    out_hdr.tools_json = std::move(arr);
+    std::string eff = reasoning_effort;
+    if (eff.empty() || eff == "auto") eff = "high";
+    else if (eff == "xhigh") eff = "max";
+    else if (eff == "none") eff = "low";
+    if (eff != "low" && eff != "high" && eff != "max") eff = "high";
+    out_hdr.settings_json = "{\"reasoning_effort\": \"" + json_escape(eff) + "\"}";
+    return true;
+}
+
+static inline void parse_assistant_tool_calls(const JVal& jm,
+                                              std::vector<TekkenTokenizer::ChatToolCall>& out) {
+    out.clear();
+    const auto* tc = jm.get("tool_calls");
+    if (!tc || tc->type != JVal::Arr) return;
+    for (const auto& c : tc->arr) {
+        if (c.type != JVal::Obj) continue;
+        const auto* fn = c.get("function");
+        if (!fn || fn->type != JVal::Obj) continue;
+        const auto* nm = fn->get("name");
+        const auto* ar = fn->get("arguments");
+        std::string name = nm ? nm->as_str("") : "";
+        if (name.empty()) continue;
+        std::string args = ar ? (ar->type == JVal::Str ? ar->s : jval_to_json(*ar)) : "{}";
+        out.push_back({std::move(name), std::move(args)});
+    }
 }
 
 // Split any incomplete trailing UTF-8 multibyte sequence into `pending` so every SSE chunk is 100% valid UTF-8.
@@ -623,7 +798,67 @@ static inline std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-static inline bool decode_chunked_body(const std::string& raw, std::string& out) {
+static constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;
+static constexpr size_t kMaxHttpBodyBytes   = 64 * 1024 * 1024;
+
+static inline void apply_socket_timeouts(nc_sock_t fd, int timeout_s = 30) {
+#ifdef _WIN32
+    DWORD ms = (DWORD)(timeout_s * 1000);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+    struct timeval tv{};
+    tv.tv_sec = timeout_s;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+static inline bool parse_hex_size_strict(const std::string& s, size_t& out_sz) {
+    if (s.empty()) return false;
+    size_t val = 0;
+    for (char c : s) {
+        size_t d = 0;
+        if (c >= '0' && c <= '9') d = (size_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
+        else return false;
+        if (val > (std::numeric_limits<size_t>::max() - d) / 16u) return false;
+        val = val * 16u + d;
+    }
+    out_sz = val;
+    return true;
+}
+
+static inline bool parse_content_length_header(const std::string& val, size_t max_bytes,
+                                               size_t& out_len, bool& out_too_large) {
+    out_len = 0;
+    out_too_large = false;
+    size_t b = val.find_first_not_of(" \t");
+    if (b == std::string::npos) return false;
+    size_t e = val.find_last_not_of(" \t");
+    size_t n = 0;
+    for (size_t i = b; i <= e; ++i) {
+        unsigned char c = (unsigned char)val[i];
+        if (c < '0' || c > '9') return false;
+        size_t d = (size_t)(c - '0');
+        if (n > (std::numeric_limits<size_t>::max() - d) / 10u) {
+            out_too_large = true;
+            return false;
+        }
+        n = n * 10u + d;
+        if (n > max_bytes) {
+            out_too_large = true;
+            return false;
+        }
+    }
+    out_len = n;
+    return true;
+}
+
+static inline bool decode_chunked_body(const std::string& raw, std::string& out,
+                                       size_t max_bytes = kMaxHttpBodyBytes) {
     out.clear();
     size_t p = 0;
     while (p < raw.size()) {
@@ -632,17 +867,29 @@ static inline bool decode_chunked_body(const std::string& raw, std::string& out)
         std::string hex = raw.substr(p, crlf - p);
         size_t semi = hex.find(';');
         if (semi != std::string::npos) hex.resize(semi);
-        size_t sz = (size_t)std::strtoull(hex.c_str(), nullptr, 16);
+        while (!hex.empty() && (hex.back() == ' ' || hex.back() == '\t')) hex.pop_back();
+        while (!hex.empty() && (hex.front() == ' ' || hex.front() == '\t')) hex.erase(hex.begin());
+        size_t sz = 0;
+        if (!parse_hex_size_strict(hex, sz)) return false;
         p = crlf + 2;
-        if (sz == 0) return true;
-        if (p + sz + 2 > raw.size()) return false;
+        if (sz == 0) {
+            // Require terminating CRLF after empty trailer section (or after trailers ending in CRLFCRLF).
+            if (p + 2 <= raw.size() && raw.compare(p, 2, "\r\n") == 0) return true;
+            return raw.find("\r\n\r\n", p) != std::string::npos;
+        }
+        if (sz > max_bytes || max_bytes - out.size() < sz) return false;
+        if (raw.size() - p < sz + 2u) return false;
         out.append(raw, p, sz);
-        p += sz + 2;
+        p += sz;
+        if (raw.compare(p, 2, "\r\n") != 0) return false;
+        p += 2;
     }
     return false;
 }
 
-static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
+enum class HttpReadResult { Ok, Error, PayloadTooLarge, HeaderTooLarge };
+
+static inline HttpReadResult read_http_request(nc_sock_t fd, HttpRequest& req) {
     std::string buf;
     buf.reserve(4096);
     char tmp[4096];
@@ -653,10 +900,15 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
 #else
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
 #endif
-        if (n <= 0) return false;
+        if (n <= 0) return HttpReadResult::Error;
         buf.append(tmp, (size_t)n);
-        if (buf.size() > 64 * 1024 * 1024) return false;
         hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos && buf.size() > kMaxHttpHeaderBytes) {
+            return HttpReadResult::HeaderTooLarge;
+        }
+        if (hdr_end != std::string::npos && hdr_end > kMaxHttpHeaderBytes) {
+            return HttpReadResult::HeaderTooLarge;
+        }
     }
 
     std::string hdrs = buf.substr(0, hdr_end);
@@ -665,6 +917,7 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     {
         std::istringstream iss(req_line);
         iss >> req.method >> req.path;
+        if (req.method.empty() || req.path.empty()) return HttpReadResult::Error;
         size_t q = req.path.find('?');
         if (q != std::string::npos) req.path.resize(q);
     }
@@ -691,23 +944,69 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     }
 
     if (is_chunked) {
-        while (rest.find("\r\n0\r\n\r\n") == std::string::npos && rest.rfind("0\r\n\r\n", 0) != 0) {
+        // Parse chunks incrementally from socket so payload bytes containing "\r\n0\r\n\r\n" never truncate.
+        req.body.clear();
+        size_t rpos = 0;
+        auto recv_more = [&]() -> bool {
 #ifdef _WIN32
             int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
 #else
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
 #endif
-            if (n <= 0) break;
+            if (n <= 0) return false;
             rest.append(tmp, (size_t)n);
-            if (rest.size() > 64 * 1024 * 1024) return false;
+            return rest.size() - rpos <= kMaxHttpBodyBytes + kMaxHttpHeaderBytes;
+        };
+        for (;;) {
+            size_t crlf = std::string::npos;
+            while ((crlf = rest.find("\r\n", rpos)) == std::string::npos) {
+                if (rest.size() - rpos > kMaxHttpHeaderBytes) return HttpReadResult::Error;
+                if (!recv_more()) return HttpReadResult::Error;
+            }
+            std::string hex = rest.substr(rpos, crlf - rpos);
+            size_t semi = hex.find(';');
+            if (semi != std::string::npos) hex.resize(semi);
+            while (!hex.empty() && (hex.back() == ' ' || hex.back() == '\t')) hex.pop_back();
+            while (!hex.empty() && (hex.front() == ' ' || hex.front() == '\t')) hex.erase(hex.begin());
+            size_t sz = 0;
+            if (!parse_hex_size_strict(hex, sz)) return HttpReadResult::Error;
+            rpos = crlf + 2;
+            if (sz == 0) {
+                for (;;) {
+                    if (rest.size() - rpos >= 2 && rest.compare(rpos, 2, "\r\n") == 0) {
+                        return HttpReadResult::Ok;
+                    }
+                    if (rest.find("\r\n\r\n", rpos) != std::string::npos) {
+                        return HttpReadResult::Ok;
+                    }
+                    if (rest.size() - rpos > kMaxHttpHeaderBytes) return HttpReadResult::HeaderTooLarge;
+                    if (!recv_more()) return HttpReadResult::Error;
+                }
+            }
+            if (sz > kMaxHttpBodyBytes || kMaxHttpBodyBytes - req.body.size() < sz) {
+                return HttpReadResult::PayloadTooLarge;
+            }
+            while (rest.size() - rpos < sz + 2u) {
+                if (!recv_more()) return HttpReadResult::Error;
+            }
+            req.body.append(rest, rpos, sz);
+            rpos += sz;
+            if (rest.compare(rpos, 2, "\r\n") != 0) return HttpReadResult::Error;
+            rpos += 2;
+            if (rpos > 65536) {
+                rest.erase(0, rpos);
+                rpos = 0;
+            }
         }
-        return decode_chunked_body(rest, req.body);
     }
 
     size_t content_len = 0;
     auto cl_it = req.headers.find("content-length");
     if (cl_it != req.headers.end()) {
-        content_len = (size_t)std::strtoull(cl_it->second.c_str(), nullptr, 10);
+        bool too_large = false;
+        if (!parse_content_length_header(cl_it->second, kMaxHttpBodyBytes, content_len, too_large)) {
+            return too_large ? HttpReadResult::PayloadTooLarge : HttpReadResult::Error;
+        }
     }
     while (rest.size() < content_len) {
 #ifdef _WIN32
@@ -715,13 +1014,15 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
 #else
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
 #endif
-        if (n <= 0) return false;
+        if (n <= 0) return HttpReadResult::Error;
         rest.append(tmp, (size_t)n);
-        if (rest.size() > 64 * 1024 * 1024) return false;
+        if (rest.size() > content_len && rest.size() > kMaxHttpBodyBytes) {
+            return HttpReadResult::PayloadTooLarge;
+        }
     }
-    if (rest.size() > content_len && content_len > 0) rest.resize(content_len);
+    if (rest.size() > content_len) rest.resize(content_len);
     req.body = std::move(rest);
-    return true;
+    return HttpReadResult::Ok;
 }
 
 static inline std::string extract_message_text(const JVal& content_val) {
@@ -748,6 +1049,7 @@ struct NcAssistantTokenCache {
     struct Entry {
         std::string reasoning;
         std::string content;
+        std::string tool_calls_key;
         uint64_t clock = 0;
         std::vector<int> tokens;
     };
@@ -757,10 +1059,11 @@ struct NcAssistantTokenCache {
     std::vector<Entry> entries;
     static constexpr size_t kMaxEntries = 32;
 
-    bool lookup(const std::string& reasoning, const std::string& content, std::vector<int>& out_toks) {
+    bool lookup(const std::string& reasoning, const std::string& content,
+                const std::string& tool_calls_key, std::vector<int>& out_toks) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto& e : entries) {
-            if (e.content == content && e.reasoning == reasoning) {
+            if (e.content == content && e.reasoning == reasoning && e.tool_calls_key == tool_calls_key) {
                 e.clock = ++clock;
                 out_toks = e.tokens;
                 return true;
@@ -769,11 +1072,16 @@ struct NcAssistantTokenCache {
         return false;
     }
 
-    void put(const std::string& reasoning, const std::string& content, const std::vector<int>& toks) {
+    bool lookup(const std::string& reasoning, const std::string& content, std::vector<int>& out_toks) {
+        return lookup(reasoning, content, "", out_toks);
+    }
+
+    void put(const std::string& reasoning, const std::string& content,
+             const std::string& tool_calls_key, const std::vector<int>& toks) {
         if (toks.empty()) return;
         std::lock_guard<std::mutex> lk(mu);
         for (auto& e : entries) {
-            if (e.content == content && e.reasoning == reasoning) {
+            if (e.content == content && e.reasoning == reasoning && e.tool_calls_key == tool_calls_key) {
                 e.clock = ++clock;
                 e.tokens = toks;
                 return;
@@ -784,7 +1092,11 @@ struct NcAssistantTokenCache {
                                            [](const Entry& a, const Entry& b) { return a.clock < b.clock; });
             if (victim != entries.end()) entries.erase(victim);
         }
-        entries.push_back({reasoning, content, ++clock, toks});
+        entries.push_back({reasoning, content, tool_calls_key, ++clock, toks});
+    }
+
+    void put(const std::string& reasoning, const std::string& content, const std::vector<int>& toks) {
+        put(reasoning, content, "", toks);
     }
 };
 
@@ -794,8 +1106,7 @@ struct NcImageCache {
         uint64_t clock = 0;
         std::vector<int> tokens;
         uint64_t hash = 0;
-        bool has_encoded = false;
-        NcEncodedImage enc;
+        std::shared_ptr<const NcEncodedImage> enc;
     };
 
     std::mutex mu;
@@ -816,16 +1127,23 @@ struct NcImageCache {
         return false;
     }
 
-    bool lookup_encoded(const std::string& url, NcEncodedImage& out_enc) {
+    bool lookup_encoded(const std::string& url, std::shared_ptr<const NcEncodedImage>& out_enc) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto& e : entries) {
-            if (e.url == url && e.has_encoded) {
+            if (e.url == url && e.enc) {
                 e.clock = ++clock;
                 out_enc = e.enc;
                 return true;
             }
         }
         return false;
+    }
+
+    bool lookup_encoded(const std::string& url, NcEncodedImage& out_enc) {
+        std::shared_ptr<const NcEncodedImage> sp;
+        if (!lookup_encoded(url, sp) || !sp) return false;
+        out_enc = *sp;
+        return true;
     }
 
     void put_tokens(const std::string& url, const std::vector<int>& toks, uint64_t hash) {
@@ -852,14 +1170,14 @@ struct NcImageCache {
     }
 
     void put_encoded(const std::string& url, const NcEncodedImage& enc) {
+        auto sp = std::make_shared<NcEncodedImage>(enc);
         std::lock_guard<std::mutex> lk(mu);
         for (auto& e : entries) {
             if (e.url == url) {
                 e.clock = ++clock;
-                e.tokens = enc.token_ids;
-                e.hash = enc.content_hash;
-                e.has_encoded = true;
-                e.enc = enc;
+                e.tokens = sp->token_ids;
+                e.hash = sp->content_hash;
+                e.enc = std::move(sp);
                 return;
             }
         }
@@ -871,10 +1189,9 @@ struct NcImageCache {
         Entry e;
         e.url = url;
         e.clock = ++clock;
-        e.tokens = enc.token_ids;
-        e.hash = enc.content_hash;
-        e.has_encoded = true;
-        e.enc = enc;
+        e.tokens = sp->token_ids;
+        e.hash = sp->content_hash;
+        e.enc = std::move(sp);
         entries.push_back(std::move(e));
     }
 };
@@ -1239,6 +1556,7 @@ inline int run_openai_http_server(NcEngine& eng,
         std::vector<uint64_t> prompt_hashes;
         std::vector<ReqImgRef> req_images;
         std::map<std::string, NcVisionImage> pre_imgs;
+        std::map<std::string, std::shared_ptr<const NcEncodedImage>> pre_encoded_imgs;
         float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
         int top_k = 0;
         uint64_t seed = 42;
@@ -1261,6 +1579,13 @@ inline int run_openai_http_server(NcEngine& eng,
         double mtp_pct = 0.0;
         std::atomic<bool> cancel{false};
     };
+
+    const char* api_key_env = std::getenv("STRATA_NC_API_KEY");
+    const std::string server_api_key = (api_key_env && api_key_env[0] != '\0') ? std::string(api_key_env) : std::string();
+    std::mutex active_jobs_mu;
+    std::unordered_map<std::string, std::weak_ptr<HttpGenJob>> active_jobs;
+    std::atomic<int> active_conns{0};
+    static constexpr int kMaxConcurrentConns = 64;
 
     std::mutex sched_mu;
     std::condition_variable sched_cv;
@@ -1615,11 +1940,27 @@ inline int run_openai_http_server(NcEngine& eng,
                             const int r_end = row_cursor + ri.num_rows;
                             if (r_end > skip_img_rows) {
                                 NcEncodedImage eimg;
-                                if (!img_cache.lookup_encoded(ri.url, eimg)) {
-                                    if (!eng.encode_image(next_job->pre_imgs.at(ri.url), eimg, img_err)) {
-                                        img_ok = false; break;
+                                std::shared_ptr<const NcEncodedImage> cached_sp;
+                                if (img_cache.lookup_encoded(ri.url, cached_sp) && cached_sp) {
+                                    eimg = *cached_sp;
+                                } else {
+                                    auto pit = next_job->pre_encoded_imgs.find(ri.url);
+                                    if (pit != next_job->pre_encoded_imgs.end() && pit->second) {
+                                        eimg = *pit->second;
+                                        img_cache.put_encoded(ri.url, eimg);
+                                    } else {
+                                        auto vit = next_job->pre_imgs.find(ri.url);
+                                        if (vit == next_job->pre_imgs.end()) {
+                                            img_ok = false;
+                                            img_err = "image cache entry evicted before encode";
+                                            break;
+                                        }
+                                        if (!eng.encode_image(vit->second, eimg, img_err)) {
+                                            img_ok = false;
+                                            break;
+                                        }
+                                        img_cache.put_encoded(ri.url, eimg);
                                     }
-                                    img_cache.put_encoded(ri.url, eimg);
                                 }
                                 const int take_from = std::max(0, skip_img_rows - row_cursor);
                                 if (take_from < eimg.num_img_tokens()) {
@@ -1823,14 +2164,18 @@ inline int run_openai_http_server(NcEngine& eng,
 
                 std::vector<NcBatchStepItem> items;
                 std::vector<int> batch_sids;
-                const int tentative_take = std::min(left, std::max(1, mix_T - (int)dec_slots.size()));
-                int acc_pages = (eng.slot_cur_pos(prefill_s) + tentative_take + pg_sz - 1) / pg_sz;
+                const int pf_base_pos = eng.slot_cur_pos(prefill_s);
+                int dec_pages = 0;
+                int mix_take = std::max(1, std::min(left, std::max(1, mix_T - 1)));
                 for (int s : dec_slots) {
                     const auto& das = *slots[(size_t)s];
-                    int need_p = (eng.slot_cur_pos(s) + pg_sz) / pg_sz;
-                    if (!items.empty() && acc_pages + need_p > pg_tot) break;
-                    if (items.empty() && acc_pages + need_p > pg_tot) break;
-                    acc_pages += need_p;
+                    const int next_dec_cnt = (int)items.size() + 1;
+                    const int next_take = std::max(1, std::min(left, std::max(1, mix_T - next_dec_cnt)));
+                    const int pf_pages = (pf_base_pos + next_take + pg_sz - 1) / pg_sz;
+                    const int need_p = (eng.slot_cur_pos(s) + pg_sz) / pg_sz;
+                    if (pf_pages + dec_pages + need_p > pg_tot) break;
+                    dec_pages += need_p;
+                    mix_take = next_take;
                     items.push_back({s, das.next_id, das.job->temp, das.job->top_p, das.job->min_p, das.job->top_k, &slots[(size_t)s]->rng});
                     items.back().ablate = das.job->ablate_on;
                     batch_sids.push_back(s);
@@ -1839,7 +2184,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (!items.empty()) {
                     ran_mixed_step = true;
                     win_had_prefill = true;
-                    const int take = std::max(1, std::min(left, std::max(1, mix_T - (int)items.size())));
+                    const int take = mix_take;
                     const bool is_final = (as.pp_done + take == as.rem);
                     bool more_pf = !is_final;
                     if (!more_pf) {
@@ -1855,11 +2200,22 @@ inline int run_openai_http_server(NcEngine& eng,
                         const int H_dim = eng.config().dim;
                         const auto& flat = as.rem_images[0].embeddings_bf16;
                         const size_t total_rows = flat.size() / (size_t)std::max(1, H_dim);
-                        pf_emb_ov.assign((size_t)take, nullptr);
+                        int chunk_img_rows = 0;
                         for (int j = 0; j < take; ++j) {
-                            if (job.prompt_ids[(size_t)(off + j)] == img_tok_id && next_img_cursor < total_rows) {
-                                pf_emb_ov[(size_t)j] = flat.data() + next_img_cursor * (size_t)H_dim;
-                                ++next_img_cursor;
+                            if (job.prompt_ids[(size_t)(off + j)] == img_tok_id) ++chunk_img_rows;
+                        }
+                        if (chunk_img_rows > 0) {
+                            if (next_img_cursor + (size_t)chunk_img_rows > total_rows) {
+                                finish_slot(prefill_s, false, true,
+                                            "image embedding count mismatch with [IMG] tokens");
+                                continue;
+                            }
+                            pf_emb_ov.assign((size_t)take, nullptr);
+                            for (int j = 0; j < take; ++j) {
+                                if (job.prompt_ids[(size_t)(off + j)] == img_tok_id) {
+                                    pf_emb_ov[(size_t)j] = flat.data() + next_img_cursor * (size_t)H_dim;
+                                    ++next_img_cursor;
+                                }
                             }
                         }
                     }
@@ -1910,8 +2266,12 @@ inline int run_openai_http_server(NcEngine& eng,
                 auto& as = *slots[(size_t)prefill_s];
                 auto& job = *as.job;
                 const int left = as.rem - as.pp_done;
+                const int mix_cap = std::min(mix_T_cfg, std::max(1, opts.max_chunk));
                 const int take = (sched_mode == 2 && !dec_slots.empty())
-                               ? std::min(left, burst_prefill_q) : left;
+                               ? std::min(left, burst_prefill_q)
+                               : (sched_mode == 0 && !dec_slots.empty())
+                                   ? std::min(left, mix_cap)
+                                   : left;
                 const bool is_final = (as.pp_done + take == as.rem);
                 const int off = as.reused + as.pp_done;
                 std::vector<NcEncodedImage> rem_img_slice;
@@ -2090,8 +2450,24 @@ inline int run_openai_http_server(NcEngine& eng,
     } sched_guard{stop_sched, sched_cv, sched_thread};
 
     auto handle_client = [&](nc_sock_t cli) {
+        struct ConnGuard {
+            std::atomic<int>& cnt;
+            ~ConnGuard() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+        } conn_guard{active_conns};
+        apply_socket_timeouts(cli, 30);
         HttpRequest req;
-        if (!read_http_request(cli, req)) {
+        HttpReadResult rr = read_http_request(cli, req);
+        if (rr == HttpReadResult::PayloadTooLarge) {
+            send_json_response(cli, 413, "Payload Too Large", "{\"error\":{\"message\":\"Request body exceeds 64 MiB limit\",\"type\":\"invalid_request_error\"}}");
+            nc_close_sock(cli);
+            return;
+        }
+        if (rr == HttpReadResult::HeaderTooLarge) {
+            send_json_response(cli, 431, "Request Header Fields Too Large", "{\"error\":{\"message\":\"Request headers exceed 64 KiB limit\",\"type\":\"invalid_request_error\"}}");
+            nc_close_sock(cli);
+            return;
+        }
+        if (rr != HttpReadResult::Ok) {
             nc_close_sock(cli);
             return;
         }
@@ -2106,6 +2482,26 @@ inline int run_openai_http_server(NcEngine& eng,
             send_str(cli, resp);
             nc_close_sock(cli);
             return;
+        }
+
+        const bool is_static_or_health =
+            (req.method == "GET" && (req.path == "/" || req.path == "/index.html" ||
+                                     req.path.rfind("/web/", 0) == 0 || req.path.rfind("/fonts/", 0) == 0 ||
+                                     req.path == "/favicon.ico" || req.path == "/health" || req.path == "/v1/health"));
+        if (!server_api_key.empty() && !is_static_or_health) {
+            std::string got;
+            auto ait = req.headers.find("authorization");
+            if (ait != req.headers.end() && ait->second.rfind("Bearer ", 0) == 0) {
+                got = ait->second.substr(7);
+            } else {
+                auto xit = req.headers.find("x-api-key");
+                if (xit != req.headers.end()) got = xit->second;
+            }
+            if (got != server_api_key) {
+                send_json_response(cli, 401, "Unauthorized", "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"invalid_request_error\"}}");
+                nc_close_sock(cli);
+                return;
+            }
         }
 
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
@@ -2146,7 +2542,13 @@ inline int run_openai_http_server(NcEngine& eng,
                 << "\",\"model_label\":\"" << json_escape(model_id)
                 << "\",\"max_context\":" << opts.max_ctx
                 << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
-                << ",\"api_key\":false,\"mcp_tools\":false"
+                << ",\"api_key\":" << (server_api_key.empty() ? "false" : "true")
+                << ",\"mcp_tools\":false"
+                << ",\"history_thinking\":true"
+                << ",\"thinking_levels\":[\"low\",\"high\",\"max\"]"
+                << ",\"ablate\":{\"available\":" << (eng.ablate_active() ? "true" : "false")
+                << ",\"default\":" << ((eng.ablate_active() && opts.ablate_default) ? "true" : "false")
+                << ",\"why\":\"" << (eng.ablate_active() ? "" : "no refusal direction loaded for this model") << "\"}"
                 << ",\"version\":\"strata-nemochonk\""
                 << ",\"gpus\":" << pl.num_gpus
                 << ",\"peer_device\":" << opts.peer_device
@@ -2444,11 +2846,17 @@ inline int run_openai_http_server(NcEngine& eng,
                                 }
                             }
                             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+                            if (m.role == "assistant") {
+                                parse_assistant_tool_calls(jm, m.tool_calls);
+                                asst_cache.lookup(m.reasoning_content, m.content,
+                                                  canonical_tool_calls_key(m.tool_calls), m.exact_tokens);
+                            }
                             cmsgs.push_back(std::move(m));
                         }
-                        std::string re = scfg.default_reasoning_effort;
-                        if (const auto* r_e = jt.get("reasoning_effort")) re = r_e->as_str(re);
-                        cnt = (int)tok.encode_chat_v15_messages(cmsgs, re).size();
+                        std::string re = resolve_reasoning_effort(jt, scfg.default_reasoning_effort);
+                        TekkenTokenizer::ToolsHeader tools_hdr;
+                        const bool has_th = build_tools_header(jt, re, tools_hdr);
+                        cnt = (int)tok.encode_chat_v15_messages(cmsgs, re, nullptr, nullptr, has_th ? &tools_hdr : nullptr).size();
                     }
                 } else if (const auto* jtxt = jt.get("text")) {
                     if (jtxt->type == JVal::Str) cnt = (int)tok.encode_plain(jtxt->s).size();
@@ -2459,7 +2867,28 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
         if (req.method == "POST" && req.path == "/v1/strata/cancel") {
-            send_json_response(cli, 200, "OK", "{\"ok\":true}");
+            bool cancelled = false;
+            JVal jc;
+            JParser jp{req.body, 0};
+            if (jp.parse_value(jc) && jc.type == JVal::Obj) {
+                if (const auto* idv = jc.get("id")) {
+                    std::string cid = idv->as_str("");
+                    if (!cid.empty()) {
+                        std::shared_ptr<HttpGenJob> target;
+                        {
+                            std::lock_guard<std::mutex> lk(active_jobs_mu);
+                            auto it = active_jobs.find(cid);
+                            if (it != active_jobs.end()) target = it->second.lock();
+                        }
+                        if (target) {
+                            target->cancel.store(true, std::memory_order_release);
+                            sched_cv.notify_one();
+                            cancelled = true;
+                        }
+                    }
+                }
+            }
+            send_json_response(cli, 200, "OK", std::string("{\"ok\":true,\"cancelled\":") + (cancelled ? "true}" : "false}"));
             nc_close_sock(cli);
             return;
         }
@@ -2535,24 +2964,9 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (m.role == "assistant") {
-                asst_cache.lookup(m.reasoning_content, m.content, m.exact_tokens);
-                if (const auto* tc = jm.get("tool_calls")) {
-                    if (tc->type == JVal::Arr && !tc->arr.empty()) {
-                        std::string tct;
-                        for (const auto& c : tc->arr) {
-                            if (c.type != JVal::Obj) continue;
-                            const auto* fn = c.get("function");
-                            if (!fn || fn->type != JVal::Obj) continue;
-                            const auto* nm = fn->get("name");
-                            const auto* ar = fn->get("arguments");
-                            std::string name = nm ? nm->as_str("") : "";
-                            std::string args = ar ? (ar->type == JVal::Str ? ar->s : jval_to_json(*ar)) : "{}";
-                            if (name.empty()) continue;
-                            tct += "[TOOL_CALLS]" + name + "[ARGS]" + args;
-                        }
-                        m.tool_calls_text = tct;
-                    }
-                }
+                parse_assistant_tool_calls(jm, m.tool_calls);
+                asst_cache.lookup(m.reasoning_content, m.content,
+                                  canonical_tool_calls_key(m.tool_calls), m.exact_tokens);
             }
             msgs.push_back(std::move(m));
         }
@@ -2570,56 +2984,30 @@ inline int run_openai_http_server(NcEngine& eng,
         bool req_ablate = false, has_ablate = false;
         if (const auto* ja = jreq.get("ablate")) {
             has_ablate = true;
-            req_ablate = (ja->type == JVal::Bool) ? ja->as_bool(false) : (ja->as_int(0) != 0);
-        }
-
-        std::string reasoning_effort = scfg.default_reasoning_effort;
-
-        // OpenAI tools -> [AVAILABLE_TOOLS] JSON block, emitted before the first user turn (the model's template)
-        std::string tools_block;
-        bool has_tools = false;
-        if (const auto* jt = jreq.get("tools")) {
-            if (jt->type == JVal::Arr && !jt->arr.empty()) {
-                std::string arr = "[";
-                bool first = true;
-                for (const auto& t : jt->arr) {
-                    if (t.type != JVal::Obj) continue;
-                    const auto* fn = t.get("function");
-                    if (!fn || fn->type != JVal::Obj) continue;
-                    const auto* nm = fn->get("name");
-                    const auto* de = fn->get("description");
-                    const auto* pa = fn->get("parameters");
-                    std::string name = nm ? nm->as_str("") : "";
-                    if (name.empty()) continue;
-                    if (!first) arr += ", ";
-                    first = false;
-                    arr += "{\"type\": \"function\", \"function\": {\"name\": \"" + json_escape(name) +
-                           "\", \"description\": \"" + json_escape(de ? de->as_str("") : "") + "\", \"parameters\": ";
-                    arr += pa ? jval_to_json_spaced(*pa) : "{}";
-                    arr += "}}";
-                }
-                arr += "]";
-                if (!first) {
-                    tools_block = "[AVAILABLE_TOOLS]" + arr + "[/AVAILABLE_TOOLS]";
-                    { std::string eff = reasoning_effort;
-                      if (eff.empty() || eff == "auto") eff = "high";
-                      else if (eff == "xhigh") eff = "max";
-                      else if (eff == "none") eff = "low";
-                      if (eff != "low" && eff != "high" && eff != "max") eff = "high";
-                      tools_block += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + json_escape(eff) + "\"}[/MODEL_SETTINGS]"; }
-
-                    has_tools = true;
-                }
+            if (ja->type == JVal::Bool) {
+                req_ablate = ja->b;
+            } else if (ja->type == JVal::Num) {
+                req_ablate = (ja->as_int(0) != 0);
+            } else {
+                send_json_response(cli, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"ablate must be a boolean\",\"type\":\"invalid_request_error\"}}");
+                nc_close_sock(cli);
+                return;
+            }
+            if (req_ablate && !eng.ablate_active()) {
+                send_json_response(cli, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"ablate: this model has no refusal direction loaded\",\"type\":\"invalid_request_error\"}}");
+                nc_close_sock(cli);
+                return;
             }
         }
 
-        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
-        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
-            if (const auto* et = ctk->get("enable_thinking")) {
-                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
-            }
-            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
-        }
+        // Resolve per-request reasoning_effort / enable_thinking BEFORE constructing [MODEL_SETTINGS].
+        std::string reasoning_effort = resolve_reasoning_effort(jreq, scfg.default_reasoning_effort);
+
+        // OpenAI tools -> structured [AVAILABLE_TOOLS] + [MODEL_SETTINGS] header (no tag-substring injection).
+        TekkenTokenizer::ToolsHeader tools_hdr;
+        bool has_tools = build_tools_header(jreq, reasoning_effort, tools_hdr);
 
         std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {
@@ -2632,7 +3020,8 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::vector<uint64_t> prompt_hashes;
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes, &tools_block);
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes,
+                                                                   nullptr, has_tools ? &tools_hdr : nullptr);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request",
                                "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
@@ -2642,11 +3031,15 @@ inline int run_openai_http_server(NcEngine& eng,
         int room = opts.max_ctx - (int)prompt_ids.size();
         int max_tokens = (req_max_tokens > 0) ? std::min(req_max_tokens, room) : room;
 
-        // Decode/preprocess miss images in CPU RAM before holding engine mutex.
+        // Pin cache hits directly on the job and preprocess misses before acquiring the engine.
         std::map<std::string, NcVisionImage> pre_imgs;
+        std::map<std::string, std::shared_ptr<const NcEncodedImage>> pre_encoded_imgs;
         for (const auto& ri : req_images) {
-            NcEncodedImage cached_enc;
-            if (img_cache.lookup_encoded(ri.url, cached_enc)) continue;
+            std::shared_ptr<const NcEncodedImage> cached_enc;
+            if (img_cache.lookup_encoded(ri.url, cached_enc) && cached_enc) {
+                pre_encoded_imgs.emplace(ri.url, std::move(cached_enc));
+                continue;
+            }
             if (pre_imgs.count(ri.url)) continue;
             NcVisionImage vimg;
             std::string img_err;
@@ -2668,6 +3061,7 @@ inline int run_openai_http_server(NcEngine& eng,
         job->prompt_hashes = std::move(prompt_hashes);
         job->req_images = std::move(req_images);
         job->pre_imgs = std::move(pre_imgs);
+        job->pre_encoded_imgs = std::move(pre_encoded_imgs);
         job->temp = temp;
         job->top_p = top_p;
         job->min_p = min_p;
@@ -2678,8 +3072,18 @@ inline int run_openai_http_server(NcEngine& eng,
         {
             const bool ab_loaded = eng.ablate_active();
             const bool ab_def = ab_loaded && opts.ablate_default;
-            job->ablate_on = has_ablate ? req_ablate : ab_def;
+            job->ablate_on = has_ablate ? (ab_loaded && req_ablate) : ab_def;
         }
+        {
+            std::lock_guard<std::mutex> lk(active_jobs_mu);
+            active_jobs[job->comp_id] = job;
+        }
+        struct ActiveJobGuard {
+            std::mutex& mu;
+            std::unordered_map<std::string, std::weak_ptr<HttpGenJob>>& map;
+            const std::string& id;
+            ~ActiveJobGuard() { std::lock_guard<std::mutex> lk(mu); map.erase(id); }
+        } aj_guard{active_jobs_mu, active_jobs, job->comp_id};
 
         {
             std::lock_guard<std::mutex> lk(sched_mu);
@@ -2691,10 +3095,18 @@ inline int run_openai_http_server(NcEngine& eng,
         bool client_alive = true;
         bool in_think = false;
         bool hit_stop_seq = false;
+        bool saw_tool_marker = false;
+        const size_t stop_hold_max = stop_seqs.empty() ? 0 : (max_stop_seq_len(stop_seqs) - 1);
         std::string utf8_pending;
-        std::string reasoning_acc, content_acc;
+        std::string reasoning_acc, content_acc, content_hold, tool_buf;
         std::vector<int> gen_ids;
         const char* finish_reason = "length";
+        auto last_sock_write = std::chrono::steady_clock::now();
+
+        auto send_sse_raw = [&](const std::string& s) -> bool {
+            last_sock_write = std::chrono::steady_clock::now();
+            return send_str(cli, s);
+        };
 
         auto ensure_sse_header = [&]() -> bool {
             if (!stream || sse_started) return client_alive;
@@ -2706,45 +3118,83 @@ inline int run_openai_http_server(NcEngine& eng,
                 "X-Accel-Buffering: no\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: close\r\n\r\n";
-            client_alive = send_str(cli, sse_hdr);
+            client_alive = send_sse_raw(sse_hdr);
             if (client_alive) {
                 std::ostringstream c0;
                 c0 << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                    << job->created_ts << ",\"model\":\"" << json_escape(model_id)
                    << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-                client_alive = send_str(cli, c0.str());
+                client_alive = send_sse_raw(c0.str());
             }
             return client_alive;
         };
 
-        auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
-            if (piece.empty()) return true;
-            if (is_reasoning) reasoning_acc += piece;
-            else content_acc += piece;
-            if (!stream) return true;
-            if (has_tools && !is_reasoning) {
-                // tool-call markers are held back until the call blocks are parsed; content resumes in one delta
-                if (!ensure_sse_header()) return false;
-                return true;
-            }
+        auto send_sse_delta = [&](const std::string& field, const std::string& text) -> bool {
+            if (text.empty()) return true;
             if (!ensure_sse_header()) return false;
             std::ostringstream ev;
             ev << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                << job->created_ts << ",\"model\":\"" << json_escape(model_id)
-               << "\",\"choices\":[{\"index\":0,\"delta\":{\""
-               << (is_reasoning ? "reasoning_content" : "content") << "\":\""
-               << json_escape(piece) << "\"},\"finish_reason\":null}]}\n\n";
-            return send_str(cli, ev.str());
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"" << field << "\":\""
+               << json_escape(text) << "\"},\"finish_reason\":null}]}\n\n";
+            return send_sse_raw(ev.str());
+        };
+
+        auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
+            if (piece.empty()) return true;
+            if (is_reasoning) {
+                reasoning_acc += piece;
+                return stream ? send_sse_delta("reasoning_content", piece) : true;
+            }
+            content_acc += piece;
+            if (!stream) return true;
+            if (!ensure_sse_header()) return false;
+            if (has_tools) {
+                tool_buf += piece;
+                if (stop_seqs.empty()) {
+                    std::string safe = split_stream_content_for_tools(tool_buf, saw_tool_marker);
+                    if (!safe.empty() && !send_sse_delta("content", safe)) return false;
+                }
+                if (std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - last_sock_write).count() >= 2) {
+                    if (!send_sse_raw(": keep-alive\n\n")) return false;
+                }
+                return true;
+            }
+            if (!stop_seqs.empty()) {
+                content_hold += piece;
+                return true;
+            }
+            return send_sse_delta("content", piece);
+        };
+
+        auto flush_stop_hold = [&]() -> bool {
+            if (!stream || has_tools || stop_seqs.empty() || content_hold.size() <= stop_hold_max) return true;
+            const size_t emit_n = content_hold.size() - stop_hold_max;
+            std::string safe = content_hold.substr(0, emit_n);
+            content_hold.erase(0, emit_n);
+            return send_sse_delta("content", safe);
         };
 
         auto check_stop = [&]() -> bool {
             if (stop_seqs.empty() || in_think) return false;
-            for (const auto& s : stop_seqs) {
-                if (content_acc.size() >= s.size() &&
-                    content_acc.compare(content_acc.size() - s.size(), s.size(), s) == 0) {
-                    content_acc.resize(content_acc.size() - s.size());
-                    return true;
+            size_t hit_pos = 0;
+            if (find_stop_seq_match(content_acc, stop_seqs, hit_pos)) {
+                // Flush any held content strictly before the matched stop sequence.
+                const size_t already_sent = content_acc.size() - content_hold.size();
+                content_acc.resize(hit_pos);
+                if (stream && !has_tools && hit_pos > already_sent) {
+                    const size_t keep_n = hit_pos - already_sent;
+                    std::string safe = content_hold.substr(0, std::min(keep_n, content_hold.size()));
+                    content_hold.clear();
+                    if (!send_sse_delta("content", safe)) client_alive = false;
+                } else {
+                    content_hold.clear();
                 }
+                if (has_tools && tool_buf.size() > content_acc.size()) {
+                    tool_buf = content_acc;
+                }
+                return true;
             }
             return false;
         };
@@ -2783,6 +3233,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 finish_reason = "stop";
                 return false;
             }
+            if (!flush_stop_hold()) { client_alive = false; return false; }
             gen_ids.push_back(tid);
             return (int)gen_ids.size() < max_tokens;
         };
@@ -2856,30 +3307,44 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             utf8_pending.clear();
         }
-        if (client_alive && !hit_stop_seq && !gen_ids.empty()) {
-            asst_cache.put(reasoning_acc, content_acc, gen_ids);
-        }
-
-        // tool calls out of the generated text
+        // Extract tool calls BEFORE storing assistant cache entry so follow-up turns
+        // (which send content="" + tool_calls=[...]) hit exact-token KV prefix reuse.
         std::vector<ToolCallOut> tool_calls;
         std::string tool_calls_json = "[]";
+        std::string tail_content_to_stream;
         if (has_tools) {
+            const std::string raw_content = content_acc;
             std::string cleaned;
-            tool_calls = parse_tool_calls(content_acc, cleaned);
+            tool_calls = parse_tool_calls(raw_content, cleaned);
             std::vector<ToolCallOut> keep;
             for (auto& tc : tool_calls) if (!tc.name.empty()) keep.push_back(tc);
-            tool_calls = keep;
-            content_acc = cleaned;
+            tool_calls = std::move(keep);
+            if (!stop_seqs.empty()) {
+                tail_content_to_stream = cleaned;
+            } else if (!tool_buf.empty()) {
+                std::string cleaned_tail;
+                (void)parse_tool_calls(tool_buf, cleaned_tail);
+                tail_content_to_stream = std::move(cleaned_tail);
+            }
+            content_acc = std::move(cleaned);
             if (!tool_calls.empty()) {
                 std::string arr = "[";
                 for (size_t i = 0; i < tool_calls.size(); ++i) {
                     if (i) arr += ",";
-                    arr += "{\"index\":" + std::to_string(i) + ",\"id\":\"call_" + std::to_string(i + 1) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                    arr += "{\"index\":" + std::to_string(i) + ",\"id\":\"call_" +
+                           std::to_string(job->req_id) + "_" + std::to_string(i + 1) +
+                           "\",\"type\":\"function\",\"function\":{\"name\":\"" +
                            json_escape(tool_calls[i].name) + "\",\"arguments\":\"" + json_escape(tool_calls[i].args) + "\"}}";
                 }
                 arr += "]";
-                tool_calls_json = arr;
+                tool_calls_json = std::move(arr);
             }
+        } else if (stream && !content_hold.empty() && !hit_stop_seq) {
+            tail_content_to_stream = std::move(content_hold);
+            content_hold.clear();
+        }
+        if (client_alive && !hit_stop_seq && !gen_ids.empty()) {
+            asst_cache.put(reasoning_acc, content_acc, canonical_tool_calls_key(tool_calls), gen_ids);
         }
 
         int pp_n = (int)job->prompt_ids.size();
@@ -2915,11 +3380,11 @@ inline int run_openai_http_server(NcEngine& eng,
 
         if (stream) {
             if (client_alive && sse_started) {
-                if (has_tools && !content_acc.empty()) {
+                if (!tail_content_to_stream.empty()) {
                     std::ostringstream cd;
                     cd << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                        << job->created_ts << ",\"model\":\"" << json_escape(model_id)
-                       << "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" << json_escape(content_acc) << "\"},\"finish_reason\":null}]}\n\n";
+                       << "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" << json_escape(tail_content_to_stream) << "\"},\"finish_reason\":null}]}\n\n";
                     send_str(cli, cd.str());
                 }
                 if (has_tools && !tool_calls.empty()) {
@@ -2973,6 +3438,14 @@ inline int run_openai_http_server(NcEngine& eng,
         if (cli == NC_INVALID_SOCK) continue;
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        if (active_conns.fetch_add(1, std::memory_order_acq_rel) >= kMaxConcurrentConns) {
+            active_conns.fetch_sub(1, std::memory_order_acq_rel);
+            apply_socket_timeouts(cli, 2);
+            send_json_response(cli, 503, "Service Unavailable",
+                               "{\"error\":{\"message\":\"Too many concurrent connections\",\"type\":\"server_error\"}}");
+            nc_close_sock(cli);
+            continue;
+        }
         std::thread(handle_client, cli).detach();
     }
 
