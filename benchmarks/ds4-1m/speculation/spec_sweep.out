@@ -1,0 +1,24 @@
+===== sp_sample temp1.0
+READY pc_1m_sp_sample after 16s
+temp=1.0 dec=18.51 hit=0.661 cpu=34.0% drafts=128/159 rounds=108.0 wall=13.9
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 102 ms (9.8 tok/s), 256 generated in 13828 ms (18.51 tok/s); CPU lane 34.0% of the experts
+===== sp_q08 temp1.0
+READY pc_1m_sp_q08 after 16s
+temp=1.0 dec=18.04 hit=0.66 cpu=34.1% drafts=111/134 rounds=108.0 wall=14.3
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 100 ms (10.0 tok/s), 256 generated in 14189 ms (18.04 tok/s); CPU lane 34.1% of the experts
+===== sp_q12 temp1.0
+READY pc_1m_sp_q12 after 16s
+temp=1.0 dec=18.45 hit=0.672 cpu=32.9% drafts=123/153 rounds=108.0 wall=14.0
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 102 ms (9.8 tok/s), 256 generated in 13872 ms (18.45 tok/s); CPU lane 32.9% of the experts
+===== sp_max4 temp1.0
+READY pc_1m_sp_max4 after 16s
+temp=1.0 dec=18.18 hit=0.667 cpu=33.4% drafts=121/158 rounds=113.0 wall=14.2
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 104 ms (9.6 tok/s), 256 generated in 14084 ms (18.18 tok/s); CPU lane 33.4% of the experts
+===== sp_max6 temp1.0
+READY pc_1m_sp_max6 after 16s
+temp=1.0 dec=18.31 hit=0.664 cpu=33.7% drafts=119/144 rounds=111.0 wall=14.1
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 103 ms (9.7 tok/s), 256 generated in 13979 ms (18.31 tok/s); CPU lane 33.7% of the experts
+===== sp_cost0 temp1.0
+READY pc_1m_sp_cost0 after 16s
+temp=1.0 dec=18.76 hit=0.641 cpu=36.0% drafts=137/165 rounds=97.0 wall=13.8
+maya ds4 serve: prompt 19 tokens = 18 reused + 1 read in 103 ms (9.7 tok/s), 256 generated in 13649 ms (18.76 tok/s); CPU lane 36.0% of the experts

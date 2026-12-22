@@ -1,0 +1,68 @@
+# Speculative decoding beyond DSpark: research and in-engine tests
+
+Status: 2026-12-22. Hardware/config as in `DS4-SPEED-OPT.md` (DeepSeek-V4.1-Flash 2.9bpw EXL3,
+1M context, 4 GPUs, 2x Xeon E5-2680 v4, page cache). Engine `build-check/maya-ds4` (v1.2.16 +
+local DS4 work). The active speculator remains **DSpark + prompt lookup**.
+
+## What is already running
+
+- **DSpark**: the checkpoint's `mtp.0/1/2` blocks as a 2-bit semi-autoregressive drafter, on GPU0
+  (`DRAFT_VRAM=32`, `--dspark-conf 0.60`, `MAYA_DS4_DRAFT_COST=1`, `MAYA_DS4_DSPARK_CUM` default
+  0.5). Cost-aware window selection; ~85-90% of drafts accepted; draft cost ~5% of decode.
+- **Prompt lookup / suffix drafter** (`--suffix-draft` default 3, `prompt_lookup` on): copies
+  tokens that followed an earlier repeat of the context; strong on repeated text, tiny on fresh
+  prose/code.
+- **DSpark tunables present in this engine**: `DS4_DSPARK_SAMPLE`, `DS4_DSPARK_QTEMP`,
+  `DS4_DSPARK_MAX`, `DS4_DSPARK_LAZY`, `MAYA_DS4_DSPARK_CUM`, `DS4_DRAFT_COST`, `--dspark-conf`,
+  `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`.
+
+## External methods checked
+
+| Method | Status for DeepSeek-V4.1-Flash-1214 | Evidence |
+|---|---|---|
+| **DFly2** (Tencent AngelSpec) | **Released drafter** for DeepSeek-V4.1-Flash: 8.1 GB GGUF (MXFP4 experts, Q8_0 dense), block size 6, 3 MoE layers paired with target layers 28/32/36, shares target KV/indexer selections, no own KV, 5-step correction head. Published acceptance (H20, T=0/T=1): **4.12/3.88** general vs DSpark **3.81/3.51**; agentic **4.06/3.75** vs DSpark **3.35/3.08**; speedup 3.14x vs 2.93x (greedy general). **Not supported by our DS4 engine** (project-maya v1.2.35 DS4 still implements DSpark only; DFlash2 support is GLM/Qwen/Hy4). The GGUF card says it runs in `llmx` 0.3.0 beside a target GGUF and that speed work is open; vLLM support is in progress; it shares the target's embedding/head and was trained on the base model, with 1214 acceptance unmeasured. | [HF card](https://huggingface.co/mxxm-t/DeepSeek-V4.1-Flash-DFly2-GGUF), [AngelSlim checkpoint](https://huggingface.co/AngelSlim/DS-V4.1-Flash-DFly2-B6), [AngelSpec](https://github.com/Tencent/AngelSpec), [DFly2 paper](https://arxiv.org/abs/2611.34776) |
+| **DFlash2** | Supported by project-maya for GLM-5.3/Qwen4/Hy4 (`--dflash GGUF`); no DeepSeek DFlash2 drafter or DS4 code path. DFly2 is the DeepSeek-specific successor. | [project-maya docs/SETTINGS.md, "Drafting with DFlash2"](https://github.com/mw00/project-maya/blob/main/docs/SETTINGS.md) |
+| **Copy drafting / wide verify windows** | Hy4-Flash feature in project-maya; DeepSeek's equivalent is prompt lookup/suffix drafting, already enabled. Measured here: repetitive prompt lookup kept **96/115** and **87/90** drafts (vs DSpark 9/9 and 0/0); repeated decode 32-50 tok/s; fresh code/ocean lookup offered 0-2 drafts vs DSpark 117-140. `--suffix-draft 6` gave identical results to 3. | project-maya CHANGELOG copy-drafting entries; our tests |
+| **EAGLE / EAGLE-2 / EAGLE-3 / Medusa / tree speculation** | Need trained draft heads (or a feature-level drafter) for this exact checkpoint. No DeepSeek-V4.1-Flash-1214 EAGLE/Medusa checkpoints exist here; training them is a separate project. | public method literature; no installed heads |
+| **Lookahead decoding / Jacobi / self-speculative layer-skip** | Training-free but require new engine machinery and multiply verification rows. Our CPU lane already handles 28-31% of expert picks and VRAM hit is ~70%; DSpark's own draft cost is only ~5%. No implementation in DS4; expected slower here, not tested. | — |
+| **MTP** | The checkpoint's MTP blocks *are* DSpark; there is no second MTP path. | pack metadata (`mtp.0..2`) |
+| **DFlash2/DFly2-style trained smaller drafter** | DFly2 is the released one. Its published gains are real acceptance gains, but it needs target/engine integration and target GGUF/EXL3 support not present in this tree. | as above |
+
+## DSpark-native tuning tested (production sampling and greedy)
+
+Screen: 256 output tokens, `reasoning_effort=none`, temperature 1.0 unless noted, code prompt;
+same server, warm cache. Baseline temp 1.0 = **18.61 tok/s**, 125/150 drafts, 108 rounds;
+baseline temp 0.6 = **19.40 tok/s**, 139/172 drafts. Multi-prompt baseline (code+ocean, 384 tokens,
+temp 1.0) = **18.26 mean**.
+
+| Variant | Result | Verdict |
+|---|---|---|
+| `DS4_DSPARK_SAMPLE=1` (drawn drafts) | 18.51 tok/s, 128/159 drafts | no gain |
+| `DS4_DSPARK_QTEMP=0.8` / `1.2` | 18.04 / 18.45 | no gain |
+| `DS4_DSPARK_MAX=4` / `6` | 18.18 / 18.31, 113/111 rounds | no gain |
+| `DS4_DRAFT_COST=0`, `CUM=0.5` | 18.76 single (97 rounds) but **17.61** vs 18.26 two-prompt baseline | no; keep cost-aware |
+| `--suffix-draft 6` | lookup 96/115 and 87/90, same as 3 | no change |
+| `DSPARK off` / drafter on CPU / drafter spread / higher VRAM | 16.4 / 17.5 / 18.9 / 18.2-19.3 (from previous audit) | base GPU0/32 best |
+
+Raw screen output: `benchmarks/ds4-1m/speculation/spec_sweep.out`. Scripts:
+`sample_decode.py`, `multi_temp.py`, `lookup_test.py`.
+
+## Conclusion and options
+
+- **No speculative method already present in this engine beats DSpark** on our workload; all
+  available DSpark tuning knobs are neutral or worse. Prompt lookup is already the right
+  complement for repeated text (large gains there, ~0 on fresh prompts).
+- **DFly2 is the one published method that demonstrably accepts more tokens than DSpark** on
+  DeepSeek-V4.1-Flash (10-31% more accepted on long/agentic sets). It is not usable in our
+  current engine without a large integration: a 3-layer sparse-attention MoE drafter reading the
+  target's layers 28/32/36 KV/indexer state, block-parallel 6-token drafting, correction head,
+  GGUF loader, and sharing the target's embedding/head. The released GGUF is also tied to a GGUF
+  target (we run EXL3) and its 1214 acceptance/speed has not been measured by the publisher;
+  `llmx` currently says it is not yet faster than plain decoding.
+- **Next options if we want to pursue it:** (a) run DFly2 with `llmx` against a 1214 GGUF target
+  (needs a large target download and disk space; speed unproven), (b) wait for project-maya/vLLM
+  DFly2 support, or (c) implement DFly2 support in the DS4 engine (large project; only worth it
+  with the 8.1 GB drafter and a validation plan for the 1214 weights).
+
+Goal blocked here: no in-engine, installable speculative method available today outperforms
+DSpark; DFly2 requires engine/target work outside this session's scope.

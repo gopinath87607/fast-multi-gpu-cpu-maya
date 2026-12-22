@@ -261,3 +261,6 @@ Fastest measured 1M config: `maya-ds4-1214-1m.json` (tail restore off, reserve 3
 Warm code ~20.0–20.2 tok/s (best 20.5), ocean ~17.8–18.4; mean ~18.9–19.1, so 20+ average is not
 reached on this pack/context. 30 tok/s remains a different-pack/hardware target. Benchmarks and
 scripts: `benchmarks/ds4-1m/`.
+
+Speculative-decoding research beyond DSpark (DFly2, DFlash2, copy drafting, EAGLE/Medusa,
+lookahead, DSpark tunables) is in `docs/DS4-SPECULATION.md`.
