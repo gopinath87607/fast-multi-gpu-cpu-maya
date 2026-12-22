@@ -42,6 +42,14 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
 void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flags, float scale,
                          int T, int H, cudaStream_t stream);
 
+// NemoSand-style Engram graft injection into the R=3 FP32 wide residual streams.
+// streams: [T, 3, H]; kv: [T, 4*H] layout [stream0 key, stream1 key, stream2 key, val];
+// gate_w: [3, H]; alpha/tau/smooth/keep: [T] per-token arrays; stream_mask: [3].
+void nc_engram_inject_f32(float* streams, const float* kv, const float* gate_w,
+                          const float* alpha, const float* tau, const float* smooth,
+                          const float* keep, const float stream_mask[3],
+                          int T, int H, float eps, cudaStream_t stream);
+
 // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);

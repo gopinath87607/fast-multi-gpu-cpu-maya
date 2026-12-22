@@ -115,6 +115,12 @@ void print_usage() {
         "  --ablate-default on|off on (default when --ablate is given): every request projects it; off: only ablate=1\n"
         "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
         "  --ablate-scale F         projection strength (default: file's maya.ablate.scale, else 1)\n"
+        "  --engram-ds-dir DIR    NemoSand Engram donor dir (DeepSeek-V4.1 safetensors + maya-ds4/tokenizer)\n"
+        "  --engram-adapter DIR   NemoSand adapter bundle dir (adapter_m4mx_slot0_kv_f16.bin, gate, meta, token_map)\n"
+        "  --engram-tokenizer DIR DeepSeek tokenizer dir override (vocab.json + merges.txt)\n"
+        "  --engram-file PATH     Optional pre-quantized Q8_0 flat Engram sidecar (else original FP8 tables)\n"
+        "  --engram-tekken PATH   NemoChonk tekken.json override (default <model>/tekken.json)\n"
+        "  --engram-self-test     CPU-only Engram config/tokenizer/table check (no GPU, no server)\n"
         "  --image PATH           Attach image file (PNG/JPG/BMP/GIF) for --chat (repeatable)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
@@ -320,7 +326,7 @@ int main(int argc, char** argv) {
     float temp = 1.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
     uint64_t seed = 42;
-    bool do_info = false, do_bench = false, do_serve = false;
+    bool do_info = false, do_bench = false, do_serve = false, do_engram_self_test = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
 
@@ -334,6 +340,7 @@ int main(int argc, char** argv) {
         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
+        else if (a == "--engram-self-test") do_engram_self_test = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
@@ -388,12 +395,35 @@ int main(int argc, char** argv) {
         else if (a == "--ablate-default") { std::string v = nx(); opts.ablate_default = (v == "on"); if (v != "on" && v != "off") { std::fprintf(stderr, "--ablate-default needs on or off\n"); return 2; } }
         else if (a == "--ablate-layer") opts.ablate_layer = std::atoi(nx().c_str());
         else if (a == "--ablate-scale") opts.ablate_scale = std::atof(nx().c_str());
+        else if (a == "--engram-ds-dir") opts.engram_ds_dir = nx();
+        else if (a == "--engram-adapter") opts.engram_adapter_dir = nx();
+        else if (a == "--engram-tokenizer") opts.engram_tokenizer_dir = nx();
+        else if (a == "--engram-file") opts.engram_file = nx();
+        else if (a == "--engram-tekken") opts.engram_tekken_json = nx();
         else if (a == "--image") chat_images.push_back(nx());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
+    }
+
+    if (do_engram_self_test) {
+        NcEngramConfig ecfg = nc_engram_config_from_env(opts.model_dir,
+                                                        opts.engram_ds_dir,
+                                                        opts.engram_adapter_dir,
+                                                        opts.engram_tokenizer_dir,
+                                                        opts.engram_file,
+                                                        opts.engram_tekken_json);
+        ecfg.enabled = true;
+        std::vector<std::string> _texts;
+        std::string rep, eerr;
+        if (!nc_engram_cpu_self_test(ecfg, _texts, rep, eerr)) {
+            std::fprintf(stderr, "ENGRAM SELF-TEST FAILED: %s\n", eerr.c_str());
+            return 1;
+        }
+        std::fputs(rep.c_str(), stdout);
+        return 0;
     }
 
     if (opts.model_dir.empty()) {

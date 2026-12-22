@@ -3,6 +3,7 @@
 
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_engram.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "nc_sampler.hpp"
@@ -52,6 +53,12 @@ struct NcEngineOpts {
     bool        ablate_default = true;  // on: every request projects it; off: only ablate=1
     int         ablate_layer = -1;      // which direction.N of the file (default: its only one)
     double      ablate_scale = 0.0;     // projection strength (default: file's maya.ablate.scale, else 1)
+    // Optional NemoSand-style cross-model Engram sidecar graft (code-only integration; all off by default).
+    std::string engram_ds_dir;          // DeepSeek-V4.1 donor dir (safetensors + maya-ds4/tokenizer)
+    std::string engram_adapter_dir;     // NemoSand adapter bundle dir
+    std::string engram_tokenizer_dir;   // DeepSeek tokenizer dir (vocab.json + merges.txt)
+    std::string engram_file;            // optional pre-quantized Q8_0 flat sidecar
+    std::string engram_tekken_json;     // NemoChonk tekken.json override
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     std::string spec_mode = "auto";     // "auto" (suffix + dflash2/mtp), "dflash2", "suffix", "mtp", "none"
@@ -239,6 +246,11 @@ public:
     // Weights stay untouched (runtime projection only). Returns false with err on a bad file.
     bool set_ablate(const std::string& file, int layer, double scale, bool default_on, std::string& err);
     bool ablate_active() const;   // a table is loaded (per-request toggles still switch it per request)
+    bool engram_active() const;
+    NcEngramStats engram_stats() const;
+    void engram_set_alpha(float alpha0, float alpha1);
+    void engram_set_tau(float tau0, float tau1);
+    void engram_set_mode(bool shuffled, uint64_t shuffle_seed);
     void set_slot_ablate(int slot_id, bool on);
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }

@@ -21,6 +21,9 @@ __pycache__/
 *.bak-*
 expert-profile*.bin
 
+# NemoSand adapter bundle (download via release; 144 MiB bin exceeds GitHub file limit)
+adapters/
+
 # A local llama.cpp checkout (the build fetches the pinned commit when STRATA_GGML_DIR is unset)
 third_party/llama.cpp/
 

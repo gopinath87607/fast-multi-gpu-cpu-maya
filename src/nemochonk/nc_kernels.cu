@@ -473,6 +473,99 @@ void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flag
     k_ablate_rows_bf16<<<(unsigned)T, 256, 0, st>>>(y, dir, flags, scale, T, H);
 }
 
+// NemoSand cross-model Engram graft injection: signed-sqrt sigmoid gate over RMS-normalized
+// (wide stream, projected key) with post-sigmoid sparse threshold / stream mask, then adds val.
+__global__ void __launch_bounds__(256) k_engram_inject_f32(
+        float* __restrict__ streams,
+        const float* __restrict__ kv,
+        const float* __restrict__ gate_w,
+        const float* __restrict__ alpha,
+        const float* __restrict__ tau,
+        const float* __restrict__ smooth,
+        const float* __restrict__ keep,
+        float sm0, float sm1, float sm2,
+        int H, float eps) {
+    const int t = blockIdx.y;
+    const int r = blockIdx.x;
+    const float sm = (r == 0) ? sm0 : ((r == 1) ? sm1 : sm2);
+    if (sm == 0.0f || keep[t] == 0.0f || alpha[t] == 0.0f) return;
+
+    float* x = streams + (size_t)t * 3u * (size_t)H + (size_t)r * (size_t)H;
+    const float* kvt = kv + (size_t)t * 4u * (size_t)H;
+    const float* key = kvt + (size_t)r * (size_t)H;
+    const float* val = kvt + 3u * (size_t)H;
+    const float* w   = gate_w + (size_t)r * (size_t)H;
+
+    float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        const float xv = x[h];
+        const float kvv = key[h];
+        sx = fmaf(xv, xv, sx);
+        sk = fmaf(kvv, kvv, sk);
+        sd = fmaf(xv * kvv, w[h], sd);
+    }
+    sx = warp_reduce_sum(sx);
+    sk = warp_reduce_sum(sk);
+    sd = warp_reduce_sum(sd);
+    __shared__ float s_warp[3][8];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_warp[0][wid] = sx;
+        s_warp[1][wid] = sk;
+        s_warp[2][wid] = sd;
+    }
+    __syncthreads();
+    float tx = (threadIdx.x < 8) ? s_warp[0][threadIdx.x] : 0.0f;
+    float tk = (threadIdx.x < 8) ? s_warp[1][threadIdx.x] : 0.0f;
+    float td = (threadIdx.x < 8) ? s_warp[2][threadIdx.x] : 0.0f;
+    if (wid == 0) {
+        tx = warp_reduce_sum(tx);
+        tk = warp_reduce_sum(tk);
+        td = warp_reduce_sum(td);
+    }
+    __shared__ float s_gate;
+    if (threadIdx.x == 0) {
+        const float inv_h = 1.0f / (float)H;
+        const float rstd_x = rsqrtf(tx * inv_h + eps);
+        const float rstd_k = rsqrtf(tk * inv_h + eps);
+        const float dot = td * rstd_x * rstd_k * rsqrtf((float)H);
+        const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+        const float signed_mag = (dot < 0.0f) ? -mag : mag;
+        float gate = 1.0f / (1.0f + expf(-signed_mag));
+        const float tvt = tau[t];
+        const float stv = smooth[t];
+        if (stv > 0.0f) {
+            const float z = (gate - tvt) / stv;
+            const float sig = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z)))
+                                          : (expf(z) / (1.0f + expf(z)));
+            const float ind = fminf(fmaxf(1.03019738f * sig - 0.03019738f, 0.0f), 1.0f);
+            gate = fminf(fmaxf(gate * ind, 0.0f), 1.0f);
+        } else {
+            gate = fminf(fmaxf(gate - tvt, 0.0f), 1.0f);
+        }
+        s_gate = gate * sm * keep[t] * alpha[t];
+    }
+    __syncthreads();
+    const float g = s_gate;
+    if (g != 0.0f) {
+        for (int h = threadIdx.x; h < H; h += blockDim.x) {
+            x[h] = fmaf(g, val[h], x[h]);
+        }
+    }
+}
+
+void nc_engram_inject_f32(float* streams, const float* kv, const float* gate_w,
+                          const float* alpha, const float* tau, const float* smooth,
+                          const float* keep, const float stream_mask[3],
+                          int T, int H, float eps, cudaStream_t stream) {
+    if (T <= 0 || H <= 0) return;
+    dim3 grid(3, (unsigned)T);
+    k_engram_inject_f32<<<grid, 256, 0, stream>>>(
+            streams, kv, gate_w, alpha, tau, smooth, keep,
+            stream_mask[0], stream_mask[1], stream_mask[2], H, eps);
+}
+
 // ============================================================================
 // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
 // ============================================================================

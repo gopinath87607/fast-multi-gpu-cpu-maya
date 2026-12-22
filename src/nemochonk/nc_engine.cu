@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_borrow.hpp"
 #include "nc_dflash2.hpp"
+#include "nc_engram.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1156,6 +1157,7 @@ struct NcEngine::Impl {
     uint8_t*             h_ablate_flags = nullptr;  // pinned [max_chunk] row flags for one step
     int                  ablate_flags_cap = 0;
     bool                 ablate_any_step = false;
+    std::unique_ptr<NcEngram> engram;   // optional NemoSand cross-model Engram sidecar graft
     int  perm_T = 1;
     int  spec_verify_limit = 0;
     int  logits_rows_cap = 1;
@@ -5551,6 +5553,7 @@ void NcEngine::unload() {
     impl_->df2_pending_slot = -1;
     impl_->df2_pending_pos = -1;
     impl_->df2_pending_rows = 0;
+    impl_->engram.reset();
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
     impl_->blocks.clear();
@@ -6757,6 +6760,46 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
+    // Optional NemoSand-style cross-model Engram sidecar graft. Off unless explicitly configured via
+    // CLI (--engram-*) or NEMOSAND_* env. GPU sidecar weights are allocated after the backbone pools so
+    // the backbone's VRAM placement/borrow math is unchanged; the vram-reserve headroom must fit ~152 MiB.
+    {
+        const auto ecfg = nc_engram_config_from_env(opts.model_dir,
+                                                    opts.engram_ds_dir,
+                                                    opts.engram_adapter_dir,
+                                                    opts.engram_tokenizer_dir,
+                                                    opts.engram_file,
+                                                    opts.engram_tekken_json);
+        if (ecfg.enabled) {
+            std::vector<NcEngramBlockGpu> block_gpus;
+            for (int gi = 0; gi < n_gpus; ++gi) {
+                for (int b = placement_.block_start[(size_t)gi]; b < placement_.block_end[(size_t)gi]; ++b) {
+                    block_gpus.push_back({b, impl_->gpus[(size_t)gi].dev_id});
+                }
+            }
+            auto eng = std::make_unique<NcEngram>();
+            if (!eng->init(ecfg, block_gpus, err)) {
+                fprintf(stderr, "[nc] NemoSand Engram init failed: %s\n", err.c_str());
+                return false;
+            }
+            if (!eng->active()) {
+                if (!opts.quiet) fprintf(stderr, "[nc] NemoSand Engram configured but no active slot; continuing without graft\n");
+            } else {
+                if (!opts.quiet) {
+                    const auto& c = eng->config();
+                    fprintf(stderr, "[nc] NemoSand Engram active: block=%d donor=%s adapter=%s alpha=[%.2f,%.2f] tau=[%.3f,%.3f] smask=[%.1f,%.1f,%.1f] window=%d mode=%s%s\n",
+                            c.block_index[0], c.ds_model_dir.empty() ? c.engram_file.c_str() : c.ds_model_dir.c_str(),
+                            c.adapter_dir.c_str(), c.alpha[0], c.alpha[1], c.tau[0], c.tau[1],
+                            c.stream_mask[0], c.stream_mask[1], c.stream_mask[2], c.window_tokens,
+                            c.shuffled ? "SHUFFLED_HASH" : "TRUE_HASH",
+                            c.phase_enable ? " phase=3" : "");
+                }
+                placement_.act_gib[(size_t)gpu_of_block(eng->config().block_index[0])] += 0.152;
+                impl_->engram = std::move(eng);
+            }
+        }
+    }
+
     if (!impl_->is_gguf && impl_->st.auto_dontneed) {
         impl_->st.drop_page_cache();
     }
@@ -7265,9 +7308,23 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
         ~Df2CapGuard() { flag = false; }
     } df2_cap_guard{impl_->df2_capture_taps};
 
+    // NemoSand Engram graft rows for this forward call (causal history = committed slot prefix + this
+    // call's token list; works identically for prefill chunks, decode, and speculative verification).
+    std::vector<NcEngramRow> eng_rows;
+    if (impl_->engram && (impl_->engram->active_for_block(1) || impl_->engram->active_for_block(14))) {
+        eng_rows.resize((size_t)T);
+        for (int i = 0; i < T; ++i) {
+            eng_rows[(size_t)i].base_tokens = sl.kv_toks.empty() ? nullptr : sl.kv_toks.data();
+            eng_rows[(size_t)i].base_len = orig_pos;
+            eng_rows[(size_t)i].ext_tokens = token_ids;
+            eng_rows[(size_t)i].ext_len = T;
+            eng_rows[(size_t)i].pos = orig_pos + i;
+        }
+    }
+
     auto run_gpu_stage_blocks = [&](int gi, int chunk, int pos_start, bool allow_dump,
                                     bool overlap_cpu, bool lock_cpu_pool, NcStats& st_out,
-                                    int df2_ring_slot = 0) {
+                                    int df2_ring_slot = 0, std::string* step_err = nullptr) -> bool {
         auto& g = impl_->gpus[(size_t)gi];
         const int b0 = placement_.block_start[(size_t)gi];
         const int b1 = placement_.block_end[(size_t)gi];
@@ -7309,6 +7366,18 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
 
         impl_->upload_ablate_flags(g, chunk);
         for (int b = b0; b < b1; ++b) {
+            if (impl_->engram && impl_->engram->active_for_block(b)) {
+                const int row0 = pos_start - orig_pos;
+                if (row0 >= 0 && row0 + chunk <= (int)eng_rows.size()) {
+                    std::string eerr;
+                    if (!impl_->engram->inject_block(b, eng_rows.data() + row0, chunk,
+                                                     g.dev_id, g.stream, g.cublas, g.d_streams,
+                                                     H, R, cfg_.norm_eps, T == 1, eerr)) {
+                        if (step_err) *step_err = eerr;
+                        return false;
+                    }
+                }
+            }
             auto& bw = impl_->blocks[(size_t)b];
             const auto& spec = bw.spec;
             Impl::MoeDispatchPlan moe_plan;
@@ -7543,6 +7612,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                 impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H, fn);
             }
         }
+        return true;
     };
 
     auto finish_last_chunk_logits = [&](GpuCtx& gl, int chunk, uint8_t* head_q8) -> bool {
@@ -7676,7 +7746,11 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
 
                     auto ts0 = impl_->prof_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     const int df2_rs = impl_->df2_capture_taps ? (c % impl_->dflash2.tap_ring_depth()) : 0;
-                    run_gpu_stage_blocks(gi, chunk, chunk_pos, false, false, true, stage_stats[(size_t)gi], df2_rs);
+                    if (!run_gpu_stage_blocks(gi, chunk, chunk_pos, false, false, true,
+                                              stage_stats[(size_t)gi], df2_rs, &stage_err[(size_t)gi])) {
+                        abort_pipe();
+                        return;
+                    }
                     if (impl_->prof_enabled) {
                         cudaStreamSynchronize(g.stream);
                         double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
@@ -7863,7 +7937,10 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
             }
 
             auto tg0 = (impl_->prof_enabled && chunk == 1) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            run_gpu_stage_blocks(gi, chunk, sl.pos, do_dump && done == 0, opts_.shortcut_overlap, false, stats_);
+            if (!run_gpu_stage_blocks(gi, chunk, sl.pos, do_dump && done == 0,
+                                      opts_.shortcut_overlap, false, stats_, 0, &err)) {
+                return false;
+            }
 
             if (gi + 1 < n_gpus) {
                 size_t sbytes = (size_t)chunk * R * H * sizeof(float);
@@ -8262,6 +8339,29 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         }
     }
 
+    std::vector<NcEngramRow> eng_rows;
+    std::vector<std::vector<int>> eng_ext;
+    if (impl_->engram && (impl_->engram->active_for_block(1) || impl_->engram->active_for_block(14))) {
+        eng_ext.resize((size_t)N);
+        for (int i = 0; i < N; ++i) {
+            eng_ext[(size_t)i].push_back(last_toks[(size_t)i]);
+            for (int k = 0; k < depth; ++k) eng_ext[(size_t)i].push_back(drafts[(size_t)k][(size_t)i]);
+        }
+        eng_rows.resize((size_t)B);
+        for (int k = 0; k < Vlen; ++k) {
+            for (int i = 0; i < N; ++i) {
+                const int row = k * N + i;
+                const int s = sids[(size_t)i];
+                const auto& sl = impl_->slots[(size_t)s];
+                eng_rows[(size_t)row].base_tokens = sl.kv_toks.empty() ? nullptr : sl.kv_toks.data();
+                eng_rows[(size_t)row].base_len = (int)saved_pos[(size_t)i];
+                eng_rows[(size_t)row].ext_tokens = eng_ext[(size_t)i].data();
+                eng_rows[(size_t)row].ext_len = k + 1;
+                eng_rows[(size_t)row].pos = (int)saved_pos[(size_t)i] + k;
+            }
+        }
+    }
+
     const bool old_mtp_loaded = impl_->mtp.loaded;
     struct MtpFlagGuard {
         bool* p;
@@ -8313,6 +8413,14 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         const int b0 = placement_.block_start[(size_t)gi];
         const int b1 = placement_.block_end[(size_t)gi];
         for (int b = b0; b < b1; ++b) {
+            if (impl_->engram && impl_->engram->active_for_block(b)) {
+                std::string eerr;
+                if (!impl_->engram->inject_block(b, eng_rows.data(), B, g.dev_id, g.stream, g.cublas,
+                                                 g.d_streams, H, R, cfg.norm_eps, B == 1, eerr)) {
+                    err = eerr;
+                    return false;
+                }
+            }
             auto& bw = impl_->blocks[(size_t)b];
             const auto& spec = bw.spec;
             Impl::MoeDispatchPlan moe_plan;
@@ -8724,6 +8832,31 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
         max_kv_all = std::max(max_kv_all, pf_pos0 + P);
     }
 
+    std::vector<NcEngramRow> eng_rows;
+    if (impl_->engram && (impl_->engram->active_for_block(1) || impl_->engram->active_for_block(14))) {
+        eng_rows.resize((size_t)B);
+        for (int t = 0; t < D; ++t) {
+            const int s = h_slots[(size_t)t];
+            const auto& sl = impl_->slots[(size_t)s];
+            eng_rows[(size_t)t].base_tokens = sl.kv_toks.empty() ? nullptr : sl.kv_toks.data();
+            eng_rows[(size_t)t].base_len = h_pos[(size_t)t];
+            eng_rows[(size_t)t].ext_tokens = &h_toks[(size_t)t];
+            eng_rows[(size_t)t].ext_len = 1;
+            eng_rows[(size_t)t].pos = h_pos[(size_t)t];
+        }
+        if (P > 0) {
+            const auto& psl = impl_->slots[(size_t)pf_slot];
+            for (int j = 0; j < P; ++j) {
+                const int t = D + j;
+                eng_rows[(size_t)t].base_tokens = psl.kv_toks.empty() ? nullptr : psl.kv_toks.data();
+                eng_rows[(size_t)t].base_len = pf_pos0;
+                eng_rows[(size_t)t].ext_tokens = prefill_slice->token_ids;
+                eng_rows[(size_t)t].ext_len = P;
+                eng_rows[(size_t)t].pos = pf_pos0 + j;
+            }
+        }
+    }
+
     const bool df2_active_mixed = impl_->dflash2.loaded();
     std::vector<bool> dec_df2_ready((size_t)D, false);
     bool pf_df2_ready = false;
@@ -8847,6 +8980,14 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
         const int b0 = placement_.block_start[(size_t)gi];
         const int b1 = placement_.block_end[(size_t)gi];
         for (int b = b0; b < b1; ++b) {
+            if (impl_->engram && impl_->engram->active_for_block(b)) {
+                std::string eerr;
+                if (!impl_->engram->inject_block(b, eng_rows.data(), B, g.dev_id, g.stream, g.cublas,
+                                                 g.d_streams, H, R, cfg_.norm_eps, B == 1, eerr)) {
+                    err = eerr;
+                    return false;
+                }
+            }
             auto& bw = impl_->blocks[(size_t)b];
             const auto& spec = bw.spec;
             Impl::MoeDispatchPlan moe_plan;
@@ -10165,6 +10306,20 @@ void NcEngine::flush_expert_profile(bool force) {
 }
 
 bool NcEngine::ablate_active() const { return impl_ && impl_->ablate_loaded; }
+
+bool NcEngine::engram_active() const { return impl_ && impl_->engram && impl_->engram->active(); }
+NcEngramStats NcEngine::engram_stats() const {
+    return (impl_ && impl_->engram) ? impl_->engram->stats() : NcEngramStats{};
+}
+void NcEngine::engram_set_alpha(float alpha0, float alpha1) {
+    if (impl_ && impl_->engram) impl_->engram->set_alpha(alpha0, alpha1);
+}
+void NcEngine::engram_set_tau(float tau0, float tau1) {
+    if (impl_ && impl_->engram) impl_->engram->set_tau(tau0, tau1);
+}
+void NcEngine::engram_set_mode(bool shuffled, uint64_t shuffle_seed) {
+    if (impl_ && impl_->engram) impl_->engram->set_mode(shuffled, shuffle_seed);
+}
 
 void NcEngine::set_slot_ablate(int slot_id, bool on) {
     if (!impl_ || !impl_->ablate_loaded) return;
