@@ -64,9 +64,10 @@ cost.  No speed claim until step 4 is measured against the current ~19 tok/s DSp
 
 - `tools/ds4/dfly2_pack.py` builds a DFly2-augmented copy of a pack without copying target weights:
   it keeps the target `model_dir`/tensors, adds the DFly2 GGUF as one extra pack file, and writes
-  1,237 `dfly2.*` tensor rows (94 GGUF tensors; the 9 MXFP4 expert stacks split into 128 experts
-  each, torch-order shapes, offsets into the GGUF) plus `dfly2.*` config keys parsed from the
-  GGUF.  Verified with `maya-ds4 --pack <new> --pack-info`: the target pack loads
+  1,258 `dfly2.*` tensor rows in engine role naming under `dfly2.stage.N.` (94 GGUF tensors; the 9
+  MXFP4 expert stacks split into 128 experts each, `wo_a` split into its 8 slices, torch-order
+  shapes, offsets into the GGUF), plus `dfly2.*` config keys (including `dfly2.mask_token_id`)
+  parsed from the GGUF.  Verified with `maya-ds4 --pack <new> --pack-info`: the target pack loads
   as before (40 layers, 3 DSpark blocks) and all DFly2 rows resolve; the last row ends exactly at
   the GGUF's 8,097,658,080-byte size.  Generated pack:
   `/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw/maya-ds4-dfly2` (13 MB metadata; references the
@@ -75,6 +76,17 @@ cost.  No speed claim until step 4 is measured against the current ~19 tok/s DSp
   against llmx's tiny golden (drafts/prev tokens all match; worst logit error 5.0e-7) and against
   the real GGUF (94/94 tensors parse; F32/F16/Q8_0/BF16/MXFP4 decode; synthetic 6-row forward
   finite).  `python3 tools/ds4/dfly2_ref.py self-test` passes.
+- `docs/DFLY2-HOOKS.md`: code-grounded engine integration plan.  Key facts: target layers
+  28/32/36 have window rings (528 B/row) and read shared KV source layer 20 (`srcs[3].ckv`,
+  288 B/row), but their **indexer picks are transient scratch today** — a 3x16x512-int ring plus
+  hooks in `attn_sel`/`layer_chunk` is needed; DFly2's final-normed `prev_hidden` is transient in
+  `head_rows_dev`, so a 20 KB capture is needed; weights reuse existing `mat`/`mat_bf16`/`f32`/
+  `expert_layout_mx` loaders (no new quant kernel); stages can reuse `layer()` for HC/MoE/grouped
+  output with one `attn_core` branch and new small kernels for fusion (`~15 LOC`), target ckv→BF16
+  rows (`~35 LOC`), and serial correction (`~120-160 LOC`); recommended placement is CUDA0
+  (reusing DSpark's freed dense/VRAM slots; 7.2 GB experts need a `DS4_DFLY2_VRAM` cap); first
+  code change M1 is config + target-context capture + `DS4_DFLY2_DUMP` (no drafts yet).  Main
+  speed risk is correction/head serial latency (est. +10-20 ms/round); 1214 acceptance unmeasured.
 - Side experiment against the current DSpark config: a DSpark **MXFP4** drafter (8 GB) was mapped
   into a pack copy with `tools/ds4/dspark_pack.py` and loaded (mixed MXFP4 MTP supported; `wo_a`
   slices must be `.weight` rows).  It was slower than the 2-bit DSpark: greedy code+ocean mean

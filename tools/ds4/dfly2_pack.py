@@ -22,14 +22,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from pack_gguf import TYPES, Gguf  # noqa: E402
-
-EXPERT_ROLE = {
-    "ffn_gate_exps.weight": "w1",
-    "ffn_down_exps.weight": "w2",
-    "ffn_up_exps.weight": "w3",
-}
-
+from pack_gguf import LAYER, TYPES, Gguf  # noqa: E402
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -91,20 +84,31 @@ def main() -> int:
         shape = list(reversed(dims))   # torch order
         base_off = g.data_start + off
         m = re.fullmatch(r"blk\.(\d+)\.(.+)", name)
-        if m and m.group(2) in EXPERT_ROLE:
-            stage, role = int(m.group(1)), EXPERT_ROLE[m.group(2)]
-            if len(shape) != 3 or shape[0] != int(kv["dflash.expert_count"]):
-                raise SystemExit(f"{name}: expected [n_experts, out, in], got {shape}")
-            n_exp = shape[0]
-            if nbytes % n_exp:
-                raise SystemExit(f"{name}: expert bytes do not divide evenly")
-            part = nbytes // n_exp
-            for e in range(n_exp):
-                rows.append((f"dfly2.stage.{stage}.experts.{e}.{role}.weight", tname,
-                             df_file, base_off + e * part, part, shape[1:]))
+        if m and m.group(2) in LAYER:
+            stage, role = m.group(1), LAYER[m.group(2)]
+            if role.endswith("attn.wo_a.slice"):
+                groups = int(kv["dflash.attention.output_group_count"])
+                if len(shape) != 2 or shape[0] % groups:
+                    raise SystemExit(f"{name}: wo_a shape {shape} does not split in {groups} groups")
+                part = nbytes // groups
+                for gi in range(groups):
+                    rows.append((f"dfly2.stage.{stage}.{role}.{gi}.weight", tname, df_file,
+                                 base_off + gi * part, part, [shape[0] // groups, shape[1]]))
+            elif role.startswith("ffn.experts."):
+                if len(shape) != 3 or shape[0] != int(kv["dflash.expert_count"]):
+                    raise SystemExit(f"{name}: expected [n_experts, out, in], got {shape}")
+                n_exp = shape[0]
+                if nbytes % n_exp:
+                    raise SystemExit(f"{name}: expert bytes do not divide evenly")
+                part = nbytes // n_exp
+                prefix, erole = role.rsplit(".", 1)
+                for e in range(n_exp):
+                    rows.append((f"dfly2.stage.{stage}.{prefix}.{e}.{erole}.weight", tname,
+                                 df_file, base_off + e * part, part, shape[1:]))
+            else:
+                rows.append((f"dfly2.stage.{stage}.{role}", tname, df_file, base_off, nbytes, shape))
         elif m:
-            stage = m.group(1)
-            rows.append((f"dfly2.stage.{stage}.{m.group(2)}", tname, df_file, base_off, nbytes, shape))
+            rows.append((f"dfly2.stage.{m.group(1)}.{m.group(2)}", tname, df_file, base_off, nbytes, shape))
         else:
             rows.append((f"dfly2.{name}", tname, df_file, base_off, nbytes, shape))
 
@@ -127,6 +131,8 @@ def main() -> int:
             f.write(f"dfly2.{k[len('dflash.'):]} {v}\n")
         f.write(f"dfly2.source {rel_s}\n")
         f.write(f"dfly2.file {rel_s}\n")
+        if "tokenizer.ggml.mask_token_id" in kv:
+            f.write(f"dfly2.mask_token_id {int(kv['tokenizer.ggml.mask_token_id'])}\n")
     with (out / "tensors.txt").open("a", encoding="utf-8") as f:
         f.write(f"file {df_file} {rel_s}\n")
         for name, dt, fi, off, nb, shape in rows:
