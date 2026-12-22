@@ -67,6 +67,30 @@ Raw screen output: `benchmarks/ds4-1m/speculation/spec_sweep.out`. Scripts:
 Goal blocked here: no in-engine, installable speculative method available today outperforms
 DSpark; DFly2 requires engine/target work outside this session's scope.
 
+### Why DFlash2 was not tried on DeepSeek
+
+DFlash2 is released for **GLM-5.3-Flash** (`Anbeeld/GLM-5.3-Flash-DFlash2-GGUF`, 0.7 GB,
+CC BY-NC-ND 4.0) and is experimental for Qwen4 in project-maya; there is no DeepSeek-V4.1-Flash
+DFlash2 drafter, and no `dflash`/`dfly` reference in `src/ds4` (upstream v1.2.35 checked). A
+GLM-5.3 drafter cannot be used on DeepSeek: it reads GLM-5.3's hidden states/layers and the engine
+checks that the drafter matches the target family.
+
+The DFly2 card's DeepSeek-V4.1-Flash comparison (T=0/T=1 mean accepted length, each drafter trained
+on the same 3-layer MoE stack) shows why DFlash2's GLM result does not transfer:
+
+| Drafter on DeepSeek-V4.1-Flash | General | Long avg | Agentic |
+|---|---|---|---|
+| DFlash | 3.65 / 3.28 | 3.40 / 2.88 | 3.55 / 3.25 |
+| DSpark | **3.81 / 3.51** | 3.23 / 2.79 | 3.35 / 3.08 |
+| DFly2 | **4.12 / 3.88** | **3.74 / 3.32** | **4.06 / 3.75** |
+
+So on DeepSeek, DFlash beats DSpark only on long/agentic sets, while DSpark is better on general
+prompts; **DFly2 beats both everywhere** and pays no prefill cache cost (no own KV). DFlash2's
+project-maya win is against GLM-5.3's MTP block, not DSpark. Porting DFlash2's code would not load
+DFly2's weights either: DFly2 is a 3-MoE-layer block-6 drafter that shares the target's
+KV/indexer selections at layers 28/32/36 and uses a correction head, not DFlash2's drafter layout.
+The DeepSeek path to >DSpark is DFly2 integration, not DFlash2.
+
 ## Implementation attempts (this tree, opt-in, all default off)
 
 These were implemented and A/B'd after the research pass; the active config keeps DSpark + prompt
