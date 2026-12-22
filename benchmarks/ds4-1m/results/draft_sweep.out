@@ -1,0 +1,28 @@
+===== d48
+READY pc_1m_d48 after 14s
+ds4: DSpark block 0: 48 of its 128 experts' slots in VRAM, at most 48 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 1: 48 of its 128 experts' slots in VRAM, at most 48 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 2: 48 of its 128 experts' slots in VRAM, at most 48 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+WALL 25.61 DECODE 20.1 HIT 0.722 CPU CPU lane 27.9% of the experts
+maya ds4 serve: prompt 45 tokens = 44 reused + 1 read in 97 ms (10.3 tok/s), 512 generated in 25510 ms (20.07 tok/s); CPU lane 27.9% of the experts
+===== d64
+READY pc_1m_d64 after 16s
+ds4: DSpark block 0: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 1: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 2: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+WALL 26.68 DECODE 19.3 HIT 0.71 CPU CPU lane 29.1% of the experts
+maya ds4 serve: prompt 45 tokens = 44 reused + 1 read in 101 ms (9.9 tok/s), 512 generated in 26576 ms (19.27 tok/s); CPU lane 29.1% of the experts
+===== d96
+READY pc_1m_d96 after 16s
+ds4: DSpark block 0: 96 of its 128 experts' slots in VRAM, at most 96 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 1: 96 of its 128 experts' slots in VRAM, at most 96 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 2: 96 of its 128 experts' slots in VRAM, at most 96 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+WALL 28.23 DECODE 18.2 HIT 0.701 CPU CPU lane 30.0% of the experts
+maya ds4 serve: prompt 45 tokens = 44 reused + 1 read in 107 ms (9.3 tok/s), 512 generated in 28121 ms (18.21 tok/s); CPU lane 30.0% of the experts
+===== d64l
+READY pc_1m_d64l after 16s
+ds4: DSpark block 0: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 1: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 2: 64 of its 128 experts' slots in VRAM, at most 64 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+WALL 25.37 DECODE 20.3 HIT 0.717 CPU CPU lane 28.3% of the experts
+maya ds4 serve: prompt 45 tokens = 44 reused + 1 read in 107 ms (9.3 tok/s), 512 generated in 25262 ms (20.27 tok/s); CPU lane 28.3% of the experts

@@ -1,0 +1,11 @@
+===== original profile
+READY prof_orig after 16s
+code  dec=20.04 hit=0.72 cpu=28.1% wall=25.7s
+ocean dec=17.77 hit=0.682 cpu=31.9% wall=28.9s
+MEAN 18.91 HIT 0.701 CPU 30.0
+===== refreshed profile
+READY prof_new after 14s
+ds4: expert profile /tmp/ds4perf/refreshed.bin
+code  dec=20.24 hit=0.725 cpu=27.6% wall=25.4s
+ocean dec=18.02 hit=0.688 cpu=31.3% wall=28.5s
+MEAN 19.13 HIT 0.706 CPU 29.5

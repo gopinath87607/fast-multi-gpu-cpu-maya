@@ -1,0 +1,12 @@
+===== cpu22_spread
+READY pc_1m_cpu22_spread after 16s
+ds4: CPU lane order: DS4_CPU_LANE_CPUS (28 allowed CPUs)
+ds4: CPU lane: EXL3 codebook products in 16-bit lanes on (DS4_CPU_W16)
+ds4: CPU lane: 22 threads, MXFP4 rows avx2 ()
+WALL 30.69 DECODE 16.8 HIT 0.75 CPU CPU lane 25.1% of the experts
+maya ds4 serve: prompt 45 tokens = 44 reused + 1 read in 131 ms (7.7 tok/s), 512 generated in 30554 ms (16.76 tok/s); CPU lane 25.1% of the experts
+===== cpu24_spread
+READY pc_1m_cpu24_spread after 14s
+ds4: CPU lane order: DS4_CPU_LANE_CPUS (28 allowed CPUs)
+ds4: CPU lane: EXL3 codebook products in 16-bit lanes on (DS4_CPU_W16)
+ds4: CPU lane: 24 threads, MXFP4 rows avx2 ()
