@@ -78,6 +78,7 @@ set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
   nc_kquant_kernels.cu
+  nc_dflash2.cu
   nc_vision.cu
   nc_engine.cu
   ${_engine_root}/src/spec/suffix_drafter.cpp

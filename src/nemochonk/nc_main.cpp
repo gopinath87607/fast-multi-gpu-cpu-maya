@@ -375,6 +375,11 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dflash2") { opts.dflash2_dir = nx(); opts.load_dflash2 = !opts.dflash2_dir.empty(); }
+        else if (a == "--dflash2-depth") opts.dflash2_depth = std::max(1, std::min(15, std::atoi(nx().c_str())));
+        else if (a == "--dflash2-fp8") { int v = std::atoi(nx().c_str()); opts.dflash2_fp8 = (v < 0) ? -1 : (v ? 1 : 0); }
+        else if (a == "--dflash2-l4-ctx") opts.dflash2_l4_ctx = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--dflash2-cb-q4") { int v = std::atoi(nx().c_str()); opts.dflash2_cb_q4 = (v < 0) ? -1 : (v ? 1 : 0); }
         else if (a == "--spec") opts.spec_mode = nx();
         else if (a == "--spec-max") opts.spec_max_draft = std::max(0, std::min(15, std::atoi(nx().c_str())));
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::max(1, std::min(16, std::atoi(nx().c_str())));
@@ -766,10 +771,12 @@ int main(int argc, char** argv) {
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
     if (spec_steps > 0) {
-        std::fprintf(stderr, "[nc] Spec: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] Spec: accepted=%llu/%llu (%.1f%%, %.2f tok/step) | draft=%.2f ms/st verify=%.2f ms/st\n",
                      (unsigned long long)spec_accepted, (unsigned long long)spec_drafted,
                      100.0 * (double)spec_accepted / std::max<double>(1.0, (double)spec_drafted),
-                     (double)(spec_accepted + spec_steps) / (double)spec_steps);
+                     (double)(spec_accepted + spec_steps) / (double)spec_steps,
+                     st.mtp_draft_ms / (double)std::max<uint64_t>(1, st.mtp_steps),
+                     st.mtp_verify_ms / (double)std::max<uint64_t>(1, st.mtp_steps));
     }
     return 0;
 }

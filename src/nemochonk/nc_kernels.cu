@@ -1386,6 +1386,12 @@ k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
                        const uint8_t* __restrict__ W_e8m0,
                        OutT* __restrict__ C,
                        int M, int N, int K) {
+    __shared__ float s_lut[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_lut[i] = d_fp8_e4m3_to_f32((uint8_t)i);
+    }
+    __syncthreads();
+
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     const int row         = blockIdx.x * 4 + warp_in_blk;
@@ -1404,7 +1410,7 @@ k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
         float wf[16];
         #pragma unroll
-        for (int u = 0; u < 16; ++u) wf[u] = d_fp8_e4m3_to_f32(wb[u]) * sc;
+        for (int u = 0; u < 16; ++u) wf[u] = s_lut[wb[u]];
 
         const int kbase = j << 4;
         #pragma unroll
@@ -1415,16 +1421,18 @@ k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
             uint4 av1 = __ldg(a_ptr + 1);
             const uint32_t* a0 = reinterpret_cast<const uint32_t*>(&av0);
             const uint32_t* a1 = reinterpret_cast<const uint32_t*>(&av1);
+            float b = 0.0f;
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 float2 af = nc_bf162_to_f32x2_dev(a0[u]);
-                acc[m] = fmaf(wf[2 * u], af.x, fmaf(wf[2 * u + 1], af.y, acc[m]));
+                b = fmaf(wf[2 * u], af.x, fmaf(wf[2 * u + 1], af.y, b));
             }
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 float2 af = nc_bf162_to_f32x2_dev(a1[u]);
-                acc[m] = fmaf(wf[8 + 2 * u], af.x, fmaf(wf[8 + 2 * u + 1], af.y, acc[m]));
+                b = fmaf(wf[8 + 2 * u], af.x, fmaf(wf[8 + 2 * u + 1], af.y, b));
             }
+            acc[m] = fmaf(b, sc, acc[m]);
         }
     }
     #pragma unroll
@@ -1514,6 +1522,10 @@ void nc_linear(cublasHandle_t handle,
         }
         return;
     }
+    if (M <= 4 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<__nv_bfloat16, 4><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
+        return;
+    }
     if (M <= 8 && (W.K & 15) == 0) {
         k_fp8_block32_gemv_vec<__nv_bfloat16, 8><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
@@ -1568,6 +1580,10 @@ void nc_linear_f32(cublasHandle_t handle,
         } else {
             k_fp8_block32_gemv_m1<float><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, W.N, W.K);
         }
+        return;
+    }
+    if (M <= 4 && (W.K & 15) == 0) {
+        k_fp8_block32_gemv_vec<float, 4><<<(W.N + 3) / 4, 128, 0, stream>>>(A, W.fp8, W.e8m0, C, M, W.N, W.K);
         return;
     }
     if (M <= 8 && (W.K & 15) == 0) {
@@ -5920,9 +5936,10 @@ __global__ void __launch_bounds__(128, 8) k_mxfp4_head_gemv_m1_4r(
     }
 }
 
-// Multi-row path (M=2..16): 1 row per warp, loads each MXFP4 weight block ONCE for all M batch rows.
-template <int MAX_M>
-__global__ void __launch_bounds__(128, 4) k_mxfp4_head_gemv_vec(
+// Multi-row path (M=2..16): 1 row per warp, unpacks each MXFP4 weight block ONCE for all M batch rows
+// and factors the E8M0 block scale out of the 32-element dot product.
+template <int MAX_M, int MIN_BLKS = 4>
+__global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_head_gemv_vec(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ W_packed,
     const uint8_t* __restrict__ W_scale,
@@ -5946,11 +5963,42 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_head_gemv_vec(
         const uint4 wv = __ldg(w_row + blk);
         const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(s_row + blk));
         const int x_off = blk << 2;
+        float bsum[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) bsum[m] = 0.0f;
+
+        const uint32_t wp[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t pk = wp[q];
+            const float w0 = d_e2m1_2x_reg(pk);
+            const float w1 = d_e2m1_2x_reg(pk >> 4);
+            const float w2 = d_e2m1_2x_reg(pk >> 8);
+            const float w3 = d_e2m1_2x_reg(pk >> 12);
+            const float w4 = d_e2m1_2x_reg(pk >> 16);
+            const float w5 = d_e2m1_2x_reg(pk >> 20);
+            const float w6 = d_e2m1_2x_reg(pk >> 24);
+            const float w7 = d_e2m1_2x_reg(pk >> 28);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= M) break;
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + x_off + q);
+                const float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
+                const float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
+                const float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
+                const float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
+                float s = bsum[m];
+                s = fmaf(w0, x0.x, fmaf(w1, x0.y, s));
+                s = fmaf(w2, x1.x, fmaf(w3, x1.y, s));
+                s = fmaf(w4, x2.x, fmaf(w5, x2.y, s));
+                s = fmaf(w6, x3.x, fmaf(w7, x3.y, s));
+                bsum[m] = s;
+            }
+        }
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m >= M) break;
-            const uint4* xp = reinterpret_cast<const uint4*>(A + (int64_t)m * K) + x_off;
-            acc[m] += dot32_mxfp4_bf16(wv, sc_half, xp);
+            acc[m] = fmaf(bsum[m], sc_half, acc[m]);
         }
     }
     #pragma unroll
@@ -5967,12 +6015,14 @@ void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
     if (!A || !W_packed || !W_scale || !C || M <= 0 || N <= 0 || (K & 31) != 0) return;
     if (M == 1) {
         k_mxfp4_head_gemv_m1_4r<<<(N + 15) / 16, 128, 0, stream>>>(A, W_packed, W_scale, C, N, K);
+    } else if (M <= 4) {
+        k_mxfp4_head_gemv_vec<4, 6><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
     } else if (M <= 8) {
-        k_mxfp4_head_gemv_vec<8><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+        k_mxfp4_head_gemv_vec<8, 4><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
     } else {
         for (int m0 = 0; m0 < M; m0 += 16) {
             const int mc = (M - m0 < 16) ? (M - m0) : 16;
-            k_mxfp4_head_gemv_vec<16><<<(N + 3) / 4, 128, 0, stream>>>(
+            k_mxfp4_head_gemv_vec<16, 2><<<(N + 3) / 4, 128, 0, stream>>>(
                 A + (int64_t)m0 * K, W_packed, W_scale, C + (int64_t)m0 * N, mc, N, K);
         }
     }

@@ -86,7 +86,7 @@ export function speculationView(m, now = Date.now() / 1000) {
   let kind = null, draftTokS = 0, acceptTokS = 0, draftMs = 0, verifyMs = 0, avgLen = 0, steps = 0;
   const since = running && live.elapsed_s != null ? now - live.elapsed_s - 1 : null;
   if (running) {
-    if (live.spec_drafted != null && (+live.spec_drafted > 0 || live.spec_kind === "mtp" || live.spec_kind === "lookup")) {
+    if (live.spec_drafted != null && (+live.spec_drafted > 0 || live.spec_kind === "mtp" || live.spec_kind === "dflash2" || live.spec_kind === "lookup")) {
       offered = +live.spec_drafted || 0;
       acc = +live.spec_accepted || 0;
       kind = live.spec_kind && live.spec_kind !== "off" ? live.spec_kind : null;

@@ -1826,7 +1826,7 @@ inline int run_openai_http_server(NcEngine& eng,
             double agg_draft_tps = 0.0, agg_accept_tps = 0.0;
             double sum_draft_ms = 0.0, sum_verify_ms = 0.0;
             int n_draft_ms = 0, n_verify_ms = 0;
-            bool any_mtp = false, any_lookup = false;
+            bool any_df2 = false, any_mtp = false, any_lookup = false;
             double sum_slot_tps = 0.0;
 
             for (int i = 0; i < S; ++i) {
@@ -1853,7 +1853,8 @@ inline int run_openai_http_server(NcEngine& eng,
                         agg_drafted += as.slot_drafted;
                         agg_accepted += as.slot_accepted;
                         agg_steps += as.slot_spec_steps;
-                        if (as.slot_spec_kind == "mtp") any_mtp = true;
+                        if (as.slot_spec_kind == "dflash2") any_df2 = true;
+                        else if (as.slot_spec_kind == "mtp") any_mtp = true;
                         else if (as.slot_spec_kind == "lookup") any_lookup = true;
                         if (as.slot_draft_tps_ema > 0.0) agg_draft_tps += as.slot_draft_tps_ema;
                         if (as.slot_accept_tps_ema > 0.0) agg_accept_tps += as.slot_accept_tps_ema;
@@ -1938,7 +1939,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             const double display_tok_s = (wrt_cnt > 0) ? ((last_tok_s > 0.0) ? last_tok_s : sum_slot_tps) : 0.0;
-            const std::string agg_spec_kind = any_mtp ? "mtp" : (any_lookup ? "lookup" : "off");
+            const std::string agg_spec_kind = any_df2 ? "dflash2" : (any_mtp ? "mtp" : (any_lookup ? "lookup" : "off"));
             const double agg_avg_len = agg_steps > 0 ? (1.0 + (double)agg_accepted / (double)agg_steps) : 0.0;
             const double agg_draft_ms = n_draft_ms > 0 ? (sum_draft_ms / (double)n_draft_ms) : 0.0;
             const double agg_verify_ms = n_verify_ms > 0 ? (sum_verify_ms / (double)n_verify_ms) : 0.0;
@@ -2594,7 +2595,8 @@ inline int run_openai_http_server(NcEngine& eng,
                         const auto t_step = std::chrono::steady_clock::now();
                         const double s_ms = std::chrono::duration<double, std::milli>(t_step - ts0).count();
                         if (sinfo.used_spec && sinfo.drafted > 0) {
-                            record_slot_spec(s, sinfo.from_lookup ? "lookup" : "mtp",
+                            const char* sk = sinfo.from_lookup ? "lookup" : (sinfo.from_dflash2 ? "dflash2" : "mtp");
+                            record_slot_spec(s, sk,
                                              !sinfo.from_lookup,
                                              sinfo.drafted, sinfo.accepted, sinfo.draft_ms, sinfo.verify_ms);
                         }
@@ -2630,7 +2632,7 @@ inline int run_openai_http_server(NcEngine& eng,
                             const double b_ms = std::chrono::duration<double, std::milli>(t_step - tb0).count();
                             for (size_t i = 0; i < batch_sids.size(); ++i) {
                                 if (i < bm_stats.size() && bm_stats[i].used_mtp) {
-                                    record_slot_spec(batch_sids[i], "mtp", true,
+                                    record_slot_spec(batch_sids[i], bm_stats[i].used_dflash2 ? "dflash2" : "mtp", true,
                                                      bm_stats[i].drafted, bm_stats[i].accepted,
                                                      bm_stats[i].draft_ms, bm_stats[i].verify_ms);
                                 }
@@ -2804,6 +2806,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"peer_direct\":" << opts.peer_direct_signal
                 << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
                 << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"dflash2\":" << (pl.dflash2_loaded ? "true" : "false")
+                << ",\"dflash2_depth\":" << pl.dflash2_depth
                 << ",\"spec_mode\":\"" << json_escape(opts.spec_mode) << "\""
                 << ",\"borrow\":" << (pl.borrow_enabled ? "true" : "false")
                 << ",\"max_ctx\":" << opts.max_ctx
@@ -2828,11 +2832,13 @@ inline int run_openai_http_server(NcEngine& eng,
             constexpr double GIB_B = 1024.0 * 1024.0 * 1024.0;
             const bool spec_can = (opts.spec_max_draft > 0 && opts.spec_mode != "none");
             const bool spec_sfx = spec_can && (opts.spec_mode == "auto" || opts.spec_mode == "suffix");
-            const bool spec_mtp = spec_can && pl.mtp_loaded && (opts.spec_mode == "auto" || opts.spec_mode == "mtp");
+            const bool spec_df2 = spec_can && pl.dflash2_loaded && (opts.spec_mode == "auto" || opts.spec_mode == "dflash2");
+            const bool spec_mtp = spec_can && pl.mtp_loaded && !spec_df2 && (opts.spec_mode == "auto" || opts.spec_mode == "mtp");
             std::string spec_json = "[";
-            if (spec_mtp) spec_json += "\"MTP\"";
+            if (spec_df2) spec_json += "\"DFlash2\"";
+            if (spec_mtp) { if (spec_json.size() > 1) spec_json += ","; spec_json += "\"MTP\""; }
             if (spec_sfx) {
-                if (spec_mtp) spec_json += ",";
+                if (spec_json.size() > 1) spec_json += ",";
                 spec_json += "\"Suffix\"";
             }
             spec_json += "]";
@@ -2844,7 +2850,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 const char* e = std::getenv("STRATA_NC_BATCH_MTP");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool batch_mtp_on = batch_mtp_cfg && pl.mtp_loaded;
+            static const bool batch_df2_cfg = []() {
+                const char* e = std::getenv("STRATA_NC_BATCH_DF2");
+                return (e == nullptr) || (std::atoi(e) != 0);
+            }();
+            const bool batch_mtp_on = (batch_mtp_cfg && pl.mtp_loaded) || (batch_df2_cfg && pl.dflash2_loaded);
             const double tot_draft_tps = (metrics.total_draft_ms > 0.5 && metrics.total_draft_off > 0)
                 ? (1000.0 * (double)metrics.total_draft_off / metrics.total_draft_ms) : 0.0;
             oss << "{\"time\":" << now_s
@@ -2862,6 +2872,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
                 << ",\"mtp_loaded\":" << (pl.mtp_loaded ? "true" : "false")
                 << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"dflash2_loaded\":" << (pl.dflash2_loaded ? "true" : "false")
+                << ",\"dflash2_depth\":" << pl.dflash2_depth
                 << ",\"batch_mtp\":" << (batch_mtp_on ? "true" : "false")
                 << ",\"speculation\":" << spec_json << "}"
                 << ",\"live\":{\"state\":\"" << metrics.live_state

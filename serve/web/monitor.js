@@ -90,14 +90,16 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
-  const showSpecCards = spec.state !== "off" && (!!eng.mtp_loaded || spec.draftTokS > 0 || spec.avgLen > 0);
+  const showSpecCards = spec.state !== "off" && (!!eng.mtp_loaded || !!eng.dflash2_loaded || spec.draftTokS > 0 || spec.avgLen > 0);
   const specLabel = spec.kind === "lookup" ? "Lookup"
+    : (spec.kind === "dflash2" && many && eng.batch_mtp) ? "DFlash2 · batch"
+    : spec.kind === "dflash2" ? "DFlash2"
     : (spec.kind === "mtp" && many && eng.batch_mtp) ? "MTP · batch"
     : spec.kind === "mtp" ? "MTP"
     : drafterName(spec.name);
   const msNote = spec.draftMs > 0 || spec.verifyMs > 0
     ? `${spec.draftMs > 0 ? `draft ${fmt(spec.draftMs, 1)}` : "lookup"} / verify ${fmt(spec.verifyMs, 1)} ms`
-    : (spec.kind === "lookup" ? "zero-VRAM suffix match" : "waiting for MTP drafts");
+    : (spec.kind === "lookup" ? "zero-VRAM suffix match" : eng.dflash2_loaded ? "waiting for DFlash2 drafts" : "waiting for MTP drafts");
   const stepNote = spec.acceptTokS > 0 ? `${fmt(spec.acceptTokS, 1)} accepted/s`
     : spec.steps > 0 ? `${fmt(spec.steps)} verify steps` : "per verify step";
   // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
@@ -187,7 +189,7 @@ function RightNow({m}) {
       <div class="bar" data-tone="info" role="progressbar" aria-valuenow=${Math.round(readPct)} aria-valuemin="0" aria-valuemax="100"
         aria-label="Prompt reading"><span style=${`width:${readPct}%`}></span></div>` : null}
     ${slots.length >= 1 ? html`<div class="slotrows" aria-label="Concurrent slots">
-      <div class="slotrows__head num"><span>Active slots${eng.mtp_loaded ? html` <span class=${`slotrows__badge${eng.batch_mtp ? " is-on" : ""}`}>${eng.batch_mtp ? "MTP batch on" : "MTP 1-slot"}</span>` : null}</span><span>${fmt(slots.length)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</span></div>
+      <div class="slotrows__head num"><span>Active slots${(eng.dflash2_loaded || eng.mtp_loaded) ? html` <span class=${`slotrows__badge${eng.batch_mtp ? " is-on" : ""}`}>${eng.dflash2_loaded ? (eng.batch_mtp ? "DFlash2 batch on" : "DFlash2 1-slot") : (eng.batch_mtp ? "MTP batch on" : "MTP 1-slot")}</span>` : null}</span><span>${fmt(slots.length)}${eng.total_slots > 0 ? ` / ${fmt(eng.total_slots)}` : ""}</span></div>
       ${slots.map((sl) => {
         const isR = sl.state === "reading";
         const sp = isR
@@ -199,7 +201,7 @@ function RightNow({m}) {
         let specLine = null;
         if (!isR && sl.spec_drafted > 0) {
           const pausedLookup = slots.length > 1 && sl.spec_kind === "lookup";
-          const kindLbl = sl.spec_kind === "mtp" ? "MTP" : sl.spec_kind === "lookup" ? (pausedLookup ? "Lookup (paused)" : "Lookup") : "Spec";
+          const kindLbl = sl.spec_kind === "dflash2" ? "DFlash2" : sl.spec_kind === "mtp" ? "MTP" : sl.spec_kind === "lookup" ? (pausedLookup ? "Lookup (paused)" : "Lookup") : "Spec";
           const sPct = sl.spec_pct != null ? Math.round(sl.spec_pct) : Math.round((100 * (sl.spec_accepted || 0)) / sl.spec_drafted);
           const parts = [`${kindLbl} ${sPct}% (${fmt(sl.spec_accepted || 0)}/${fmt(sl.spec_drafted)})`];
           if (sl.spec_draft_tok_s > 0) parts.push(`draft ${fmt(sl.spec_draft_tok_s)} tok/s`);
@@ -208,8 +210,8 @@ function RightNow({m}) {
             parts.push(`${sl.spec_draft_ms > 0 ? fmt(sl.spec_draft_ms, 1) : "0"}/${fmt(sl.spec_verify_ms, 1)} ms`);
           }
           specLine = html`<div class="slotrow__spec">${parts.join(" · ")}</div>`;
-        } else if (!isR && eng.mtp_loaded && slots.length > 1) {
-          specLine = html`<div class="slotrow__spec is-muted">${eng.batch_mtp ? "Plain decode (prefill borrow / pending)" : "Plain decode (batch MTP off)"}</div>`;
+        } else if (!isR && (eng.dflash2_loaded || eng.mtp_loaded) && slots.length > 1) {
+          specLine = html`<div class="slotrow__spec is-muted">${eng.batch_mtp ? "Plain decode (prefill borrow / pending)" : eng.dflash2_loaded ? "Plain decode (batch DFlash2 off)" : "Plain decode (batch MTP off)"}</div>`;
         }
         return html`<div class="slotrow num" key=${sl.id}>
           <div class="slotrow__head">
@@ -736,7 +738,7 @@ function Requests({m}) {
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
         const sOff = +r.drafts_offered || 0, sAcc = +r.drafts_accepted || 0;
         const sTip = sOff > 0 ? [
-          r.spec_kind === "mtp" ? "MTP" : r.spec_kind === "lookup" ? "Lookup" : "Spec",
+          r.spec_kind === "dflash2" ? "DFlash2" : r.spec_kind === "mtp" ? "MTP" : r.spec_kind === "lookup" ? "Lookup" : "Spec",
           `${sAcc} / ${sOff} accepted`,
           r.draft_tok_s > 0 ? `draft ${fmt(r.draft_tok_s)} tok/s` : "",
           r.spec_avg_len > 0 ? `${fmt(r.spec_avg_len, 2)} tok/step` : "",

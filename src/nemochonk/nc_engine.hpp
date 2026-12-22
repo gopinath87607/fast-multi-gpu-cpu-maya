@@ -42,13 +42,19 @@ struct NcEngineOpts {
     int  head_fp8 = -1;                 // LM head output.weight FP8_B32 (-1=auto/follow dense_fp8, 0=BF16, 1=FP8_B32)
     bool borrow = true;                 // borrow expert-pool tail slots for T>1 prefill workspace (keeps T=1 scratch tiny)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
+    bool load_dflash2 = false;          // load TensorFold DFlash2 block-diffusion drafter
+    std::string dflash2_dir;            // directory containing DFlash2 config.json + model.safetensors
+    int dflash2_depth = 5;              // 1..15 draft tokens per DFlash2 round
+    int dflash2_fp8 = -1;               // -1=auto(follow dense_fp8), 0=BF16, 1=FP8_B32
+    int dflash2_l4_ctx = 32768;         // full-attention layer 4 KV cap (sink + recent ring)
+    int dflash2_cb_q4 = -1;             // -1=auto(1 when fp8), 0=BF16, 1=MXFP4_B32 codebooks
     std::string ablate_file;            // refusal-direction GGUF projected out of every layer's residual writes
     bool        ablate_default = true;  // on: every request projects it; off: only ablate=1
     int         ablate_layer = -1;      // which direction.N of the file (default: its only one)
     double      ablate_scale = 0.0;     // projection strength (default: file's maya.ablate.scale, else 1)
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
-    std::string spec_mode = "auto";     // "auto" (suffix + mtp), "suffix", "mtp", "none"
+    std::string spec_mode = "auto";     // "auto" (suffix + dflash2/mtp), "dflash2", "suffix", "mtp", "none"
     int spec_max_draft = 5;             // 1..15 max draft tokens for general spec
     int lookup_max_t = 12;              // 1..16 max verification window for Suffix Lookup (PR #4040 TensorCore verify)
     bool enable_vision = true;          // load multimodal vision encoder if checkpoint contains vision weights
@@ -106,6 +112,10 @@ struct NcPlacementSummary {
     int total_peer_experts = 0;
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
+    bool dflash2_loaded = false;
+    int dflash2_depth = 0;
+    int dflash2_l4_ctx = 0;
+    double dflash2_vram_gib = 0.0;
     bool vision_loaded = false;
     int vision_device = -1;
     double vision_ram_gib = 0.0;
@@ -129,6 +139,7 @@ struct NcBatchStepItem {
 
 struct NcBatchMtpSlotStat {
     bool used_mtp = false;
+    bool used_dflash2 = false;
     int drafted = 0;
     int accepted = 0;
     double draft_ms = 0.0;   // shared batch draft latency (ms)
@@ -201,16 +212,23 @@ public:
                    std::mt19937_64& rng, std::vector<int>& out_draft_ids,
                    std::vector<NcProbDist>& out_draft_dists, std::string& err);
 
+    // Draft up to `depth` tokens via DFlash2 block-diffusion drafter (does not mutate KV until verify commits).
+    bool dflash2_ready() const;
+    bool draft_dflash2(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
+                       std::mt19937_64& rng, std::vector<int>& out_draft_ids,
+                       std::vector<NcProbDist>& out_draft_dists, std::string& err);
+
     // Roll back `sl.mtp_pos` after draft_mtp() when caller discards the MTP drafts (e.g. Suffix Lookup upgrade)
     // so sl.mtp_pos stays contiguous at sl.pos - 1 instead of poisoning this slot and later KV-prefix turns.
     void rollback_mtp_draft(int n);
 
-    // Verify `draft_ids` (from Suffix Lookup OR MTP) against trunk in ONE batched pass (Vlen = 1 + D <= perm_T),
-    // performing 100% lossless greedy or Leviathan stochastic verification and exact GDP/DSA/KV/MTP rollback.
+    // Verify `draft_ids` (from Suffix Lookup, DFlash2, OR MTP) against trunk in ONE batched pass (Vlen = 1 + D <= perm_T),
+    // performing 100% lossless greedy or Leviathan stochastic verification and exact GDP/DSA/KV/MTP/DFlash2 rollback.
     bool verify_drafts(int last_token, const std::vector<int>& draft_ids,
                        const std::vector<NcProbDist>* draft_dists,
                        float temp, float top_p, float min_p, int top_k,
-                       std::mt19937_64& rng, int& out_accepted, int& out_bonus_tok, std::string& err);
+                       std::mt19937_64& rng, int& out_accepted, int& out_bonus_tok, std::string& err,
+                       bool from_dflash2 = false);
 
     // Backward-compatible greedy MTP helper (wraps draft_mtp + verify_drafts at temp=0).
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);

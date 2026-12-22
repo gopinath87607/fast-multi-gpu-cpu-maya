@@ -4,6 +4,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_http_server.hpp"
 #include "nc_engine.hpp"
+#include "nc_dflash2.hpp"
 #include "nc_kernels.cuh"
 #include "nc_sampler.hpp"
 #include "nc_spec.hpp"
@@ -3723,6 +3724,14 @@ int main(int argc, char** argv) {
         ok &= test_vision_preprocess_and_kv_hashes();
         ok &= test_flash422_and_lookup16_kernels();
         ok &= test_opt_kernels_and_cost_split();
+        {
+            std::string df2_err;
+            bool df2_ok = strata::nemochonk::NcDflash2Drafter::self_test_cpu(df2_err);
+            std::printf("[nc_unit_test] DFlash2 CPU self-test: %s%s%s\n",
+                        df2_ok ? "PASS" : "FAIL",
+                        df2_err.empty() ? "" : " - ", df2_err.c_str());
+            ok &= df2_ok;
+        }
     }
     ok &= test_batched_gdp_paged_parity();
     ok &= test_paged_dsa_and_mixed_batch_parity();
