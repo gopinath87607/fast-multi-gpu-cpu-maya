@@ -1,5 +1,29 @@
 # 1M prefill regression: cause and fix
 
+## 2026-12-22 update: the persisted expert profile poisoned placement
+
+The engine writes every run's learned routing counts back into the `--expert-profile` file.
+After repeated runs, `data/expert-profile-1214-2.9bpw-workload.bin` had grown from the committed
+19.2M-count workload seed to 79.5M counts.  That changed which experts occupy the static VRAM
+slots and, measured with the same pinned experts and same ~25 GB Engram reads:
+
+| profile | 150K diverse prefill (cold Engram cache) | tok/s |
+| --- | --- | --- |
+| committed workload seed (19.2M) | 157.4 s | 953 |
+| mutated live profile (79.5M) | 256.6–308.8 s | 486–615 |
+
+**Fix:** restore `data/expert-profile-1214-2.9bpw-workload.bin` to the committed seed and pass
+`--profile-readonly` in the 1M configs so live runs cannot overwrite it.  Keep a seed copy before
+any deliberate profile-refresh experiment.
+
+Also fixed in `tools/ds4/start-ds4-1m-fast.sh`: a stale `pin_experts.log` containing `all locked`
+from a previous launch could satisfy the wait before the new pin had locked the pages.  The log is
+now truncated before launching the pin and the script waits until `Mlocked` is back above 150M kB.
+
+Tested and rejected for prefill: `MAYA_DS4_EG_RANDOM=1` (295 s) and
+`DS4_ENGRAM_PREFETCH=1` with fixed chunk lookahead on multiple GPUs (343 s; the prefetcher
+serializes the two Engram tables/layers).  Leave both off.
+
 ## Cause
 
 The active 1M config (`maya-ds4-1214-1m.json`) was tuned for decode: expert weights are

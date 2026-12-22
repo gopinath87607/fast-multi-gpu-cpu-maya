@@ -27,7 +27,8 @@
     "--ablate-default",
     "off",
     "--dspark-conf",
-    "0.60"
+    "0.60",
+    "--profile-readonly"
   ],
   "cwd": "/home/gopi/strata-deepseek4",
   "tokenizer": "/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw/maya-ds4/tokenizer",
@@ -95,7 +96,8 @@
     "DS4_X3_FAT_ROWS": "64",
     "MAYA_DS4_LOAD_CHECKS": "0",
     "MAYA_DS4_RESTORE_TAIL": "0",
-    "DS4_RECENT_FIT": "2"
+    "DS4_RECENT_FIT": "2",
+    "DS4_ENGRAM_THREADS": "64"
   },
   "sampling": {
     "temperature": 1.0,
@@ -178,7 +180,8 @@
         "DS4_X3_FAT_ROWS": "64",
         "MAYA_DS4_LOAD_CHECKS": "0",
         "MAYA_DS4_RESTORE_TAIL": "0",
-        "DS4_RECENT_FIT": "2"
+        "DS4_RECENT_FIT": "2",
+        "DS4_ENGRAM_THREADS": "64"
       },
       "images": true,
       "reserve_mib": 350,
