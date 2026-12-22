@@ -20,9 +20,30 @@ Also fixed in `tools/ds4/start-ds4-1m-fast.sh`: a stale `pin_experts.log` contai
 from a previous launch could satisfy the wait before the new pin had locked the pages.  The log is
 now truncated before launching the pin and the script waits until `Mlocked` is back above 150M kB.
 
-Tested and rejected for prefill: `MAYA_DS4_EG_RANDOM=1` (295 s) and
-`DS4_ENGRAM_PREFETCH=1` with fixed chunk lookahead on multiple GPUs (343 s; the prefetcher
-serializes the two Engram tables/layers).  Leave both off.
+Tested and rejected for prefill: `MAYA_DS4_EG_RANDOM=1` (295 s),
+`DS4_ENGRAM_PREFETCH=1` with fixed chunk lookahead (serializes the tables) and deeper engine-side
+Engram read-ahead (variable/slower on the fluctuating NVMe).  Leave them off.
+
+### Engram scale-table pinning (GPU hiccups on cold 60K+ prompts)
+
+On a cold Engram table every lookup reads two 4 KB pages: the 256-byte weight row plus the
+8-byte FP8 scale row.  Keeping the two small scale tensors (**6.0 GB total**, from
+`maya-ds4/tensors.txt`) resident removes half of the random SSD reads and stops GPU0/GPU2 (the
+Engram layers 1 and 14) from stalling the other GPUs.
+
+- `tools/ds4/pin_scales.c` / `pin_scales`: maps, touches and `mlock`s the two `.engram.embed.scale`
+  ranges under `numactl --interleave=0,1`; stays alive like `pin_experts`.
+- `tools/ds4/start-ds4-1m-fast.sh` starts/checks both pin daemons and waits for `Mlocked` ≥ 205M kB.
+
+Measured 62,055-token cold prompt (stock engine, direct/ordered prefetch off):
+
+| setup | wall | disk read | GPU stalls |
+| --- | --- | --- | --- |
+| experts only | 131.2 s | 13.78 GB | GPU0/GPU2 stall on Engram chunks |
+| experts + scales pinned | **60.6 s (1,024 tok/s)** | **8.35 GB** | only first-chunk startup; all GPUs busy after |
+
+Note: the NVMe here shows large run-to-run random-read variance (fio 4K QD64/QD256 from ~8k to
+~65k IOPS); compare timings with the disk state in mind.
 
 ## Cause
 
