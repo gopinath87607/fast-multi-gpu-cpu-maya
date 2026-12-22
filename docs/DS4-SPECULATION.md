@@ -91,6 +91,33 @@ DFly2's weights either: DFly2 is a 3-MoE-layer block-6 drafter that shares the t
 KV/indexer selections at layers 28/32/36 and uses a correction head, not DFlash2's drafter layout.
 The DeepSeek path to >DSpark is DFly2 integration, not DFlash2.
 
+## Trying DFly2 + MoE offload: blocker on this host (2026-12-22)
+
+`llmx` 0.3.0 does have both pieces: `--drafter FILE` (DFly2) and MoE offload
+(`--cpu-moe`, `--n-cpu-moe N`, `--expert-cache SIZE`, host/disk expert tiers;
+verified in the 0.3.0 binary and docs). The blocker is the **target**, not the flag:
+
+- The DFly2 card requires the target's own GGUF: `mxxm-t/DeepSeek-V4.1-Flash-1214-GGUF` main
+  files are **403.15 GB** (10 shards; experts 268.95 GiB, Engram 97.28 GiB from the 1017/1214
+  design figures), plus DFly2 **8.10 GB** (+ optional mmproj 1.94 GB) = **~413 GB**.
+  `/mnt/nvme` has 27 GB free; `/` HDD has 423 GB free. It only fits by filling the HDD to ~98%
+  and downloading ~4 h at the measured ~30 MB/s.
+- `--cpu-moe` requires the host to hold the experts; **268.95 GiB experts > 247 GiB total RAM**.
+  Even splitting with the 40 GB of VRAM, experts + non-Engram weights + 8 GB drafter + KV exceed
+  the host+VRAM budget; Engram can use `--lookup-storage file`, but the remaining total does not
+  fit cleanly. Disk-backed expert tiers could page them, but target and drafter would sit on a
+  SATA HDD.
+- `llmx` itself says DFly2 currently "is not yet faster than decoding without it, and its speed
+  work is open"; the 4.12/3.88 acceptance and 3.14x speedup are from vLLM/H20 tests, and vLLM
+  DFly2 support is still in progress.
+- Our DS4 engine has no DFly2 path; porting DFly2 (3 MoE layers paired at target layers
+  28/32/36, sparse KV/indexer sharing, block-6 correction head, GGUF loader) is the only way to
+  test DFly2 against our EXL3 2.9bpw target with page-cache MoE offload, and is a major project.
+
+Tried/verified here: downloaded and inspected `llmx 0.3.0` (flags confirmed above); did not
+download the 403 GB target because it cannot fit RAM/VRAM and would fill the HDD for a runner
+whose DFly2 speed path is explicitly unfinished.
+
 ## Implementation attempts (this tree, opt-in, all default off)
 
 These were implemented and A/B'd after the research pass; the active config keeps DSpark + prompt
