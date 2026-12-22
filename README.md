@@ -229,10 +229,23 @@ tools/ds4/start-ds4-1m-fast.sh
     **24.91 tok/s** decode at 450K context (vs 903 tok/s / 12.66 tok/s with page-cache experts).
   - Short decode (512 tokens, code/ocean): **19.97 / 17.75 tok/s**, mean **18.86 tok/s**,
     expert-cache hit 75.2%, CPU-lane share 24.9%.
-  - GPU checks: a full cold 60K dmon capture showed only the first startup sample idle, then all
-    four GPUs at 100% for the rest of prefill; 450K tail capture had zero idle samples.  (60K cold
-    run 55.2 s vs 131 s before scale pinning; 450K decode 24.91 tok/s vs 12.66 tok/s.)
-- Details and the page-cache comparison: [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md).
+  - GPU checks: the earlier agentic 60K capture had all four GPUs at 100% after startup, but fresh
+    random **repo-code** prompts still show intermittent cold-Engram stalls on GPU0/GPU2 (see below).
+- **Repo code-context sweep** (random source chunks from this repo, fresh prompts, 256 decode tokens):
+
+  | Context | Prompt tokens | Prefill | Decode | Disk read |
+  |---|---:|---:|---:|---:|
+  | 3K | 3,003 | 16.18 s = **185.6 tok/s** | 14.66 s = **17.46 tok/s** | 0.37 GB |
+  | 10K | 10,001 | 22.13 s = **451.9 tok/s** | 14.35 s = **17.84 tok/s** | 0.98 GB |
+  | 60K | 59,646 | 82.68 s = **721.4 tok/s** | 13.98 s = **18.31 tok/s** | 5.51 GB |
+  | 100K | 99,970 | 137.85 s = **725.2 tok/s** | 14.85 s = **17.24 tok/s** | 7.49 GB |
+  | 400K | 399,862 | 345.61 s = **1,157.0 tok/s** | 13.26 s = **19.31 tok/s** | 23.63 GB |
+
+  - The 60K/100K averages are dragged down by intermittent ~10–20 s slow chunks (cold Engram row
+    reads): the 400K run had the same ~50 s penalty but amortized it over 4× tokens. A monitored
+    fresh 100K run confirmed this with `nvidia-smi dmon`: GPU0/GPU2 were idle in ~20% of samples
+    vs ~3–4% for GPU1/GPU3 during prefill. Engine `VmSwap` stayed **0 kB** throughout.
+- Details, benchmark logs, and the page-cache comparison: [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md).
 
 ### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)
 

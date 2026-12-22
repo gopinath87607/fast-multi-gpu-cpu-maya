@@ -81,6 +81,29 @@ pin intact.  RAM-pin load is cold (~200 GB anonymous copy, ~430 s from this NVMe
 launcher drops file page cache first so load uses **0 kB swap** (verified `SwapFree` delta 0).  The
 450K run had only ~3.7 MB of system swap-out from desktop apps; engine `VmSwap` stayed 0 kB.
 
+### Repo code-context sweep and remaining cold-Engram stalls
+
+Random source chunks from this repo (fresh prompts, 256 decode tokens, engine `VmSwap` 0 kB):
+
+| Context | Prompt tokens | Prefill | Decode | Disk read |
+|---|---:|---:|---:|---:|
+| 3K | 3,003 | 16.18 s = 185.6 tok/s | 14.66 s = 17.46 tok/s | 0.37 GB |
+| 10K | 10,001 | 22.13 s = 451.9 tok/s | 14.35 s = 17.84 tok/s | 0.98 GB |
+| 60K | 59,646 | 82.68 s = 721.4 tok/s | 13.98 s = 18.31 tok/s | 5.51 GB |
+| 100K | 99,970 | 137.85 s = 725.2 tok/s | 14.85 s = 17.24 tok/s | 7.49 GB |
+| 400K | 399,862 | 345.61 s = 1,157.0 tok/s | 13.26 s = 19.31 tok/s | 23.63 GB |
+
+Per-chunk progress logs show the 60K/100K averages are dominated by intermittent ~10–20 s slow
+chunks: 60K took ~56 s for its first 22K tokens then ~27 s for the remaining 37K (1,380 tok/s);
+100K had 11–20 s chunks around 33K–83K, then 4–5 s chunks; 400K had the same ~50 s slow-chunk
+penalty (66K–108K + one 14 s chunk at 383K) but amortized over 4× more tokens. A monitored fresh
+100K prompt (99,981 tokens, 4.81 GB disk) ran 92.39 s = **1,082.2 tok/s** with slow chunks of
+11/8/11 s, and `nvidia-smi dmon` showed **GPU0/GPU2 idle in 21/19 of 95 samples** (~20%) versus
+4/3 for GPU1/GPU3: still cold Engram row I/O blocking the Engram GPUs. The scale pin + RAM-pin
+cut the peak penalty by more than half (60K cold 131 s → 55–83 s; 450K 498 s → 385 s), but
+first-touch Engram rows remain the next bottleneck; increasing the row cache alone does not
+avoid first reads on fresh prompts.
+
 ## Cause
 
 The active 1M config (`maya-ds4-1214-1m.json`) was tuned for decode: expert weights are
