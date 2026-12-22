@@ -40,7 +40,7 @@
   ],
   "env": {
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-    "DS4_ENGRAM_CACHE_MB": "1536",
+    "DS4_ENGRAM_CACHE_MB": "8192",
     "MAYA_DS4_DRAFT_VRAM": "32",
     "DS4_RING_MB": "320,384,384,320",
     "DS4_FLOW_COPY_DMA": "1",
@@ -123,7 +123,7 @@
       ],
       "env": {
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "DS4_ENGRAM_CACHE_MB": "1536",
+        "DS4_ENGRAM_CACHE_MB": "8192",
         "MAYA_DS4_DRAFT_VRAM": "32",
         "DS4_RING_MB": "320,384,384,320",
         "DS4_FLOW_COPY_DMA": "1",

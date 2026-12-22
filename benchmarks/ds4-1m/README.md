@@ -11,6 +11,9 @@ Engine: `build-check/maya-ds4` (Project Maya v1.2.16 + local DS4 work), 28 CPU-l
 - `--max-context 1048576 --reserve-mib 350 --mmap-experts on --cpu-threads 38` (28 lane threads)
 - `MAYA_DS4_RESTORE_TAIL=0` (drops only the 512-row tail restore point; system/turn marks kept)
 - `DS4_RECENT_FIT=2` (enables the dynamic recent-slot half of the expert cache; 28/layer)
+- `DS4_ENGRAM_CACHE_MB=8192` (8 GB Engram row cache; large prefill-agentic baselines thrash at 1.5 GB)
+- target expert files (199 GB) pinned in RAM with `tools/ds4/pin_experts` under
+  `numactl --interleave=0,1`; launch via `tools/ds4/start-ds4-1m-fast.sh`
 - `--expert-profile data/expert-profile-1214-2.9bpw-workload.bin` (blended workload profile;
   historical backup `data/expert-profile-1214-2.9bpw-historical.bin`)
 - default cache swap policy (1.25 / 1.0 / 0.90), DSpark on GPU0 with `DRAFT_VRAM=32`, 4 GPUs,

@@ -1,0 +1,12 @@
+=== pinned + 8GB Engram: 150K diverse prefill
+ds4: Engram rows read on 64 threads, issued with the tokens, collected before their layer; row cache 8192 MB (32537631 rows)
+maya ds4 serve: prompt read: 150004 tokens in 145.4 s; VRAM free CUDA0 0.6 of 11.6, CUDA1 0.6 of 7.5, CUDA2 0.7 of 7.5, CUDA3 0.6 of 11.6 GB before, 0.6, 0.6, 0.6, 0.6 after
+maya ds4 serve: prompt 150004 tokens = 0 reused + 150004 read in 145445 ms (1031.3 tok/s), 1 generated in 94 ms (10.60 tok/s); CPU lane 0.0% of the experts
+=== pin
+pin: 41/41 model-00041-of-00041.safetensors 5.82 GB locked (sum 179533948)
+pin: all locked, sleeping
+=== decode samples (pinned+8GB)
+sample1: code 18.69 ocean 18.13 mean 18.41
+sample2: code 20.13 ocean 17.55 mean 18.84
+=== NUMA balance during run
+node0 used 113.4GB, node1 115.4GB; Mlocked 101.5/101.5GB
