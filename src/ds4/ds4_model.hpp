@@ -260,6 +260,8 @@ public:
     int verify_max() const;
     /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
     bool has_drafter() const;
+    /// A drafter is ready to draft at the current pos: DSpark's blocks loaded, or DFly2's target context captured
+    bool draft_ready() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax
     bool drafts_sampled() const;
     /// DFly2 target-context capture (--drafter dfly2; M1): ready() when the pack's dfly2.* config validated and the
@@ -267,6 +269,8 @@ public:
     /// before the next position); dump() writes that context in the M1 binary format (docs/M1-IMPLEMENTATION.md) to
     /// `path` - DS4_DFLY2_DUMP=<path> writes it at each capture too
     bool dfly2_ready() const;
+    /// The loaded pack runs with the DFly2 drafter stages (--drafter dfly2)
+    bool dfly2_enabled() const;
     bool dfly2_dump(const std::string& path, std::string& err);
     /// DFly2 M3 probe: run one DFly2 block (fusion + 3 stages + output norm) on the captured target context at A = pos()
     /// with `anchor_token`, writing the raw-array + meta.json trace to `dir` for tools/ds4/dfly2_ref.py comparison.

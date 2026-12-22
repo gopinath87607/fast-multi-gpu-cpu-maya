@@ -1,0 +1,3 @@
+spec-eval: 1 prompts, 63 tokens after their first in 13 rounds (4.85 a round), 50 of 63 drafts kept (79.4%); drafting 11.55 ms a round, verifying 366.92 ms a round; 21 s
+spec-eval per position (kept / reached): 1: 13/13 100% 2: 13/13 100% 3: 12/13 92% 4: 7/11 64% 5: 5/7 71%
+spec-eval by the drafter's confidence (kept / reached): 0.2-0.3 0/1 0% 0.3-0.4 1/2 50% 0.4-0.5 2/2 100% 0.5-0.6 6/9 67% 0.6-0.7 2/3 67% 0.7-0.8 12/12 100% 0.8-0.9 5/6 83% 0.9-1.0 22/22 100%

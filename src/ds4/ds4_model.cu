@@ -181,6 +181,61 @@ __global__ void dfly2_hc_pre_kernel(const float* __restrict__ h, const float* __
         out[(size_t) t * d + e] = a;
     }
 }
+// ---- --drafter dfly2 (M4): correction's causal block read.  One block a (row r, head h): absolute block row k = k0 + r;
+// logits over j=0..k are q[r,h].keys[j]*scale + rel_bias[h][k-j]; softmax with the per-head sink; gate =
+// tanh(gate_logits[r,h] + gate_bias[h][k]); out[r,h,:] += gate * sum_j p_j keys[j,:].  (keys are F32, as the reference
+// correction computes them; row0 is the start of the block's keys, k0 = the first row index in `out` (0 or 1).)
+__global__ void dfly2_corr_block_read_kernel(const float* __restrict__ q, const float* __restrict__ keys,
+                                             const float* __restrict__ gate_logits,
+                                             const float* __restrict__ gate_bias,
+                                             const float* __restrict__ rel_bias,
+                                             const float* __restrict__ sinks, int n, int H, int D, int S, int k0,
+                                             float scale, float* __restrict__ out) {
+    const int h = blockIdx.x, r = blockIdx.y;
+    if (h >= H || r >= n) return;
+    const int k = k0 + r;
+    const int tid = threadIdx.x;
+    __shared__ float lp[16], pr[16], red[256], gate_sh;
+    const float* qr = q + ((size_t) r * H + h) * D;
+    for (int j = 0; j <= k; ++j) {
+        const float* kj = keys + (size_t) j * D;
+        float partial = 0.0f;
+        for (int e = tid; e < D; e += blockDim.x) partial += qr[e] * kj[e];
+        red[tid] = partial;
+        __syncthreads();
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < (int) blockDim.x; ++i) sum += red[i];
+            lp[j] = sum * scale + rel_bias[(size_t) h * S + (k - j)];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float mx = sinks[h];
+        for (int j = 0; j <= k; ++j) mx = fmaxf(mx, lp[j]);
+        float den = expf(sinks[h] - mx);
+        for (int j = 0; j <= k; ++j) {
+            pr[j] = expf(lp[j] - mx);
+            den += pr[j];
+        }
+        const float inv = 1.0f / den;
+        for (int j = 0; j <= k; ++j) pr[j] *= inv;
+        gate_sh = tanhf(gate_logits[(size_t) r * H + h] + gate_bias[(size_t) h * S + k]);
+    }
+    __syncthreads();
+    float* orow = out + ((size_t) r * H + h) * D;
+    for (int e = tid; e < D; e += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j <= k; ++j) acc += pr[j] * keys[(size_t) j * D + e];
+        orow[e] += gate_sh * acc;
+    }
+}
+static void dfly2_corr_block_read(const float* q, const float* keys, const float* gate_logits, const float* gate_bias,
+                                  const float* rel_bias, const float* sinks, int n, int H, int D, int S, int k0,
+                                  float scale, float* out, cudaStream_t st) {
+    dfly2_corr_block_read_kernel<<<dim3(H, n), 256, 0, st>>>(q, keys, gate_logits, gate_bias, rel_bias, sinks, n, H, D,
+                                                             S, k0, scale, out);
+}
 
 size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
@@ -1553,6 +1608,7 @@ struct Model::Impl {
         x3::Mat eh_proj;                          // dfly2.fusion.eh_proj [D, 2D] Q8_0
         x3::Mat corr_q_a, corr_q_b, corr_kv;      // corr attention input projections (Q8_0)
         x3::Mat corr_oa, corr_ob;                 // corr grouped output a [G*o_lora, hd*(heads/G)], b [D, G*o_lora]
+        x3::Mat corr_oa_sl[8];                    // (M4) corr_oa's output rows per group (views for grouped_output)
         x3::Mat corr_ffn_gate, corr_ffn_up, corr_ffn_down;   // corr SwiGLU (Q8_0)
         x3::Mat corr_block_gate;                  // corr.block_gate BF16 [heads, 2D]
         float *fusion_enorm = nullptr, *fusion_hnorm = nullptr, *fusion_gate = nullptr;
@@ -1572,7 +1628,7 @@ struct Model::Impl {
     // arrays of one probe block (fusion + 3 stages + output norm).  Only live while dfly2_probe() runs; never part of
     // normal decode.
     struct Dfly2Probe {
-        bool on = false;
+        bool on = false, trace = false;
         int stage = 0, T = 0, dev = 0;
         int nwin[kDfStages] = {0, 0, 0}, npicks[kDfStages] = {0, 0, 0};
         int src_idx = -1, src_layer = -1;
@@ -1581,6 +1637,8 @@ struct Model::Impl {
         float* prev = nullptr;         // df_dev: [D] prev_hidden from the head device
         float* fuse = nullptr;         // df_dev: [2D] normalized [en; hn] into fusion.eh_proj
         float* fused = nullptr;        // df_dev: [D] fusion.eh_proj output
+        float* hid = nullptr;          // df_dev: [T*D] draft_hidden (output norm), consumed by M4's correction
+        double stage_ms[kDfStages] = {0, 0, 0};   // (probe timing: each stage's host+GPU time)
         std::vector<float> block_input, draft_hidden, prev_hidden, anchor_emb, mask_emb;
         std::vector<float> attn_out[kDfStages], ffn_out[kDfStages], collapsed[kDfStages], ctx_latent[kDfStages];
         std::vector<int> moe_picks[kDfStages], picks[kDfStages], ctx_index[kDfStages];
@@ -1600,8 +1658,10 @@ struct Model::Impl {
     // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
     // round the scores differently)
     float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
-    // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
-    bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
+    // verify windows run: for a drafter's drafts (DSpark blocks or the DFly2 stages' greedy drafts), or for prompt
+    // lookup's (Options::lookup) without one.  (M4) DFly2 has n_mtp == 0, so its verify still needs d_ints/d_specq,
+    // h_idx and the target layers' ring/compressor backups (spec_bufs)
+    bool spec_bufs() const { return g.n_mtp > 0 || g.n_dfly2 > 0 || o.lookup; }
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
                                       // read it: Dev::ev_seed; the next window's taps wait for every one, wait_seed)
     float* d_confv = nullptr;         // on the head device
@@ -4505,7 +4565,7 @@ struct Model::Impl {
             g.n_dfly2 = g.df_stages;
             std::fprintf(stderr,
                          "ds4: DFly2: %d stages, block %d, target layers %d/%d/%d (weights + target context capture; "
-                         "M2: no drafts)\n",
+                         "M4: correction/head drafts)\n",
                          g.df_stages, g.df_block, g.df_targets[0], g.df_targets[1], g.df_targets[2]);
             if (!dfly2_validate(err)) return false;
         }
@@ -9121,6 +9181,25 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             !f32(d, "dfly2.corr.block_rel_bias.weight", dfw.corr_block_rel_bias, err, acct, (size_t) H * 16) ||
             !f32(d, "dfly2.corr.block_sinks.weight", dfw.corr_block_sinks, err, acct, (size_t) H))
             return false;
+        // (M4) correction's grouped output a: row views [o_lora, hd*(heads/groups)] per group, from the whole
+        // [groups*o_lora, ...] matrix (GGUF Q8_0, or a requantized/GGUF dense matrix: v.ld is its row stride in
+        // bytes; BF16's in values)
+        {
+            const int G = g.o_groups, OL = g.o_lora;
+            if (G < 1 || G > 8 || dfw.corr_oa.fmt == 0 || dfw.corr_oa.n != G * OL ||
+                dfw.corr_oa.k != g.heads * g.hd / std::max(1, G)) {
+                err = "DFly2: corr.attn_output_a is not a GGUF dense matrix splittable into " + std::to_string(G) +
+                      " groups";
+                return false;
+            }
+            for (int gi = 0; gi < G; ++gi) {
+                x3::Mat& v = dfw.corr_oa_sl[gi];
+                v = dfw.corr_oa;
+                v.n = OL;
+                const size_t ld = (size_t) v.ld;
+                v.raw = (const uint8_t*) v.raw + (size_t) gi * (size_t) OL * ld * (v.fmt == gg::kFmtBF16 ? 2 : 1);
+            }
+        }
         dfw.dev = di;
         return true;
     }
@@ -12194,7 +12273,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             s << "ds4: DFly2: " << g.df_stages << " stages + fusion/correction on CUDA"
               << devs[(size_t) df_dev].id << " (dense " << (dfw.stage_dense_bytes + dfw.global_bytes) / 1e6
               << " MB, " << dv << " of " << dn << " experts in VRAM), target layers " << g.df_targets[0] << "/"
-              << g.df_targets[1] << "/" << g.df_targets[2] << " capture " << g.df_block << "-row context (M2: no drafts)\n";
+              << g.df_targets[1] << "/" << g.df_targets[2] << " capture " << g.df_block << "-row context (M4: "
+              << "correction/head drafts)\n";
         }
         return s.str();
     }
@@ -22217,6 +22297,19 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (part_link())
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
+        if (g.dfly2) {   // (--drafter dfly2, M4) the DFly2 block + correction + target head; greedy drafts (q points)
+            drafts_q = false;
+            const double dt0 = now_ms();
+            const bool ok = draft_dfly2(y, out, conf, err, max_n, min_n);
+            if (!ok) drafts_q = false;
+            if (max_drafts > 0 && (int) out.size() > max_drafts) {
+                out.resize((size_t) max_drafts);
+                conf.resize((size_t) max_drafts);
+            }
+            st.draft_ms += now_ms() - dt0;
+            ++st.drafts_rounds;
+            return ok;
+        }
         const double t0 = now_ms();
         // (with penalties the drafts are the drafter's argmax: its own draws know no history - verify() is as exact.
         //  And in a round its caller weighs against a proposal of its own, min_n > 0 - the prompt lookup's, taken
@@ -22955,11 +23048,318 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         return dfly2_dump(p, err);
     }
 
+    // ---- --drafter dfly2 (M3/M4): the shared block forward.  Assembles the target context (rings/picks/prev_hidden),
+    // runs fusion + the 3 stages + output norm on df_dev and leaves draft_hidden in dfp.hid.  With trace=true it also
+    // fills the M3 probe trace arrays (the layer()/attn_core hooks key on dfp.trace); without, it only runs the block.
+    // The caller owns restoration of stats/prof/heat/ablation and calls dfly2_release() on every exit.
+    void dfly2_release() {
+        const int di = ((size_t) dfp.dev < devs.size()) ? dfp.dev : df_dev;
+        cudaSetDevice(devs[(size_t) di].id);
+        if (dfp.rings) cudaFree(dfp.rings);
+        if (dfp.picks_dev) cudaFree(dfp.picks_dev);
+        if (dfp.prev) cudaFree(dfp.prev);
+        if (dfp.fuse) cudaFree(dfp.fuse);
+        if (dfp.fused) cudaFree(dfp.fused);
+        if (dfp.hid) cudaFree(dfp.hid);
+        dfp.rings = nullptr;
+        dfp.picks_dev = nullptr;
+        dfp.prev = nullptr;
+        dfp.fuse = nullptr;
+        dfp.fused = nullptr;
+        dfp.hid = nullptr;
+        dfp.on = false;
+        dfp.trace = false;
+    }
+    bool dfly2_prepare_block(int anchor_token, int64_t A, bool trace, std::string& err) {
+        if (!g.dfly2) {
+            err = "DFly2 needs --drafter dfly2";
+            return false;
+        }
+        if (dfp.on) {
+            err = "DFly2: a block is already running";
+            return false;
+        }
+        const int T = g.df_block, D = g.dim, HD = g.hd, H = g.hc;
+        if (T != 6 || g.n_dfly2 != kDfStages) {
+            err = "DFly2: expected block 6 and 3 stages";
+            return false;
+        }
+        if (anchor_token < 0 || anchor_token >= g.vocab) {
+            err = "DFly2: anchor token " + std::to_string(anchor_token) + " is outside the vocabulary";
+            return false;
+        }
+        if (A < 0 || A + T > o.max_context) {
+            err = "DFly2: the block does not fit in the context";
+            return false;
+        }
+        int src_idx = -1, src_layer = -1;
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            const int t = g.df_targets[(size_t) st_];
+            if (t < 0 || (size_t) t >= L.size() || L[(size_t) t].src < 0) {
+                err = "DFly2: target layer " + std::to_string(t) + " has no source";
+                return false;
+            }
+            if (st_ == 0) {
+                src_idx = L[(size_t) t].src;
+                src_layer = srcs[(size_t) src_idx].layer;
+            } else if (L[(size_t) t].src != src_idx) {
+                err = "DFly2: target layers do not share one source";
+                return false;
+            }
+        }
+        if (src_idx < 0 || (size_t) src_idx >= srcs.size() ||
+            srcs[(size_t) src_idx].ckv[(size_t) df_dev] == nullptr) {
+            err = "DFly2: no source-" + std::to_string(src_layer) + " ckv replica on the DFly2 device";
+            return false;
+        }
+        Dev& hd = devs[(size_t) head_dev];
+        if (hd.df_prev_hidden == nullptr) {
+            err = "DFly2: no captured prev_hidden on the head device";
+            return false;
+        }
+        Dev& d = devs[(size_t) df_dev];
+        const int ddev = d.id;
+        const size_t ring_b = (size_t) g.win * win_rb();
+        // the target devices and the head must have finished their last pass before the host reads their capture
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            const int t = g.df_targets[(size_t) st_];
+            Dev& td = devs[(size_t) L[(size_t) t].dev];
+            cudaSetDevice(td.id);
+            CK(cudaDeviceSynchronize());
+        }
+        cudaSetDevice(hd.id);
+        CK(cudaDeviceSynchronize());
+        cudaSetDevice(ddev);
+        dfp.dev = df_dev;
+        dfp.T = T;
+        CK(cudaMalloc(&dfp.rings, (size_t) kDfStages * ring_b));
+        CK(cudaMalloc(&dfp.picks_dev, (size_t) kDfStages * topk_stride() * 4));
+        CK(cudaMalloc(&dfp.prev, (size_t) D * 4));
+        CK(cudaMalloc(&dfp.fuse, (size_t) 2 * D * 4));
+        CK(cudaMalloc(&dfp.fused, (size_t) D * 4));
+        CK(cudaMalloc(&dfp.hid, (size_t) T * D * 4));
+        const int nwin = (int) std::min<int64_t>(g.win, A);
+        std::vector<uint8_t> ringbuf(ring_b);
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            const int t = g.df_targets[(size_t) st_];
+            Layer& tl = L[(size_t) t];
+            Dev& td = devs[(size_t) tl.dev];
+            const int64_t row = dfs.picks_row[st_];
+            const int np = (int) std::min<int64_t>(g.ix_topk, row + 1);
+            if (np <= 0 || td.df_picks == nullptr) {
+                err = "DFly2: target layer " + std::to_string(t) + " has no captured picks at row " +
+                      std::to_string(row);
+                return false;
+            }
+            dfp.nwin[st_] = nwin;
+            dfp.npicks[st_] = np;
+            dfp.picks[st_].resize((size_t) np);
+            cudaSetDevice(td.id);
+            CK(cudaMemcpy(ringbuf.data(), tl.win, ring_b, cudaMemcpyDeviceToHost));
+            const int* pk_src = td.df_picks + ((size_t) st_ * kDfPickRing + (size_t) (row % kDfPickRing)) *
+                                                 topk_stride();
+            CK(cudaMemcpy(dfp.picks[st_].data(), pk_src, (size_t) np * 4, cudaMemcpyDeviceToHost));
+            cudaSetDevice(ddev);
+            CK(cudaMemcpy(dfp.rings + (size_t) st_ * ring_b, ringbuf.data(), ring_b, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dfp.picks_dev + (size_t) st_ * topk_stride(), dfp.picks[st_].data(), (size_t) np * 4,
+                          cudaMemcpyHostToDevice));
+        }
+        // prev_hidden: the head device's captured row -> df_dev
+        cudaSetDevice(hd.id);
+        dfp.prev_hidden.resize((size_t) D);
+        CK(cudaMemcpy(dfp.prev_hidden.data(), hd.df_prev_hidden, (size_t) D * 4, cudaMemcpyDeviceToHost));
+        cudaSetDevice(ddev);
+        CK(cudaMemcpy(dfp.prev, dfp.prev_hidden.data(), (size_t) D * 4, cudaMemcpyHostToDevice));
+        // embed rows: anchor token, then 5 mask tokens; the trace's anchor/mask rows
+        std::vector<uint16_t> erows((size_t) T * D);
+        dfp.anchor_emb.resize((size_t) D);
+        dfp.mask_emb.resize((size_t) D);
+        for (int e = 0; e < D; ++e) {
+            const uint16_t a = embed_pinned[(size_t) anchor_token * D + e];
+            const uint16_t m = embed_pinned[(size_t) g.df_mask * D + e];
+            erows[(size_t) e] = a;
+            dfp.anchor_emb[(size_t) e] = bf16_to_f32_host(a);
+            dfp.mask_emb[(size_t) e] = bf16_to_f32_host(m);
+            for (int t = 1; t < T; ++t) erows[(size_t) t * D + e] = m;
+        }
+        CK(cudaMemcpy(d.emb_rows, erows.data(), (size_t) T * D * 2, cudaMemcpyHostToDevice));
+        cudaStream_t s = d.st;
+        embed(d.emb_rows, T, d.h, D, H, s);
+        init_pre(d.pre, T, s);
+        // fusion: en = rms_norm(E(anchor), enorm), hn = rms_norm(prev_hidden, hnorm), [en; hn] @ eh_proj^T,
+        // x[0] += gate * fused (all hc streams)
+        std::vector<float> fhost((size_t) 2 * D);
+        std::copy(dfp.anchor_emb.begin(), dfp.anchor_emb.end(), fhost.begin());
+        std::copy(dfp.prev_hidden.begin(), dfp.prev_hidden.end(), fhost.begin() + D);
+        CK(cudaMemcpy(dfp.fuse, fhost.data(), (size_t) 2 * D * 4, cudaMemcpyHostToDevice));
+        Finish fe;
+        fe.w = dfw.fusion_enorm;
+        fe.eps = g.eps;
+        finish(dfp.fuse, 1, D, D, fe, s);
+        Finish fh;
+        fh.w = dfw.fusion_hnorm;
+        fh.eps = g.eps;
+        finish(dfp.fuse + D, 1, D, D, fh, s);
+        if (!mv(d, {job(dfw.eh_proj, dfp.fuse, dfp.fused, 1, (size_t) 2 * D, D)}, err)) return false;
+        dfly2_fuse_add_kernel<<<(D + 255) / 256, 256, 0, s>>>(d.h, dfp.fused, dfw.fusion_gate, D, H);
+        if (cudaGetLastError() != cudaSuccess) {
+            err = "DFly2: fusion add launch failed";
+            return false;
+        }
+        if (trace) {
+            CK(cudaStreamSynchronize(s));
+            std::vector<float> hh((size_t) T * H * D);
+            CK(cudaMemcpy(hh.data(), d.h, hh.size() * 4, cudaMemcpyDeviceToHost));
+            dfp.block_input.assign((size_t) T * D, 0.0f);
+            for (int t = 0; t < T; ++t)
+                for (int e = 0; e < D; ++e) dfp.block_input[(size_t) t * D + e] = hh[((size_t) t * H) * D + e];
+        }
+        dfp.on = true;
+        dfp.trace = trace;
+        dfp.stage = 0;
+        dfp.src_idx = src_idx;
+        dfp.src_layer = src_layer;
+        WinPlan dp;   // (a block's window: host-routed, one window of T rows at p0 = A)
+        dp.async = false;
+        dp.par = false;
+        dp.nrow = 0;
+        dp.vl = 0;
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            dfp.stage = st_;
+            dfp.stage_ms[st_] = 0.0;
+            Layer& sl = L[(size_t) (g.nl + g.n_mtp + st_)];
+            const double ts = now_ms();
+            if (!layer(sl, 0, A, T, dp, err)) return false;
+            cudaSetDevice(ddev);
+            if (trace) {
+                CK(cudaStreamSynchronize(d.st));
+                dfp.stage_ms[st_] = now_ms() - ts;
+                // collapsed.<st> = hc_pre(copies, f_pre) (d.pre holds f_pre after layer())
+                dfly2_hc_pre_kernel<<<dim3(T, (D + 255) / 256), 256, 0, d.st>>>(d.h, d.pre, d.x, D, H, T);
+                if (cudaGetLastError() != cudaSuccess) {
+                    err = "DFly2: hc_pre launch failed";
+                    return false;
+                }
+                CK(cudaStreamSynchronize(d.st));
+                dfp.collapsed[st_].resize((size_t) T * D);
+                CK(cudaMemcpy(dfp.collapsed[st_].data(), d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
+            }
+        }
+        // final output norm: rms_norm(collapsed, output_norm) = hc_pre_norm(d.h, d.pre, output_norm)
+        cudaSetDevice(ddev);
+        hc_pre_norm(d.h, d.pre, dfw.output_norm, D, H, T, g.eps, d.x, d.st);
+        CK(cudaMemcpyAsync(dfp.hid, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, d.st));
+        if (trace) {
+            CK(cudaStreamSynchronize(d.st));
+            dfp.draft_hidden.resize((size_t) T * D);
+            CK(cudaMemcpy(dfp.draft_hidden.data(), d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
+        }
+        return true;
+    }
+    // the M3 probe's trace writer (raw little-endian arrays + meta.json); unchanged format
+    bool dfly2_write_probe_trace(int anchor_token, int64_t A, const std::string& dir, double total_ms,
+                                 std::string& err) {
+        const int T = g.df_block, D = g.dim, HD = g.hd;
+        const size_t ring_b = (size_t) g.win * win_rb();
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            const int cols = dfp.nwin[st_] + dfp.npicks[st_] + T;
+            dfp.ctx_index[st_].resize((size_t) T * cols);
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < cols; ++j) dfp.ctx_index[st_][(size_t) t * cols + j] = j;
+        }
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                err = "DFly2 probe: cannot create " + dir + ": " + ec.message();
+                return false;
+            }
+        }
+        struct KeyEntry {
+            std::string name, dtype;
+            std::vector<int> shape;
+        };
+        std::vector<KeyEntry> keys;
+        auto write_file = [&](const std::string& name, const void* p, size_t bytes) -> bool {
+            const std::string path = dir + "/" + name;
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            if (f == nullptr) {
+                err = "DFly2 probe: cannot write " + path;
+                return false;
+            }
+            const bool wr = bytes == 0 || std::fwrite(p, 1, bytes, f) == bytes;
+            if (std::fclose(f) != 0) return false;
+            if (!wr) err = "DFly2 probe: writing " + path + " failed";
+            return wr;
+        };
+        auto add = [&](const std::string& name, const char* dt, std::initializer_list<int> sh, const void* p,
+                       size_t bytes) -> bool {
+            if (!write_file(name, p, bytes)) return false;
+            keys.push_back({name, dt, std::vector<int>(sh)});
+            return true;
+        };
+        auto f32 = [&](const std::string& n, std::initializer_list<int> sh, const std::vector<float>& v) {
+            return add(n, "f32", sh, v.data(), v.size() * 4);
+        };
+        auto i32 = [&](const std::string& n, std::initializer_list<int> sh, const std::vector<int>& v) {
+            return add(n, "i32", sh, v.data(), v.size() * 4);
+        };
+        if (!(f32("prev_hidden.f32", {D}, dfp.prev_hidden) && f32("anchor_emb.f32", {D}, dfp.anchor_emb) &&
+              f32("mask_emb.f32", {D}, dfp.mask_emb) && f32("block_input.f32", {T, D}, dfp.block_input) &&
+              f32("draft_hidden.f32", {T, D}, dfp.draft_hidden)))
+            return false;
+        for (int st_ = 0; st_ < kDfStages; ++st_) {
+            const std::string p = std::to_string(st_);
+            const int nw = dfp.nwin[st_], np = dfp.npicks[st_];
+            if (!(f32("ctx_latent." + p + ".f32", {nw + np, HD}, dfp.ctx_latent[st_]) &&
+                  i32("ctx_index." + p + ".i32", {T, nw + np + T}, dfp.ctx_index[st_]) &&
+                  i32("picks." + p + ".i32", {np}, dfp.picks[st_]) &&
+                  f32("attn_out." + p + ".f32", {T, D}, dfp.attn_out[st_]) &&
+                  i32("moe_picks." + p + ".i32", {T, 3}, dfp.moe_picks[st_]) &&
+                  f32("ffn_out." + p + ".f32", {T, D}, dfp.ffn_out[st_]) &&
+                  f32("collapsed." + p + ".f32", {T, D}, dfp.collapsed[st_])))
+                return false;
+        }
+        std::ostringstream mj;
+        mj << "{\n \"format\": \"dfly2-m3-probe-v1\",\n";
+        mj << " \"anchor_token\": " << anchor_token << ",\n";
+        mj << " \"anchor\": " << A << ",\n";
+        mj << " \"positions\": [";
+        for (int t = 0; t < T; ++t) mj << (t ? "," : "") << (A + t);
+        mj << "],\n \"target_layers\": [" << g.df_targets[0] << "," << g.df_targets[1] << "," << g.df_targets[2]
+           << "],\n";
+        mj << " \"nwin\": [" << dfp.nwin[0] << "," << dfp.nwin[1] << "," << dfp.nwin[2] << "],\n";
+        mj << " \"npicks\": [" << dfp.npicks[0] << "," << dfp.npicks[1] << "," << dfp.npicks[2] << "],\n";
+        mj << " \"dim\": " << D << ",\n \"block\": " << T << ",\n \"mask_token_id\": " << g.df_mask
+           << ",\n \"source_layer\": " << dfp.src_layer << ",\n";
+        mj << " \"ctx_latent_convention\": \"rows = target layer's window rows (nwin, target-roped, oldest first) "
+              "then source ckv rows at picks (npicks, target-roped, in pick order); ctx_index row = "
+              "[0..nwin+npicks-1, nwin+npicks+0..5] tiled over the 6 queries; the reference attention appends "
+              "the block keys after ctx_latent; block_input is the post-fusion x [6,D] with row 0 = anchor + "
+              "fusion.gate*fused and rows 1..5 = mask embedding\",\n";
+        mj << " \"keys\": {\n";
+        for (size_t i = 0; i < keys.size(); ++i) {
+            mj << "  \"" << keys[i].name << "\": [\"" << keys[i].dtype << "\",[";
+            for (size_t j = 0; j < keys[i].shape.size(); ++j) mj << (j ? "," : "") << keys[i].shape[j];
+            mj << "]]" << (i + 1 < keys.size() ? "," : "") << "\n";
+        }
+        mj << " }\n}\n";
+        const std::string ms = mj.str();
+        if (!write_file("meta.json", ms.data(), ms.size())) return false;
+        std::fprintf(stderr,
+                     "ds4: DFly2 probe: anchor %d at A=%lld, T=%d, targets %d/%d/%d; nwin=%d npicks=%d/%d/%d; "
+                     "stages %.2f / %.2f / %.2f ms, total %.1f ms; context: rings %zu B, prev %d B, picks %d B; "
+                     "trace -> %s\n",
+                     anchor_token, (long long) A, T, g.df_targets[0], g.df_targets[1], g.df_targets[2], dfp.nwin[0],
+                     dfp.npicks[0], dfp.npicks[1], dfp.npicks[2], dfp.stage_ms[0], dfp.stage_ms[1], dfp.stage_ms[2],
+                     total_ms, (size_t) kDfStages * ring_b, D * 4, (dfp.npicks[0] + dfp.npicks[1] + dfp.npicks[2]) * 4,
+                     dir.c_str());
+        return true;
+    }
     // ---- --drafter dfly2 (M3): one probe block (fusion + 3 stages + output norm) from the captured M1 context, with
-    // the trace directory dfly2_ref.py can compare against.  Runs between target steps: it reads the target rings,
-    // picks and prev_hidden (copied to df_dev), never writes target rings / ckv / logits, does not advance pos or
-    // touch tokens, and restores the stats / profile / heat / ablation state it modified.  (Not for timing runs; the
-    // trace copies sync.)
+    // the trace directory dfly2_ref.py compares against.  Runs between target steps: reads the target rings, picks and
+    // prev_hidden (copied to df_dev), never writes target rings / ckv / logits, does not advance pos or touch tokens,
+    // and restores the stats / profile / heat / ablation state it modified.  (Not for timing runs; trace copies sync.)
     bool dfly2_probe(int anchor_token, const std::string& dir, std::string& err) {
         if (!g.dfly2) {
             err = "DFly2 probe needs --drafter dfly2";
@@ -22969,7 +23369,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             err = "DFly2 context is not ready (feed a prompt / take a target step before probing)";
             return false;
         }
-        const int T = g.df_block, D = g.dim, HD = g.hd, H = g.hc;
+        const int T = g.df_block;
         if (T != 6 || g.n_dfly2 != kDfStages) {
             err = "DFly2 probe: expected block 6 and 3 stages";
             return false;
@@ -22988,37 +23388,6 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                   std::to_string(pos) + ")";
             return false;
         }
-        if (A + T > o.max_context) {
-            err = "DFly2 probe: the block does not fit in the context";
-            return false;
-        }
-        int src_idx = -1, src_layer = -1;
-        for (int st_ = 0; st_ < kDfStages; ++st_) {
-            const int t = g.df_targets[(size_t) st_];
-            if (t < 0 || (size_t) t >= L.size() || L[(size_t) t].src < 0) {
-                err = "DFly2 probe: target layer " + std::to_string(t) + " has no source";
-                return false;
-            }
-            if (st_ == 0) {
-                src_idx = L[(size_t) t].src;
-                src_layer = srcs[(size_t) src_idx].layer;
-            } else if (L[(size_t) t].src != src_idx) {
-                err = "DFly2 probe: target layers do not share one source";
-                return false;
-            }
-        }
-        if (src_idx < 0 || (size_t) src_idx >= srcs.size() ||
-            srcs[(size_t) src_idx].ckv[(size_t) df_dev] == nullptr) {
-            err = "DFly2 probe: no source-" + std::to_string(src_layer) + " ckv replica on the DFly2 device";
-            return false;
-        }
-        Dev& hd = devs[(size_t) head_dev];
-        if (hd.df_prev_hidden == nullptr) {
-            err = "DFly2 probe: no captured prev_hidden on the head device";
-            return false;
-        }
-        Dev& d = devs[(size_t) df_dev];
-        const int ddev = d.id;
         // the state this probe must give back
         const Stats st0 = st;
         const std::vector<uint8_t> abl0 = abl_on;
@@ -23029,263 +23398,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             Layer& sl = L[(size_t) (g.nl + g.n_mtp + st_)];
             heat0[st_] = sl.heat;
             hits0[st_] = sl.cpu_hits;
-            prof0[st_].assign(prof.begin() + (size_t) sl.il * g.n_exp,
-                              prof.begin() + (size_t) (sl.il + 1) * g.n_exp);
+            prof0[st_].assign(prof.begin() + (size_t) sl.il * g.n_exp, prof.begin() + (size_t) (sl.il + 1) * g.n_exp);
         }
         std::fill(abl_on.begin(), abl_on.end(), (uint8_t) 0);
-        uint8_t* rings = nullptr;
-        int* picks_dev = nullptr;
-        float *prev = nullptr, *fuse = nullptr, *fused = nullptr;
-        double stage_ms[kDfStages] = {0, 0, 0};
-        const size_t ring_b = (size_t) g.win * win_rb();
         const double tp0 = now_ms();
-        bool ok = false;
-        {
-            auto body = [&]() -> bool {
-                // ---- target context to CUDA0 (probe is between target steps: sync the source devices first)
-                for (int st_ = 0; st_ < kDfStages; ++st_) {
-                    const int t = g.df_targets[(size_t) st_];
-                    Dev& td = devs[(size_t) L[(size_t) t].dev];
-                    cudaSetDevice(td.id);
-                    CK(cudaDeviceSynchronize());
-                }
-                cudaSetDevice(hd.id);
-                CK(cudaDeviceSynchronize());
-                cudaSetDevice(ddev);
-                CK(cudaMalloc(&rings, (size_t) kDfStages * ring_b));
-                CK(cudaMalloc(&picks_dev, (size_t) kDfStages * topk_stride() * 4));
-                CK(cudaMalloc(&prev, (size_t) D * 4));
-                CK(cudaMalloc(&fuse, (size_t) 2 * D * 4));
-                CK(cudaMalloc(&fused, (size_t) D * 4));
-                const int nwin = (int) std::min<int64_t>(g.win, A);
-                std::vector<uint8_t> ringbuf(ring_b);
-                for (int st_ = 0; st_ < kDfStages; ++st_) {
-                    const int t = g.df_targets[(size_t) st_];
-                    Layer& tl = L[(size_t) t];
-                    Dev& td = devs[(size_t) tl.dev];
-                    const int64_t row = dfs.picks_row[st_];
-                    const int np = (int) std::min<int64_t>(g.ix_topk, row + 1);
-                    if (np <= 0 || td.df_picks == nullptr) {
-                        err = "DFly2 probe: target layer " + std::to_string(t) + " has no captured picks at row " +
-                              std::to_string(row);
-                        return false;
-                    }
-                    dfp.nwin[st_] = nwin;
-                    dfp.npicks[st_] = np;
-                    dfp.picks[st_].resize((size_t) np);
-                    cudaSetDevice(td.id);
-                    CK(cudaMemcpy(ringbuf.data(), tl.win, ring_b, cudaMemcpyDeviceToHost));
-                    const int* pk_src = td.df_picks + ((size_t) st_ * kDfPickRing + (size_t) (row % kDfPickRing)) *
-                                                         topk_stride();
-                    CK(cudaMemcpy(dfp.picks[st_].data(), pk_src, (size_t) np * 4, cudaMemcpyDeviceToHost));
-                    cudaSetDevice(ddev);
-                    CK(cudaMemcpy(rings + (size_t) st_ * ring_b, ringbuf.data(), ring_b, cudaMemcpyHostToDevice));
-                    CK(cudaMemcpy(picks_dev + (size_t) st_ * topk_stride(), dfp.picks[st_].data(), (size_t) np * 4,
-                                  cudaMemcpyHostToDevice));
-                }
-                // prev_hidden: the head device's captured row -> df_dev
-                cudaSetDevice(hd.id);
-                dfp.prev_hidden.resize((size_t) D);
-                CK(cudaMemcpy(dfp.prev_hidden.data(), hd.df_prev_hidden, (size_t) D * 4, cudaMemcpyDeviceToHost));
-                cudaSetDevice(ddev);
-                CK(cudaMemcpy(prev, dfp.prev_hidden.data(), (size_t) D * 4, cudaMemcpyHostToDevice));
-                // embed rows: anchor token, then 5 mask tokens; the trace's anchor/mask rows
-                std::vector<uint16_t> erows((size_t) T * D);
-                dfp.anchor_emb.resize((size_t) D);
-                dfp.mask_emb.resize((size_t) D);
-                for (int e = 0; e < D; ++e) {
-                    const uint16_t a = embed_pinned[(size_t) anchor_token * D + e];
-                    const uint16_t m = embed_pinned[(size_t) g.df_mask * D + e];
-                    erows[(size_t) e] = a;
-                    dfp.anchor_emb[(size_t) e] = bf16_to_f32_host(a);
-                    dfp.mask_emb[(size_t) e] = bf16_to_f32_host(m);
-                    for (int t = 1; t < T; ++t) erows[(size_t) t * D + e] = m;
-                }
-                CK(cudaMemcpy(d.emb_rows, erows.data(), (size_t) T * D * 2, cudaMemcpyHostToDevice));
-                cudaStream_t s = d.st;
-                embed(d.emb_rows, T, d.h, D, H, s);
-                init_pre(d.pre, T, s);
-                // fusion: en = rms_norm(E(anchor), enorm), hn = rms_norm(prev_hidden, hnorm), [en; hn] @ eh_proj^T,
-                // x[0] += gate * fused (all hc streams)
-                std::vector<float> fhost((size_t) 2 * D);
-                std::copy(dfp.anchor_emb.begin(), dfp.anchor_emb.end(), fhost.begin());
-                std::copy(dfp.prev_hidden.begin(), dfp.prev_hidden.end(), fhost.begin() + D);
-                CK(cudaMemcpy(fuse, fhost.data(), (size_t) 2 * D * 4, cudaMemcpyHostToDevice));
-                Finish fe;
-                fe.w = dfw.fusion_enorm;
-                fe.eps = g.eps;
-                finish(fuse, 1, D, D, fe, s);
-                Finish fh;
-                fh.w = dfw.fusion_hnorm;
-                fh.eps = g.eps;
-                finish(fuse + D, 1, D, D, fh, s);
-                if (!mv(d, {job(dfw.eh_proj, fuse, fused, 1, (size_t) 2 * D, D)}, err)) return false;
-                dfly2_fuse_add_kernel<<<(D + 255) / 256, 256, 0, s>>>(d.h, fused, dfw.fusion_gate, D, H);
-                if (cudaGetLastError() != cudaSuccess) {
-                    err = "DFly2 probe: fusion add launch failed";
-                    return false;
-                }
-                CK(cudaStreamSynchronize(s));
-                {   // block_input: post-fusion x [T, D] (d.h rows, stream 0; all hc streams equal after fusion)
-                    std::vector<float> hh((size_t) T * H * D);
-                    CK(cudaMemcpy(hh.data(), d.h, hh.size() * 4, cudaMemcpyDeviceToHost));
-                    dfp.block_input.assign((size_t) T * D, 0.0f);
-                    for (int t = 0; t < T; ++t)
-                        for (int e = 0; e < D; ++e) dfp.block_input[(size_t) t * D + e] = hh[((size_t) t * H) * D + e];
-                }
-                dfp.on = true;
-                dfp.stage = 0;
-                dfp.T = T;
-                dfp.dev = df_dev;
-                dfp.src_idx = src_idx;
-                dfp.src_layer = src_layer;
-                dfp.rings = rings;
-                dfp.picks_dev = picks_dev;
-                dfp.prev = prev;
-                dfp.fuse = fuse;
-                dfp.fused = fused;
-                WinPlan dp;   // (a block's window: host-routed, one window of T rows at p0 = A)
-                dp.async = false;
-                dp.par = false;
-                dp.nrow = 0;
-                dp.vl = 0;
-                for (int st_ = 0; st_ < kDfStages; ++st_) {
-                    dfp.stage = st_;
-                    Layer& sl = L[(size_t) (g.nl + g.n_mtp + st_)];
-                    const double ts = now_ms();
-                    if (!layer(sl, 0, A, T, dp, err)) return false;
-                    cudaSetDevice(ddev);
-                    CK(cudaStreamSynchronize(d.st));
-                    stage_ms[st_] = now_ms() - ts;
-                    // collapsed.<st> = hc_pre(copies, f_pre) (d.pre holds f_pre after layer())
-                    dfly2_hc_pre_kernel<<<dim3(T, (D + 255) / 256), 256, 0, d.st>>>(d.h, d.pre, d.x, D, H, T);
-                    if (cudaGetLastError() != cudaSuccess) {
-                        err = "DFly2 probe: hc_pre launch failed";
-                        return false;
-                    }
-                    CK(cudaStreamSynchronize(d.st));
-                    dfp.collapsed[st_].resize((size_t) T * D);
-                    CK(cudaMemcpy(dfp.collapsed[st_].data(), d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
-                }
-                // final output norm: rms_norm(collapsed, output_norm) = hc_pre_norm(d.h, d.pre, output_norm)
-                cudaSetDevice(ddev);
-                hc_pre_norm(d.h, d.pre, dfw.output_norm, D, H, T, g.eps, d.x, d.st);
-                CK(cudaStreamSynchronize(d.st));
-                dfp.draft_hidden.resize((size_t) T * D);
-                CK(cudaMemcpy(dfp.draft_hidden.data(), d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
-                // ctx_index: [0 .. nwin+npicks+5] for each of the 6 queries (block rows appended after ctx_latent)
-                for (int st_ = 0; st_ < kDfStages; ++st_) {
-                    const int cols = dfp.nwin[st_] + dfp.npicks[st_] + T;
-                    dfp.ctx_index[st_].resize((size_t) T * cols);
-                    for (int t = 0; t < T; ++t)
-                        for (int j = 0; j < cols; ++j) dfp.ctx_index[st_][(size_t) t * cols + j] = j;
-                }
-                // ---- trace directory: raw little-endian arrays + meta.json
-                {
-                    std::error_code ec;
-                    std::filesystem::create_directories(dir, ec);
-                    if (ec) {
-                        err = "DFly2 probe: cannot create " + dir + ": " + ec.message();
-                        return false;
-                    }
-                }
-                struct KeyEntry {
-                    std::string name, dtype;
-                    std::vector<int> shape;
-                };
-                std::vector<KeyEntry> keys;
-                auto write_file = [&](const std::string& name, const void* p, size_t bytes) -> bool {
-                    const std::string path = dir + "/" + name;
-                    std::FILE* f = std::fopen(path.c_str(), "wb");
-                    if (f == nullptr) {
-                        err = "DFly2 probe: cannot write " + path;
-                        return false;
-                    }
-                    const bool wr = bytes == 0 || std::fwrite(p, 1, bytes, f) == bytes;
-                    if (std::fclose(f) != 0) return false;
-                    if (!wr) err = "DFly2 probe: writing " + path + " failed";
-                    return wr;
-                };
-                auto add = [&](const std::string& name, const char* dt, std::initializer_list<int> sh,
-                               const void* p, size_t bytes) -> bool {
-                    if (!write_file(name, p, bytes)) return false;
-                    keys.push_back({name, dt, std::vector<int>(sh)});
-                    return true;
-                };
-                auto f32 = [&](const std::string& n, std::initializer_list<int> sh, const std::vector<float>& v) {
-                    return add(n, "f32", sh, v.data(), v.size() * 4);
-                };
-                auto i32 = [&](const std::string& n, std::initializer_list<int> sh, const std::vector<int>& v) {
-                    return add(n, "i32", sh, v.data(), v.size() * 4);
-                };
-                if (!(f32("prev_hidden.f32", {D}, dfp.prev_hidden) && f32("anchor_emb.f32", {D}, dfp.anchor_emb) &&
-                      f32("mask_emb.f32", {D}, dfp.mask_emb) && f32("block_input.f32", {T, D}, dfp.block_input) &&
-                      f32("draft_hidden.f32", {T, D}, dfp.draft_hidden)))
-                    return false;
-                for (int st_ = 0; st_ < kDfStages; ++st_) {
-                    const std::string p = std::to_string(st_);
-                    const int nw = dfp.nwin[st_], np = dfp.npicks[st_];
-                    if (!(f32("ctx_latent." + p + ".f32", {nw + np, HD}, dfp.ctx_latent[st_]) &&
-                          i32("ctx_index." + p + ".i32", {T, nw + np + T}, dfp.ctx_index[st_]) &&
-                          i32("picks." + p + ".i32", {np}, dfp.picks[st_]) &&
-                          f32("attn_out." + p + ".f32", {T, D}, dfp.attn_out[st_]) &&
-                          i32("moe_picks." + p + ".i32", {T, 3}, dfp.moe_picks[st_]) &&
-                          f32("ffn_out." + p + ".f32", {T, D}, dfp.ffn_out[st_]) &&
-                          f32("collapsed." + p + ".f32", {T, D}, dfp.collapsed[st_])))
-                        return false;
-                }
-                std::ostringstream mj;
-                mj << "{\n \"format\": \"dfly2-m3-probe-v1\",\n";
-                mj << " \"anchor_token\": " << anchor_token << ",\n";
-                mj << " \"anchor\": " << A << ",\n";
-                mj << " \"positions\": [";
-                for (int t = 0; t < T; ++t) mj << (t ? "," : "") << (A + t);
-                mj << "],\n \"target_layers\": [" << g.df_targets[0] << "," << g.df_targets[1] << "," << g.df_targets[2]
-                   << "],\n";
-                mj << " \"nwin\": [" << dfp.nwin[0] << "," << dfp.nwin[1] << "," << dfp.nwin[2] << "],\n";
-                mj << " \"npicks\": [" << dfp.npicks[0] << "," << dfp.npicks[1] << "," << dfp.npicks[2] << "],\n";
-                mj << " \"dim\": " << D << ",\n \"block\": " << T << ",\n \"mask_token_id\": " << g.df_mask
-                   << ",\n \"source_layer\": " << src_layer << ",\n";
-                mj << " \"ctx_latent_convention\": \"rows = target layer's window rows (nwin, target-roped, oldest first) "
-                      "then source ckv rows at picks (npicks, target-roped, in pick order); ctx_index row = "
-                      "[0..nwin+npicks-1, nwin+npicks+0..5] tiled over the 6 queries; the reference attention appends "
-                      "the block keys after ctx_latent; block_input is the post-fusion x [6,D] with row 0 = anchor + "
-                      "fusion.gate*fused and rows 1..5 = mask embedding\",\n";
-                mj << " \"keys\": {\n";
-                for (size_t i = 0; i < keys.size(); ++i) {
-                    mj << "  \"" << keys[i].name << "\": [\"" << keys[i].dtype << "\",[";
-                    for (size_t j = 0; j < keys[i].shape.size(); ++j) mj << (j ? "," : "") << keys[i].shape[j];
-                    mj << "]]" << (i + 1 < keys.size() ? "," : "") << "\n";
-                }
-                mj << " }\n}\n";
-                const std::string ms = mj.str();
-                if (!write_file("meta.json", ms.data(), ms.size())) return false;
-                const double total = now_ms() - tp0;
-                std::fprintf(stderr,
-                             "ds4: DFly2 probe: anchor %d at A=%lld, T=%d, targets %d/%d/%d; nwin=%d npicks=%d/%d/%d; "
-                             "stages %.2f / %.2f / %.2f ms, total %.1f ms; context: rings %zu B, prev %d B, picks %d B; "
-                             "trace -> %s\n",
-                             anchor_token, (long long) A, T, g.df_targets[0], g.df_targets[1], g.df_targets[2],
-                             dfp.nwin[0], dfp.npicks[0], dfp.npicks[1], dfp.npicks[2], stage_ms[0], stage_ms[1],
-                             stage_ms[2], total, (size_t) kDfStages * ring_b, D * 4,
-                             (dfp.npicks[0] + dfp.npicks[1] + dfp.npicks[2]) * 4, dir.c_str());
-                return true;
-            };
-            ok = body();
-        }
-        // restore everything the probe touched and free its temporary buffers
-        cudaSetDevice(ddev);
-        if (rings) cudaFree(rings);
-        if (picks_dev) cudaFree(picks_dev);
-        if (prev) cudaFree(prev);
-        if (fuse) cudaFree(fuse);
-        if (fused) cudaFree(fused);
-        dfp.rings = nullptr;
-        dfp.picks_dev = nullptr;
-        dfp.prev = nullptr;
-        dfp.fuse = nullptr;
-        dfp.fused = nullptr;
-        dfp.on = false;
+        bool ok = dfly2_prepare_block(anchor_token, A, true, err);
+        if (ok) ok = dfly2_write_probe_trace(anchor_token, A, dir, now_ms() - tp0, err);
+        dfly2_release();
         st = st0;
         abl_on = abl0;
         for (int st_ = 0; st_ < kDfStages; ++st_) {
@@ -23293,6 +23412,270 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             sl.heat = heat0[st_];
             sl.cpu_hits = hits0[st_];
             std::copy(prof0[st_].begin(), prof0[st_].end(), prof.begin() + (size_t) sl.il * g.n_exp);
+        }
+        return ok;
+    }
+    // ---- --drafter dfly2 (M4): the block + correction + target head + greedy argmax.  Serial per draft row k = 1..d:
+    // x_k = [rms(h_k, hidden_norm); rms(E(prev_k), embed_norm)], delta (no clamp), q/keys with freqs_comp (keys F32),
+    // context read over target 36's window+picks (no block rows) with corr.attn_sinks, causal block read over keys 0..k
+    // with corr.block_gate/gate_bias/rel_bias/sinks, grouped output (corr.oa/ob), h'_k = h_k + delta + out; target head
+    // on head_dev -> argmax.  prev_1 = y, prev_k = draft_{k-2} (k >= 2).  Reads target state only; leaves pos/tokens,
+    // dfs, target rings/ckv, hd.logits and dfs untouched (dedicated head buffers; ablation suppressed while running).
+    bool draft_dfly2(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int max_n, int min_n) {
+        out.clear();
+        conf.clear();
+        if (!g.dfly2) return true;
+        const int T = g.df_block, D = g.dim, HD = g.hd, H = g.heads, HQ = H * HD, QL = g.q_lora;
+        const int OG = g.o_groups, OL = g.o_lora;
+        if (T < 2 || T > kWin || g.n_dfly2 != kDfStages) {
+            err = "DFly2 draft: bad block/stage geometry";
+            return false;
+        }
+        const int64_t A = pos;
+        if (A + T > o.max_context) return true;   // (the last tokens take plain steps, as DSpark's draft_)
+        if (y < 0 || y >= g.vocab) {
+            err = "DFly2 draft: anchor token " + std::to_string(y) + " is outside the vocabulary";
+            return false;
+        }
+        if (!dfly2_ready()) return true;
+        if (dfp.on) {
+            err = "DFly2 draft: a block is already running";
+            return false;
+        }
+        if (head_nm() != 1) {
+            err = "DFly2 draft: the target head group has " + std::to_string(head_nm()) +
+                  " devices; M4 needs a single-device head (--tp 1)";
+            return false;
+        }
+        const int CF = dfw.corr_ffn_gate.n;
+        const int per = HQ / std::max(1, OG), olo = OG * OL;
+        if (CF <= 0 || dfw.corr_ffn_up.n != CF || dfw.corr_ffn_down.k != CF || dfw.corr_ffn_down.n != D ||
+            dfw.corr_q_a.k != 2 * D || dfw.corr_q_a.n != QL || dfw.corr_q_b.k != QL || dfw.corr_q_b.n != HQ ||
+            dfw.corr_kv.k != 2 * D || dfw.corr_kv.n != HD || dfw.corr_block_gate.k != 2 * D ||
+            dfw.corr_block_gate.n != H || dfw.corr_ob.k != olo || dfw.corr_ob.n != D || OG < 1 || OG > 8 ||
+            (HQ % std::max(1, OG)) != 0) {
+            err = "DFly2 draft: correction weight geometry";
+            return false;
+        }
+        int depth = T - 1;
+        if (const char* dv = std::getenv("DS4_DFLY2_DEPTH"); dv != nullptr && *dv != 0) {
+            const int v = std::atoi(dv);
+            if (v > 0) depth = std::min(depth, v);
+        }
+        int d = depth;
+        if (max_n > 0) d = std::min(d, max_n);
+        if (min_n > 0 && max_n <= 0) d = std::max(d, std::min(min_n, depth));
+        if (max_drafts > 0) d = std::min(d, max_drafts);
+        d = std::min(d, depth);
+        if (d <= 0) return true;
+        const std::vector<uint8_t> abl0 = abl_on;
+        std::fill(abl_on.begin(), abl_on.end(), (uint8_t) 0);
+        const double t0 = now_ms();
+        Dev& d_ = devs[(size_t) df_dev];
+        Dev& hd = devs[(size_t) head_dev];
+        float* cb = nullptr;
+        float* hb = nullptr;
+        bool ok = false;
+        {
+            auto body = [&]() -> bool {
+                if (!dfly2_prepare_block(y, A, false, err)) return false;
+                cudaSetDevice(d_.id);
+                cudaStream_t s = d_.st;
+                // one block of correction scratch on df_dev: x/keys/read/q/mid/delta/ffn/gate/gl/qr
+                size_t o = 0;
+                auto off = [&](size_t n) { const size_t a = o; o += (n + 15) & ~size_t(15); return a; };
+                const size_t o_cx = off((size_t) (d + 1) * 2 * D), o_keys = off((size_t) (d + 1) * HD),
+                             o_q = off((size_t) d * HQ), o_read = off((size_t) d * HQ), o_mid = off((size_t) d * olo),
+                             o_delta = off((size_t) d * D), o_fg = off((size_t) d * CF), o_fu = off((size_t) d * CF),
+                             o_glog = off((size_t) d * H), o_qr = off((size_t) QL);
+                CK(cudaMalloc(&cb, o * 4));
+                auto at = [&](size_t off_) { return (float*) ((char*) cb + off_ * 4); };
+                float* cx = at(o_cx);
+                float* keys = at(o_keys);
+                float* q = at(o_q);
+                float* read = at(o_read);
+                float* mid = at(o_mid);
+                float* delta = at(o_delta);
+                float* fg = at(o_fg);
+                float* fu = at(o_fu);
+                float* glog = at(o_glog);
+                float* qr = at(o_qr);
+                // dedicated head buffers on head_dev (not hd.logits / hd.x: the target's row stays untouched)
+                const size_t hx_n = ((size_t) D + 15) & ~size_t(15);
+                cudaSetDevice(hd.id);
+                CK(cudaMalloc(&hb, (hx_n + (size_t) g.vocab) * 4));
+                float* hx = (float*) hb;
+                float* hlog = (float*) ((char*) hb + hx_n * 4);
+                cudaSetDevice(d_.id);
+                CK(cudaStreamSynchronize(s));
+                std::vector<float> hhost((size_t) T * D);
+                CK(cudaMemcpy(hhost.data(), dfp.hid, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
+                // correction's context: target 36's window rows + picks (stage 2's copied ring/picks), no block rows
+                const size_t ring_b = (size_t) g.win * win_rb();
+                const int nwin = dfp.nwin[2], npicks = dfp.npicks[2], win0 = g.win - nwin;
+                ring_to_ext(dfp.rings + (size_t) 2 * ring_b, d_.ext, A, g.win, HD, s);
+                if (npicks > 0) {
+                    dfly2_unpack_ckv_kernel<<<dim3((HD + 255) / 256, npicks), 256, 0, s>>>(
+                        srcs[(size_t) dfp.src_idx].ckv[(size_t) df_dev], dfp.picks_dev + (size_t) 2 * topk_stride(),
+                        npicks, d_.attn_scr.rows, HD);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        err = "DFly2 draft: ckv decode launch failed";
+                        return false;
+                    }
+                }
+                iota_rows((int*) d_.cand, 1, npicks, (int) cand_stride(), s);
+                AttnRows ar{};
+                ar.win0[0] = win0;
+                ar.nwin[0] = nwin;
+                ar.nsel[0] = npicks;
+                // x_k and key_k: x = [rms(h_k, hidden_norm); rms(E(prev_k), embed_norm)], key = rope(rms(x @ kv, kv_norm))
+                std::vector<float> xh((size_t) 2 * D);
+                auto build_x_key = [&](int k, int prev_tok) -> bool {
+                    cudaSetDevice(d_.id);
+                    for (int e = 0; e < D; ++e) {
+                        xh[(size_t) e] = hhost[(size_t) k * D + e];
+                        xh[(size_t) D + e] = bf16_to_f32_host(embed_pinned[(size_t) prev_tok * D + e]);
+                    }
+                    float* xrow = cx + (size_t) k * 2 * D;
+                    CK(cudaMemcpyAsync(xrow, xh.data(), (size_t) 2 * D * 4, cudaMemcpyHostToDevice, s));
+                    Finish fh;
+                    fh.w = dfw.corr_hidden_norm;
+                    fh.eps = g.eps;
+                    finish(xrow, 1, D, D, fh, s);
+                    Finish fe;
+                    fe.w = dfw.corr_embed_norm;
+                    fe.eps = g.eps;
+                    finish(xrow + D, 1, D, D, fe, s);
+                    float* krow = keys + (size_t) k * HD;
+                    if (!mv(d_, {job(dfw.corr_kv, xrow, krow, 1, (size_t) 2 * D, HD)}, err)) return false;
+                    Finish fk;
+                    fk.w = dfw.corr_kv_a_norm;
+                    fk.eps = g.eps;
+                    fk.rd = g.rd;
+                    fk.pos = (int) (A + k);
+                    fk.freqs = d_.freqs_comp;
+                    fk.quant = 0;
+                    finish(krow, 1, HD, HD, fk, s);
+                    return true;
+                };
+                if (!build_x_key(0, y)) return false;
+                std::vector<float> lgbuf((size_t) g.vocab), hr((size_t) D), dr((size_t) D), hcorr((size_t) D);
+                static const bool no_corr = [] {
+                    const char* v = std::getenv("DS4_DFLY2_NO_CORR");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                const float scale = 1.0f / std::sqrt((float) HD);
+                for (int k = 1; k <= d; ++k) {
+                    if (no_corr) {   // diagnostic: raw stage hidden row k through the target head (no correction)
+                        for (int e = 0; e < D; ++e) hcorr[(size_t) e] = hhost[(size_t) k * D + e];
+                        cudaSetDevice(hd.id);
+                        CK(cudaMemcpyAsync(hx, hcorr.data(), (size_t) D * 4, cudaMemcpyHostToDevice, hd.st));
+                        if (!mv(hd, {job(hd.head, hx, hlog, 1, (size_t) D, (size_t) g.vocab)}, err)) return false;
+                        CK(cudaStreamSynchronize(hd.st));
+                        CK(cudaMemcpy(lgbuf.data(), hlog, (size_t) g.vocab * 4, cudaMemcpyDeviceToHost));
+                        int best = 0;
+                        float bv = lgbuf[0];
+                        for (int i = 1; i < g.vocab; ++i)
+                            if (lgbuf[(size_t) i] > bv) {
+                                bv = lgbuf[(size_t) i];
+                                best = i;
+                            }
+                        out.push_back(best);
+                        conf.push_back(1.0f);
+                        continue;
+                    }
+                    const int prev_tok = k == 1 ? y : out[(size_t) k - 2];
+                    if (!build_x_key(k, prev_tok)) return false;
+                    float* xrow = cx + (size_t) k * 2 * D;
+                    float* qrow = q + (size_t) (k - 1) * HQ;
+                    if (!mv(d_, {job(dfw.corr_q_a, xrow, qr, 1, (size_t) 2 * D, QL)}, err)) return false;
+                    Finish fq;
+                    fq.w = dfw.corr_q_a_norm;
+                    fq.eps = g.eps;
+                    fq.quant = 0;
+                    finish(qr, 1, QL, QL, fq, s);
+                    if (!mv(d_, {job(dfw.corr_q_b, qr, qrow, 1, (size_t) QL, HQ)}, err)) return false;
+                    Finish fr;
+                    fr.rd = g.rd;
+                    fr.pos = (int) (A + k);
+                    fr.vpp = H;   // one row's H heads: position A+k for every head
+                    fr.freqs = d_.freqs_comp;
+                    fr.quant = 0;
+                    finish(qrow, H, HD, HD, fr, s);
+                    // delta = SwiGLU(x @ ffn_gate/up) @ ffn_down (no clamp; swiglu lim=0)
+                    float* fgk = fg + (size_t) (k - 1) * CF;
+                    float* fuk = fu + (size_t) (k - 1) * CF;
+                    float* dek = delta + (size_t) (k - 1) * D;
+                    if (!mv(d_, {job(dfw.corr_ffn_gate, xrow, fgk, 1, (size_t) 2 * D, CF)}, err)) return false;
+                    if (!mv(d_, {job(dfw.corr_ffn_up, xrow, fuk, 1, (size_t) 2 * D, CF)}, err)) return false;
+                    swiglu(fgk, fuk, CF, 0.0f, fgk, s);
+                    if (!mv(d_, {job(dfw.corr_ffn_down, fgk, dek, 1, (size_t) CF, D)}, err)) return false;
+                    float* glrow = glog + (size_t) (k - 1) * H;
+                    if (!mv(d_, {job(dfw.corr_block_gate, xrow, glrow, 1, (size_t) 2 * D, H)}, err)) return false;
+                    float* rrow = read + (size_t) (k - 1) * HQ;
+                    sparse_attn(qrow, d_.ext, d_.attn_scr.rows, (const int*) d_.cand, (int) cand_stride(), ar,
+                                dfw.corr_attn_sinks, H, HD, 1, scale, rrow, s, kKvBf16, 0, nullptr, nullptr, nullptr);
+                    dfly2_corr_block_read(qrow, keys, glrow, dfw.corr_block_gate_bias, dfw.corr_block_rel_bias,
+                                          dfw.corr_block_sinks, 1, H, HD, 16, k, scale, rrow, s);
+                    if (cudaGetLastError() != cudaSuccess) {
+                        err = "DFly2 draft: block read launch failed";
+                        return false;
+                    }
+                    Finish fo;
+                    fo.rd = g.rd;
+                    fo.pos = (int) (A + k);
+                    fo.vpp = H;   // one row's H heads: inverse-rope at A+k for every head
+                    fo.freqs = d_.freqs_comp;
+                    fo.inverse = 1;
+                    fo.quant = 0;
+                    finish(rrow, H, HD, HD, fo, s);
+                    float* midrow = mid + (size_t) (k - 1) * olo;
+                    x3::MvJob jw[8];
+                    for (int gi = 0; gi < OG; ++gi)
+                        jw[gi] = job(dfw.corr_oa_sl[gi], rrow + (size_t) gi * per, midrow + (size_t) gi * OL, 1,
+                                     (size_t) HQ, (size_t) olo);
+                    if (!mv_n(d_, jw, OG, err)) return false;
+                    if (!mv(d_, {job(dfw.corr_ob, midrow, rrow, 1, (size_t) olo, D)}, err)) return false;
+                    CK(cudaStreamSynchronize(s));
+                    CK(cudaMemcpy(hr.data(), rrow, (size_t) D * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(dr.data(), dek, (size_t) D * 4, cudaMemcpyDeviceToHost));
+                    for (int e = 0; e < D; ++e)
+                        hcorr[(size_t) e] = hhost[(size_t) k * D + e] + dr[(size_t) e] + hr[(size_t) e];
+                    cudaSetDevice(hd.id);
+                    CK(cudaMemcpyAsync(hx, hcorr.data(), (size_t) D * 4, cudaMemcpyHostToDevice, hd.st));
+                    if (!mv(hd, {job(hd.head, hx, hlog, 1, (size_t) D, (size_t) g.vocab)}, err)) return false;
+                    CK(cudaStreamSynchronize(hd.st));
+                    CK(cudaMemcpy(lgbuf.data(), hlog, (size_t) g.vocab * 4, cudaMemcpyDeviceToHost));
+                    int best = 0;
+                    float bv = lgbuf[0];
+                    for (int i = 1; i < g.vocab; ++i)
+                        if (lgbuf[(size_t) i] > bv) {
+                            bv = lgbuf[(size_t) i];
+                            best = i;
+                        }
+                    out.push_back(best);
+                    conf.push_back(1.0f);
+                }
+                if (const char* dl = ds4_env("DS4_DFLY2_LOG"); dl != nullptr && std::atoi(dl) != 0)
+                    std::fprintf(stderr, "ds4: DFly2 draft: anchor %d at A=%lld, %d drafts, %.2f ms\n", y, (long long) A,
+                                 d, now_ms() - t0);
+                return true;
+            };
+            ok = body();
+        }
+        if (cb) {
+            cudaSetDevice(d_.id);
+            cudaFree(cb);
+        }
+        if (hb) {
+            cudaSetDevice(hd.id);
+            cudaFree(hb);
+        }
+        dfly2_release();
+        abl_on = abl0;
+        if (!ok) {
+            out.clear();
+            conf.clear();
         }
         return ok;
     }
@@ -29332,7 +29715,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         fo.inverse = 1;
         fo.quant = 0;
         finish(d.o, T * NHL, HD, HD, fo, s);
-        if (dfp.on) {   // probe trace: window rows + picked rows = ctx_latent (BF16 -> F32)
+        if (dfp.on && dfp.trace) {   // probe trace: window rows + picked rows = ctx_latent (BF16 -> F32)
             CK(cudaStreamSynchronize(s));
             const size_t nw = (size_t) nwin * HD, np = (size_t) npicks * HD;
             std::vector<uint16_t> w(nw), p(np);
@@ -29889,7 +30272,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-            if (dfp.on && l.dfly2) {   // (M3 probe) attn_out.<st>: the attention's output before hc_post
+            if (dfp.on && dfp.trace && l.dfly2) {   // (M3 probe) attn_out.<st>: the attention's output before hc_post
                 CK(cudaStreamSynchronize(s));
                 dfp.attn_out[l.df_stage].resize((size_t) T * D);
                 CK(cudaMemcpy(dfp.attn_out[l.df_stage].data(), d.ao, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
@@ -30314,7 +30697,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
-        if (dfp.on && l.dfly2) {   // (M3 probe) moe_picks.<st>: the router's picks per row (first k_exp of kPicks)
+        if (dfp.on && dfp.trace && l.dfly2) {   // (M3 probe) moe_picks.<st>: the router's picks per row (first k_exp of kPicks)
             const int st_ = l.df_stage;
             dfp.moe_picks[st_].resize((size_t) T * l.k_exp);
             for (int t = 0; t < T; ++t)
@@ -30413,7 +30796,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
         }
         combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
-        if (dfp.on && l.dfly2) {   // (M3 probe) ffn_out.<st>: the MoE's output before hc_post
+        if (dfp.on && dfp.trace && l.dfly2) {   // (M3 probe) ffn_out.<st>: the MoE's output before hc_post
             CK(cudaStreamSynchronize(s));
             dfp.ffn_out[l.df_stage].resize((size_t) T * D);
             CK(cudaMemcpy(dfp.ffn_out[l.df_stage].data(), d.moe_out, (size_t) T * D * 4, cudaMemcpyDeviceToHost));
@@ -31686,7 +32069,10 @@ void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
 }
-int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+int Model::draft_block() const {
+    if (p_->g.n_dfly2 > 0) return p_->g.df_block - 1;   // (M4) DFly2: block 6, five draft rows
+    return p_->g.n_mtp > 0 ? p_->g.d_block : 0;
+}
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;
@@ -31706,8 +32092,10 @@ bool Model::drafts_sampled() const { return p_->drafts_q; }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
-bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
+bool Model::has_drafter() const { return p_->g.n_mtp > 0 || p_->g.n_dfly2 > 0; }
+bool Model::draft_ready() const { return p_->g.dfly2 ? p_->dfly2_ready() : p_->g.n_mtp > 0; }
 bool Model::dfly2_ready() const { return p_->dfly2_ready(); }
+bool Model::dfly2_enabled() const { return p_->g.dfly2; }
 bool Model::dfly2_dump(const std::string& path, std::string& err) { return p_->dfly2_dump(path, err); }
 bool Model::dfly2_probe(int anchor_token, const std::string& dir, std::string& err) {
     return p_->dfly2_probe(anchor_token, dir, err);

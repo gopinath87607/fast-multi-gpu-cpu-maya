@@ -1,0 +1,12 @@
+nd1==nd2 IDENTICAL
+dr1==dr2 IDENTICAL
+nd1==dr1 IDENTICAL
+nd2==dr2 IDENTICAL
+ds4: DFly2 draft: anchor 45 at A=30, 1 drafts, 18.66 ms
+ds4: DFly2 draft: anchor 48 at A=32, 1 drafts, 17.86 ms
+ds4: DFly2 draft: anchor 35890 at A=34, 1 drafts, 20.05 ms
+ds4: DFly2 draft: anchor 30102 at A=36, 1 drafts, 17.51 ms
+ds4: DFly2 draft: anchor 75871 at A=38, 1 drafts, 17.98 ms
+ds4: DFly2 draft: anchor 23862 at A=40, 1 drafts, 17.72 ms
+ds4: DFly2 draft: anchor 65 at A=42, 1 drafts, 18.17 ms
+dspark: 18 rounds, 17 drafts offered, 13 accepted (1.78 tokens a round); drafting 19.81 ms a round, verifying 2344.4 ms in all (0 windows)

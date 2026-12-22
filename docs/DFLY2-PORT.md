@@ -190,3 +190,13 @@ Validation (`benchmarks/ds4-1m/dfly2/m3-*`):
   keys remain an optional M3b refinement if end-to-end acceptance needs it.
 - Probe logs, trace directories and comparator outputs saved under `benchmarks/ds4-1m/dfly2/`.
   Active 1M DSpark server restored and healthy.
+
+## Round 5 (M4) result
+
+M4 (correction + target head + `Model::draft`) is implemented and validated; full measurements and
+the verdict are in `docs/M4-RESULTS.md`.  In short: DFly2 drafts correctly (correction bypass drops
+acceptance to 7.8%; corrected 35.1%), but on this **1214** target the base-trained DFly2 accepts
+less than native DSpark on code/ocean (35.1% vs 39.9% drafts; 2.62 vs 2.93 tokens/round) and long
+prompts (57.5% vs 79.4%; 3.71 vs 4.85), while drafting costs 39-52 ms vs 8-12 ms.  Production
+greedy: DSpark 18.88 vs DFly2 depth1 14.71 / depth5 10.21.  DSpark 1M remains the best running
+config; beating it would need a DFly2 drafter retrained on 1214.

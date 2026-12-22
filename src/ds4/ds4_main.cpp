@@ -498,7 +498,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     offered = accepted = 0;
     const double t0 = now_ms();
     int match = 0;
-    const bool drafter = spec && room > 1 && m.draft_block() > 0;
+    const bool dfly2_off = m.dfly2_enabled() && ds4_env("DS4_DFLY2_DRAFT") != nullptr &&
+                           std::atoi(ds4_env("DS4_DFLY2_DRAFT")) == 0;
+    const bool drafter = spec && !dfly2_off && room > 1 && m.draft_block() > 0 && m.draft_ready();
     RoundLog& rl = round_log();   // (DS4_ROUND_LOG, --spec-eval)
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
@@ -3379,7 +3381,7 @@ bool feed_prompt(maya::ds4::Model& m, const std::vector<int>& ids, bool mark, st
 // a line a round
 int spec_eval(maya::ds4::Model& m, const std::string& path, int n, float temp, unsigned long long seed) {
     if (m.draft_block() <= 0) {
-        std::fprintf(stderr, "maya-ds4: --spec-eval needs the DSpark drafter (a pack with it, --dspark on)\n");
+        std::fprintf(stderr, "maya-ds4: --spec-eval needs a loaded drafter (DSpark or --drafter dfly2)\n");
         return 2;
     }
     std::ifstream in(path);
@@ -4286,10 +4288,9 @@ int main(int argc, char** argv) {
             dspark_set = true;
         } else if (a == "--drafter") {
             const std::string v = val("--drafter");
-            if (v == "dfly2") {   // (M2) DFly2 stages + globals load; DSpark blocks are not loaded (n_mtp = 0); no drafts
+            if (v == "dfly2") {   // (M4) DFly2 stages + correction/head drafts; DSpark blocks not loaded (n_mtp = 0)
                 o.dfly2 = true;
                 o.dspark = false;
-                spec = false;
             } else if (v == "dspark") {
                 o.dfly2 = false;
                 o.dspark = true;
@@ -4401,9 +4402,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.dfly2) {   // (M2) DFly2 mode: its stages replace the DSpark blocks; no DFly2 drafting yet
+    if (o.dfly2) {   // (M4) DFly2 mode: its stages + correction replace the DSpark blocks; drafts on by default
         o.dspark = false;
-        spec = false;
+        if (const char* dv = ds4_env("DS4_DFLY2_DRAFT"); dv != nullptr && *dv != 0 && std::atoi(dv) == 0) spec = false;
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
@@ -4450,9 +4451,9 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    if (o.dfly2 && (!spec_eval_path.empty() || sampler_n > 0)) {
-        std::fprintf(stderr, "maya-ds4: --drafter dfly2 does not draft yet (M1): --spec-eval / --sampler-test need the "
-                             "DSpark drafter (use --drafter dspark)\n");
+    if (o.dfly2 && sampler_n > 0) {
+        std::fprintf(stderr, "maya-ds4: --sampler-test needs the DSpark drafter (use --drafter dspark); DFly2 drafts are "
+                             "greedy points\n");
         return 2;
     }
     if (o.profile.empty()) {   // the pack's own ("none": no profile); while it has none, the shipped one is read
@@ -4481,7 +4482,7 @@ int main(int argc, char** argv) {
                      skip_set ? "" : "; every layer on every token (the prompt skip off)");
     }
     if (!spec_eval_path.empty() || sampler_n > 0) {   // (the drafter's tools: it loaded, no prompt lookup)
-        if (!dspark_set) o.dspark = true;
+        if (!dspark_set && !o.dfly2) o.dspark = true;
         suffix_draft = 0;
     }
     if (sampler_n > 0 && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
@@ -4533,10 +4534,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: DS4_SPEC_ADAPTIVE=%d: DSpark draft depth by hysteresis (cap %d, floor %d)\n",
                      lk->ad_floor, lk->ad_cap, lk->ad_floor);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
+    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0 &&
+                                                        !m.dfly2_enabled()) {
         dc = std::make_unique<DraftCost>(m.verify_max());
         std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
                              "same tokens)\n");
+    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0 &&
+               m.dfly2_enabled()) {
+        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DFly2 uses its fixed depth for M4 (DS4_DFLY2_DEPTH, default %d; "
+                             "the cost-aware window is M5)\n",
+                     m.draft_block());
     } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
         std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
