@@ -268,6 +268,10 @@ public:
     /// `path` - DS4_DFLY2_DUMP=<path> writes it at each capture too
     bool dfly2_ready() const;
     bool dfly2_dump(const std::string& path, std::string& err);
+    /// DFly2 M3 probe: run one DFly2 block (fusion + 3 stages + output norm) on the captured target context at A = pos()
+    /// with `anchor_token`, writing the raw-array + meta.json trace to `dir` for tools/ds4/dfly2_ref.py comparison.
+    /// It reads the target rings/picks/prev_hidden, never writes target state or advances pos/tokens.
+    bool dfly2_probe(int anchor_token, const std::string& dir, std::string& err);
 
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).

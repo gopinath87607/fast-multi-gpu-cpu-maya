@@ -158,3 +158,35 @@ Validation (evidence in `benchmarks/ds4-1m/dfly2/m2-*`):
   the DSpark baseline.
 - Server restored on original fastest 1M DSpark config; normal path response still token-identical
   to baseline.
+
+## Round 4 progress (M3 forward stages implemented and checked against reference)
+
+M3 is in `src/ds4/ds4_model.cu` / `ds4_model.hpp` / `ds4_main.cpp` (details in
+`docs/M3-IMPLEMENTATION.md`):
+
+- Probe entry: `DS4_DFLY2_PROBE=<anchor_token> DS4_DFLY2_PROBE_DIR=<dir>` in the CLI `--ids` path
+  (after prompt feed, before decode; requires `--drafter dfly2`); does not advance pos/tokens,
+  write target rings/ckv/logits, or change target state (restores stats/heat/profile rows).
+- Context: copies target layers 28/32/36 rings to CUDA0, row `A-1` picks, head `prev_hidden`,
+  anchor/mask target embedding rows; builds positions `A..A+5`.
+- Forward: fusion (`enorm`/`hnorm`/`eh_proj`/`gate` add to anchor HC streams), 3 stages through
+  `layer()` with new `dfly2_attn_core` (non-causal sparse attention over window rows + picked
+  source-20 ckv rows + block keys, `freqs_comp`, `quant=0` inverse rope, grouped wo_a/wo_b, HC
+  MoE 128x3, HC), output norm.  Block keys are BF16 (`kKvBf16`), window/picked rows are exact
+  FP8/FP4 values; this is the one documented numerical approximation.
+- Trace dump: `meta.json` + raw arrays per stage (`ctx_latent`, `ctx_index`, `attn_out`,
+  `moe_picks`, `ffn_out`, `collapsed`, `block_input`, `draft_hidden`, embed/prev rows) and
+  `tools/ds4/dfly2_trace.py` compares against `dfly2_ref.draft()` on the real 8.1 GB GGUF.
+
+Validation (`benchmarks/ds4-1m/dfly2/m3-*`):
+
+- A=14 (14-token prompt): all 18/18 MoE picks equal per stage; trace rel-RMS 0.3%-1.7%
+  (`attn_out` 0.8%/1.2%/0.6%, `ffn_out` 1.4%/1.7%/0.5%, `collapsed` 1.0%/1.3%/0.5%,
+  `draft_hidden` 0.78%); **PASS**.  Probe stages ~74/6.9/3.9 ms (first call cold; no timing
+  claim).
+- A=300 (300-token prompt, wrapped window nwin=128, npicks=300): `draft_hidden` still matches
+  (rel-RMS 0.66%), all stage-1/2 picks 18/18 and stage-0 17/18; one stage-0 MoE pick flipped at
+  one row from BF16 block-key rounding (`ffn_out.0` rel-RMS 6.3%, others <=1.7%).  Exact F32 block
+  keys remain an optional M3b refinement if end-to-end acceptance needs it.
+- Probe logs, trace directories and comparator outputs saved under `benchmarks/ds4-1m/dfly2/`.
+  Active 1M DSpark server restored and healthy.

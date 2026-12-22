@@ -1,0 +1,16 @@
+reference draft on /tmp/dfly2-probe300: anchor=1000 positions=[300, 301, 302, 303, 304, 305] stages=3
+  block_input      OK   max_abs=0.004598 rms=0.0004647 rel_rms=0.003132 ref_rms=0.1484
+  attn_out.0       OK   max_abs=0.08187 rms=0.01893 rel_rms=0.008038 ref_rms=2.354
+  moe_picks.0      DIFF (17/18 equal)
+  ffn_out.0        DIFF max_abs=0.9946 rms=0.112 rel_rms=0.06332 ref_rms=1.769
+  collapsed.0      DIFF max_abs=0.209 rms=0.02351 rel_rms=0.0379 ref_rms=0.6202
+  attn_out.1       OK   max_abs=0.1847 rms=0.02748 rel_rms=0.015 ref_rms=1.832
+  moe_picks.1      OK (18/18 equal)
+  ffn_out.1        OK   max_abs=0.1907 rms=0.02613 rel_rms=0.01709 ref_rms=1.528
+  collapsed.1      OK   max_abs=0.2969 rms=0.03935 rel_rms=0.0153 ref_rms=2.571
+  attn_out.2       OK   max_abs=0.161 rms=0.0284 rel_rms=0.004184 ref_rms=6.788
+  moe_picks.2      OK (18/18 equal)
+  ffn_out.2        OK   max_abs=0.2102 rms=0.04487 rel_rms=0.005441 ref_rms=8.246
+  collapsed.2      OK   max_abs=0.6925 rms=0.1421 rel_rms=0.00464 ref_rms=30.61
+  draft_hidden     OK   max_abs=0.04218 rms=0.00599 rel_rms=0.00655 ref_rms=0.9145
+FAIL: moe_picks.0, ffn_out.0, collapsed.0

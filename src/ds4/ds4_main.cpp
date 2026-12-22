@@ -4710,6 +4710,25 @@ int main(int argc, char** argv) {
     if (prof_prompt) cudaProfilerStop();
     std::fprintf(stderr, "prompt: %zu tokens in %.0f ms (%.2f tok/s, windows of %d)\n", ids.size(), t1 - t0,
                  1000.0 * (double) ids.size() / (t1 - t0), window);
+    if (const char* pv = std::getenv("DS4_DFLY2_PROBE"); pv != nullptr && *pv != '\0') {   // M3 probe: one DFly2 block
+        if (!o.dfly2) {
+            std::fprintf(stderr, "maya-ds4: DS4_DFLY2_PROBE needs --drafter dfly2\n");
+            return 2;
+        }
+        char* pend = nullptr;
+        const long atok = std::strtol(pv, &pend, 10);
+        if (pend == pv || *pend != '\0' || atok < 0 || atok > 0x7fffffffL) {
+            std::fprintf(stderr, "maya-ds4: DS4_DFLY2_PROBE needs an anchor token id, not \"%s\"\n", pv);
+            return 2;
+        }
+        const char* pd = std::getenv("DS4_DFLY2_PROBE_DIR");
+        const std::string pdir = pd != nullptr && *pd != '\0' ? pd : "/tmp/dfly2-probe";
+        std::string perr;
+        if (!m.dfly2_probe((int) atok, pdir, perr)) {
+            std::fprintf(stderr, "maya-ds4: DFly2 probe: %s\n", perr.c_str());
+            return 1;
+        }
+    }
     if (const char* dl = std::getenv("DS4_DUMP_LAST")) {   // the prompt's last row of logits, <file>.<pass>
         std::vector<float> ll;
         std::FILE* f = m.logits(ll) ? std::fopen((std::string(dl) + "." + std::to_string(rep)).c_str(), "wb") : nullptr;
