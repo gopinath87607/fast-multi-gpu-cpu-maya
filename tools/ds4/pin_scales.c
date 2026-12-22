@@ -8,6 +8,13 @@
 #include <sys/stat.h>
 #include <errno.h>
 
+typedef struct {
+    void *p;
+    size_t len;
+    long pages;
+    unsigned char *vec;
+} PinMap;
+
 int main(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : "/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw";
     char tpath[1024];
@@ -39,6 +46,7 @@ int main(int argc, char **argv) {
     }
     fclose(f);
     const long page = sysconf(_SC_PAGESIZE);
+    PinMap maps[8]; int nm = 0;
     for (int i = 0; i < n; ++i) {
         char path[1024];
         snprintf(path, sizeof path, "%s/%s", root, names[files[i]]);
@@ -55,7 +63,31 @@ int main(int argc, char **argv) {
         int rc = mlock(p, len);
         printf("pin_scales: %s locked=%s %.2f GB sum=%u\n", path, rc ? strerror(errno) : "yes", (double)len/1e9, (unsigned)sum);
         fflush(stdout);
+        long pages = (long)((len + (size_t)page - 1) / (size_t)page);
+        maps[nm].p = p; maps[nm].len = len; maps[nm].pages = pages;
+        maps[nm].vec = calloc((size_t)pages, 1);
+        if (!maps[nm].vec) { perror("calloc"); return 1; }
+        nm++;
     }
     printf("pin_scales: done, sleeping\n"); fflush(stdout);
-    for (;;) pause();
+    volatile unsigned char sink = 0;
+    for (;;) {
+        sleep(5);
+        for (int i = 0; i < nm; ++i) {
+            if (mincore(maps[i].p, maps[i].len, maps[i].vec) != 0) {
+                perror("mincore");
+                continue;
+            }
+            long miss = 0;
+            unsigned char *b = (unsigned char *)maps[i].p;
+            for (long pg = 0; pg < maps[i].pages; ++pg)
+                if (!(maps[i].vec[pg] & 1)) { sink += b[(size_t)pg * (size_t)page]; miss++; }
+            if (miss) {
+                int rc = mlock(maps[i].p, maps[i].len);
+                printf("pin_scales: restored %ld pages on map %d, mlock=%s\n",
+                       miss, i, rc ? strerror(errno) : "yes");
+                fflush(stdout);
+            }
+        }
+    }
 }

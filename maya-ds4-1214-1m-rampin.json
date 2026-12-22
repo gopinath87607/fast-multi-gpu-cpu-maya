@@ -25,7 +25,10 @@
     "--ablate-default",
     "off",
     "--dspark-conf",
-    "0.60"
+    "0.60",
+    "--expert-profile",
+    "/home/gopi/strata-deepseek4/data/expert-profile-1214-2.9bpw-workload.bin",
+    "--profile-readonly"
   ],
   "cwd": "/home/gopi/strata-deepseek4",
   "tokenizer": "/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw/maya-ds4/tokenizer",
@@ -38,7 +41,7 @@
   ],
   "env": {
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-    "DS4_ENGRAM_CACHE_MB": "1536",
+    "DS4_ENGRAM_CACHE_MB": "8192",
     "MAYA_DS4_DRAFT_VRAM": "32",
     "DS4_RING_MB": "320,384,384,320",
     "DS4_FLOW_COPY_DMA": "1",
@@ -91,7 +94,10 @@
     "DS4_ATTN_SLAB_MB": "16",
     "DS4_W16_MB": "32",
     "DS4_X3_FAT_ROWS": "64",
-    "MAYA_DS4_LOAD_CHECKS": "0"
+    "MAYA_DS4_LOAD_CHECKS": "0",
+    "DS4_ENGRAM_THREADS": "64",
+    "DS4_RECENT_FIT": "2",
+    "MAYA_DS4_RESTORE_TAIL": "0"
   },
   "sampling": {
     "temperature": 1.0,
@@ -106,7 +112,7 @@
     "/usr/local/cuda-13.2/targets/x86_64-linux/lib"
   ],
   "port": 8080,
-  "log": "/home/gopi/strata-deepseek4/maya-ds4-1214-2.9bpw.log",
+  "log": "/home/gopi/strata-deepseek4/maya-ds4-1214-1m-rampin.log",
   "installer": {
     "thinking_budget_set": true,
     "as_set_up": {
@@ -119,7 +125,7 @@
       ],
       "env": {
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "DS4_ENGRAM_CACHE_MB": "1536",
+        "DS4_ENGRAM_CACHE_MB": "8192",
         "MAYA_DS4_DRAFT_VRAM": "32",
         "DS4_RING_MB": "320,384,384,320",
         "DS4_FLOW_COPY_DMA": "1",
@@ -172,7 +178,10 @@
         "DS4_ATTN_SLAB_MB": "16",
         "DS4_W16_MB": "32",
         "DS4_X3_FAT_ROWS": "64",
-        "MAYA_DS4_LOAD_CHECKS": "0"
+        "MAYA_DS4_LOAD_CHECKS": "0",
+        "DS4_ENGRAM_THREADS": "64",
+        "DS4_RECENT_FIT": "2",
+        "MAYA_DS4_RESTORE_TAIL": "0"
       },
       "images": true,
       "reserve_mib": 450,

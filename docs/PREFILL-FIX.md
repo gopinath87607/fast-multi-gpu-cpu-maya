@@ -17,8 +17,9 @@ slots and, measured with the same pinned experts and same ~25 GB Engram reads:
 any deliberate profile-refresh experiment.
 
 Also fixed in `tools/ds4/start-ds4-1m-fast.sh`: a stale `pin_experts.log` containing `all locked`
-from a previous launch could satisfy the wait before the new pin had locked the pages.  The log is
-now truncated before launching the pin and the script waits until `Mlocked` is back above 150M kB.
+from a previous launch could satisfy the wait before the new pin had locked the pages.  The current
+launcher uses RAM-pinned experts + `pin_scales`, stops any old `pin_experts`, and waits for the scale
+lock (`Mlocked` ≥ 5.5M kB) before starting the engine.
 
 Tested and rejected for prefill: `MAYA_DS4_EG_RANDOM=1` (295 s),
 `DS4_ENGRAM_PREFETCH=1` with fixed chunk lookahead (serializes the tables) and deeper engine-side
@@ -32,18 +33,51 @@ On a cold Engram table every lookup reads two 4 KB pages: the 256-byte weight ro
 Engram layers 1 and 14) from stalling the other GPUs.
 
 - `tools/ds4/pin_scales.c` / `pin_scales`: maps, touches and `mlock`s the two `.engram.embed.scale`
-  ranges under `numactl --interleave=0,1`; stays alive like `pin_experts`.
-- `tools/ds4/start-ds4-1m-fast.sh` starts/checks both pin daemons and waits for `Mlocked` ≥ 205M kB.
+  ranges under `numactl --interleave=0,1`; stays alive and checks `mincore` every 5 s, re-faulting
+  and re-locking the ranges if memory pressure ever reclaims pages.
+- `tools/ds4/start-ds4-1m-fast.sh` now launches the **RAM-pinned expert** config
+  (`maya-ds4-1214-1m-rampin.json`, `--mmap-experts off`), stops any page-cache `pin_experts`,
+  checks the scale pin is alive with `Mlocked` ≥ 5.5M kB, drops clean page-cache copies of the
+  model files to avoid double-residency swap, and then execs the server.
 
 Measured 62,055-token cold prompt (stock engine, direct/ordered prefetch off):
 
 | setup | wall | disk read | GPU stalls |
 | --- | --- | --- | --- |
-| experts only | 131.2 s | 13.78 GB | GPU0/GPU2 stall on Engram chunks |
-| experts + scales pinned | **60.6 s (1,024 tok/s)** | **8.35 GB** | only first-chunk startup; all GPUs busy after |
+| experts only (page cache) | 131.2 s | 13.78 GB | GPU0/GPU2 stall on Engram chunks |
+| experts + scales pinned (page cache) | **60.6 s (1,024 tok/s)** | **8.35 GB** | only first-chunk startup; all GPUs busy after |
+| **RAM-pinned experts + scales** | **55.2 s (1,125 tok/s)** | **8.34 GB** | **only 2–4 s startup; 4 GPUs busy after** |
 
 Note: the NVMe here shows large run-to-run random-read variance (fio 4K QD64/QD256 from ~8k to
 ~65k IOPS); compare timings with the disk state in mind.
+
+### RAM-pinned experts + scale pin (current fast launcher)
+
+`maya-ds4-1214-1m-rampin.json` uses the old RAM-resident expert copy (`--mmap-experts off`,
+`DS4_EXL3_STREAM=2`, `AUTO=1`, `DS4_PACKED_INTERLEAVE=2`) with the clean seed profile
+(`--profile-readonly`), the 8 GB Engram row cache and 64 reader threads.  `pin_scales` keeps the
+6 GB scale tables resident; no `pin_experts` page-cache daemon is used, so experts no longer
+compete with Engram page cache.
+
+Verified on the 4-GPU FastMaya rig (no engine swap, no engine swap-out):
+
+| workload | page-cache experts + scales | **RAM-pinned experts + scales** |
+| --- | --- | --- |
+| short decode 512 tok, mean code/ocean | 18.91 tok/s | **18.86 tok/s** (code 19.97, ocean 17.75) |
+| short decode hit / CPU lane | 70.8% / 29.3% | **75.2% / 24.9%** |
+| cold **62,055** tok prefill | 60.7 s = 1,023 tok/s | **55.2 s = 1,125 tok/s** |
+| decode at 62K context, 64 tok | — | **21.22 tok/s** (3.02 s) |
+| cold **450,004** tok prefill | 498.1 s = 903 tok/s | **384.6 s = 1,170 tok/s** |
+| decode at 450K context, 64 tok | 12.66 tok/s (5.05 s) | **24.91 tok/s** (2.57 s) |
+| disk read 450K | 45.5 GB | 45.7 GB |
+| engine `VmSwap` | 0 kB | **0 kB** |
+
+GPU checks (`nvidia-smi dmon -s pucm -d 1`): the 60K capture showed GPU0/GPU2 idle only for the
+first 2–4 startup samples, then all four GPUs at 100%; a 450K tail capture (26 s) had **zero**
+idle samples on any GPU.  The previous 131 s / 498 s runs stalled for tens of seconds per chunk.
+RAM-pin load is cold (~200 GB anonymous copy, ~430 s from this NVMe at ~0.5 GB/s); the launcher
+drops file page cache first so load uses **0 kB swap** (verified `SwapFree` delta 0).  The
+450K run had only ~3.7 MB of system swap-out from desktop apps; engine `VmSwap` stayed 0 kB.
 
 ## Cause
 
@@ -89,11 +123,17 @@ tokens / ~30 s).  So both sources must be addressed:
 
 ## Notes
 
-- A cold page-cache start (after dropping caches / reboot) takes several minutes to read the
-  199 GB of weights from NVMe; the launcher now warms them with 32 sequential streams
-  (~4–5 min at ~800 MB/s), then pins (~25 s) and starts the engine (~15 s).  Once the pin helper
-  has locked them, restarts are fast (~15–20 s).
-- `drop_caches` alone does not remove the 208 GB of mlocked pages; for a true cold start kill
-  `pin_experts` first (`pkill -x pin_experts`) and then drop caches.
-- Start with `tools/ds4/start-ds4-1m-fast.sh`; the plain server command still works for decode but
-  will not pin experts unless the pin helper is running.
+- `tools/ds4/start-ds4-1m-fast.sh` now launches `maya-ds4-1214-1m-rampin.json` with
+  `--mmap-experts off`: the engine copies the ~200 GB expert set into anonymous RAM at startup
+  (~430 s when file page cache is cold, ~0.5 GB/s on this NVMe), while `pin_scales` locks the
+  6 GB Engram scale tables.  File page cache is dropped before the copy so the old 213 GB expert
+  page-cache pin cannot coexist with the 200 GB anonymous copy (the earlier double-residency
+  attempt pushed ~9 GB into swap).  Verified load with zero swap growth and engine `VmSwap: 0 kB`.
+- The previous page-cache configs (`maya-ds4-1214-1m.json`, `-fast.json`) remain available for
+  comparison: they need `pin_experts` + scales pinned and keep the 8 GB Engram row cache, but
+  measured 903 tok/s prefill / 12.66 tok/s decode at 450K versus **1,170 tok/s / 24.91 tok/s** with
+  the RAM-pinned config.
+- `drop_caches` alone does not remove the 208 GB of mlocked pages; for a true cold page-cache start
+  kill `pin_experts` first (`pkill -x pin_experts`) and then drop caches.  For the RAM-pinned
+  launcher the script stops `pin_experts` automatically and uses `POSIX_FADV_DONTNEED` on the
+  model files before starting the engine.

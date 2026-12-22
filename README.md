@@ -26,7 +26,7 @@ MIT licensed. Copyright © 2026 Gopi (`gopinath87607`) — see [Credits, Attribu
 | Model | Config highlights | Code (`87` PF / `600` dec) | Prose (`94` PF / `600` dec) | `21.2K` PF (`19.3K` read / `300` dec) | `120K+` Fresh PF | Vision (`227` PF / `256` dec) | Overall Decode |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **DeepSeek-V4.1-Flash-1214 EXL3 1.60bpw** | `DS4_SPLIT=4,6,6,5,8@0,2@1,1@2,8@3`, `RING=512,512,384,512`, `SLAB=32,32,24,32`, `W16=64,64,48,64`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=2,2,2,2`, `CE=0`, `AVX2_SHUF=1` | **45.6 / 24.86 tok/s** | **44.0 / 24.89 tok/s** | **1,101.0 / 23.21 tok/s** (**+23.1%** vs `894.7`) | **1,777.9 tok/s** (`121.3K` read, `68.3 s`, **23.99 tok/s** @ 121K) | **46.6 / 22.80 tok/s** | **24.25 tok/s** (`93.5K` trace: **1,663.3–1,678.0 tok/s**, **+29.8–31.0%** vs `1,281.4`) |
-| **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3`, `RING=320,384,384,320`, `SLAB=16`, `W16=32`, `ENGRAM=1536`, `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `CE=0`, `AVX2_SHUF=1` | **29.9 / 18.36 tok/s** | **28.1 / 20.16 tok/s** | **749.9 / 17.28 tok/s** (**+7.0%** vs `701.0`) | **1,288.9 tok/s** (`121.3K` read, `94.2 s`) | **33.8 / 16.64 tok/s** | **18.45 tok/s** (`93.5K` trace: **1,169.5 tok/s**, **+8.3%** vs `1,079.7`) |
+| **DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw** | `DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3`, `RING=320,384,384,320`, `SLAB=16`, `W16=32`, `ENGRAM=1536` (`8192` RAM-pin), `X3_FAT=64`, `STREAM=2`, `AUTO=1`, `PEER_MAX=1`, `CE=0`, `AVX2_SHUF=1`, `--mmap-experts off` (**RAM-pinned** launcher) | **29.9 / 18.36 tok/s** | **28.1 / 20.16 tok/s** | **749.9 / 17.28 tok/s** (**+7.0%** vs `701.0`) | **1,288.9 tok/s** (`121.3K` read, `94.2 s`); **RAM-pin: 1,124.6 tok/s @ 62K cold, 1,169.9 tok/s @ 450K** | **33.8 / 16.64 tok/s** | **18.45 tok/s** (`93.5K` trace: **1,169.5 tok/s**, **+8.3%** vs `1,079.7`); **RAM-pin short 18.86 tok/s**, **24.91 tok/s @ 450K** |
 | **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
 | **Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`)** | `4 GPUs` het-DP `10,9,10,11`, `1M` ctx, `--kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --promote 4 --eprof 1 --spec auto --lookup-max-t 12 --vision 1`, NUMA `22.31+22.31 GiB / 13+13t` | **49.86 tok/s** Base (`pp256`, **`+49.0%`** vs `33.47`) / **55.13 tok/s** Spec (`code`) | **49.17 tok/s** (`temp=1.0`, **`59.29`** peak) | `10K+3K`: **1,403.0 / 42.05 tok/s** · `439/476` KV reuse | `4K`: **869.3** · `64K`: **2,999.8** · `300K`: **3,342.5 tok/s** (**43.76 tok/s** @ `10K` dec) | `420x280`: **278.4 / 31.38 tok/s** (`0B` perm VRAM) | **46.9–55.13 tok/s** (`92.0%` warm `.nc_eprof` hit, `0.0%` idle CPU, `VmSwap: 0 kB`) |
 | **Mistral 5 NemoChonk-Flash-422B (`TTGAI`, `strata-nemochonk`)** | `4 GPUs` auto-DP `11,18,15,8`, `1M` ctx, `--chunk 4096 --promote 0 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --mtp 0 --spec auto --lookup-max-t 16 --spec-max 15`, `STRATA_NC_PIN_HOST=0`, `STRATA_NC_MOE_TASK_CAP=8192` | **11.77 tok/s** plain (`code_sanity`) | **14.35–16.39 tok/s** verbatim Suffix copy (`85–99%` accept) | `9K`: **406.1 tok/s** (`18K`: **560.4 tok/s**) | `18K`: **560.4 tok/s** (`chunk=4096`, `1,189/18,432` VRAM exp) | `--vision 1` enabled | **11.77 tok/s** plain / `14.4–16.4` copy (`VmRSS=181.7 GB`, `VmSwap=0 kB`) |
@@ -204,6 +204,34 @@ PORT=9000 ./run.sh          # custom port
 > [!IMPORTANT]
 > On `2.9bpw` (~198 GB trunk + Engram), keep ~240+ GiB RAM free (avoid heavy VMs running alongside it)
 > so the engine holds `VmSwap: 0 kB`.
+
+### Run DeepSeek-V4.1-Flash 2.9bpw (`1M` Context, Fast RAM-Pinned Launcher)
+
+The tuned 1M launcher uses RAM-pinned experts (`--mmap-experts off`), an 8 GB Engram row cache,
+the clean read-only expert profile, and 6 GB pinned Engram FP8 scale tables
+(`tools/ds4/pin_scales` + `tools/ds4/start-ds4-1m-fast.sh`):
+
+```bash
+cd /home/gopi/strata-deepseek4
+tools/ds4/start-ds4-1m-fast.sh
+```
+
+- The launcher stops any page-cache `pin_experts` daemon, pins the two Engram scale tables in RAM,
+  drops clean model page cache to prevent double-residency swap, and starts
+  `maya-ds4-1214-1m-rampin.json`.  Startup copies ~200 GB of experts into anonymous RAM
+  (~7 min on this NVMe when page cache is cold); keep `VmSwap: 0 kB`.
+- The scale pin removes half of the random 4 KB Engram reads that previously stalled GPU0/GPU2
+  (Engram layers 1 and 14) and has a `mincore` watchdog to re-lock any reclaimed pages.
+- **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**
+  - Cold **62,055-token** prompt: **55.2 s = 1,124.6 tok/s** prefill, 8.34 GB disk read; **21.22 tok/s**
+    decode at 62K context.
+  - Cold **450,004-token** prompt: **384.6 s = 1,169.9 tok/s** prefill, 45.7 GB disk read;
+    **24.91 tok/s** decode at 450K context (vs 903 tok/s / 12.66 tok/s with page-cache experts).
+  - Short decode (512 tokens, code/ocean): **19.97 / 17.75 tok/s**, mean **18.86 tok/s**,
+    expert-cache hit 75.2%, CPU-lane share 24.9%.
+  - GPU checks: no Engram stalls after startup (all four GPUs at 100%; 60K cold run 55.2 s vs
+    131 s before scale pinning; 450K decode 24.91 tok/s vs 12.66 tok/s).
+- Details and the page-cache comparison: [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md).
 
 ### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)
 
