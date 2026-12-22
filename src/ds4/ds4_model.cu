@@ -91,6 +91,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -573,6 +574,18 @@ struct Geo {
     // the DSpark drafter (the checkpoint's mtp.* blocks): a block of [seed, noise x (block - 1)] through n_mtp blocks
     int n_mtp = 0, d_block = 0, d_noise = 0, d_rank = 0, d_n_exp = 0, d_k = 0;
     std::vector<int> d_targets;
+    // the DFly2 drafter (tools/ds4/dfly2_pack.py's dfly2.* rows; docs/DFLY2-HOOKS.md §1.5): M1 parses and validates
+    // the config and captures the target context; no DFly2 weights are loaded yet
+    bool dfly2 = false;   // set by Impl::load once Options::dfly2 and the pack's dfly2.* config validated
+    std::string df_kind;
+    int df_stages = 0, df_block = 0, df_mask = -1, df_dim = 0, df_ff = 0, df_n_exp = 0, df_k = 0, df_shared = 0,
+        df_heads = 0, df_kv_heads = 0, df_hd = 0, df_q_lora = 0, df_o_lora = 0, df_o_groups = 0, df_win = 0,
+        df_ix_topk = 0, df_hc = 0, df_sinkhorn = 0, df_causal = 1, df_single_pass = 0, df_sample_anchor = 0,
+        df_has_conf = 0;
+    float df_eps = 0.0f, df_hc_eps = 0.0f, df_route_scale = 1.0f;
+    double df_rope_theta = 0.0, df_factor = 1.0, df_orig_ctx = 0.0, df_beta_fast = 32.0, df_beta_slow = 1.0;
+    std::vector<int> df_targets, df_target_index, df_ratios;
+    std::vector<float> df_clamp_exp, df_clamp_shexp;
 
     void from(const Pack& p) {
         vocab = (int) p.num("vocab_size", 0), dim = (int) p.num("hidden_size", 0);
@@ -598,6 +611,50 @@ struct Geo {
         d_block = (int) p.num("dspark_block_size", 0), d_noise = (int) p.num("dspark_noise_token_id", 0);
         d_rank = (int) p.num("dspark_markov_rank", 0), d_n_exp = (int) p.num("dspark_n_routed_experts", 0);
         d_k = (int) p.num("dspark_num_experts_per_tok", 0), d_targets = p.list("dspark_target_layer_ids");
+        // the DFly2 drafter's config (dfly2_pack.py writes dfly2.<dflash key> lines; exact keys in the pack's ds4.txt)
+        dfly2 = false;
+        df_kind = p.str("dfly2.kind");
+        df_stages = (int) p.num("dfly2.block_count", 0), df_block = (int) p.num("dfly2.block_size", 0);
+        df_mask = (int) p.num("dfly2.mask_token_id", -1);
+        df_dim = (int) p.num("dfly2.embedding_length", 0);
+        df_ff = (int) p.num("dfly2.expert_feed_forward_length", p.num("dfly2.feed_forward_length", 0));
+        df_n_exp = (int) p.num("dfly2.expert_count", 0), df_k = (int) p.num("dfly2.expert_used_count", 0);
+        df_shared = (int) p.num("dfly2.expert_shared_count", 0);
+        df_route_scale = (float) p.num("dfly2.expert_weights_scale", 1.0);
+        df_heads = (int) p.num("dfly2.attention.head_count", 0);
+        df_kv_heads = (int) p.num("dfly2.attention.head_count_kv", 0);
+        df_hd = (int) p.num("dfly2.attention.key_length", 0);
+        df_q_lora = (int) p.num("dfly2.attention.q_lora_rank", 0);
+        df_o_lora = (int) p.num("dfly2.attention.output_lora_rank", 0);
+        df_o_groups = (int) p.num("dfly2.attention.output_group_count", 0);
+        df_win = (int) p.num("dfly2.attention.sliding_window", 0);
+        df_ix_topk = (int) p.num("dfly2.attention.indexer.top_k", 0);
+        df_eps = (float) p.num("dfly2.attention.layer_norm_rms_epsilon", 0.0);
+        df_causal = (int) p.num("dfly2.attention.causal", 1);
+        df_hc = (int) p.num("dfly2.hyper_connection.count", 0);
+        df_hc_eps = (float) p.num("dfly2.hyper_connection.epsilon", 0.0);
+        df_sinkhorn = (int) p.num("dfly2.hyper_connection.sinkhorn_iterations", 0);
+        df_single_pass = (int) p.num("dfly2.hyper_connection.single_pass", 0);
+        df_sample_anchor = (int) p.num("dfly2.sample_from_anchor", 0);
+        df_has_conf = (int) p.num("dfly2.has_confidence_head", 0);
+        df_rope_theta = p.num("dfly2.rope.freq_base", 0.0);
+        df_factor = p.num("dfly2.rope.scaling.factor", 1.0);
+        df_orig_ctx = p.num("dfly2.rope.scaling.original_context_length", 0.0);
+        df_beta_fast = p.num("dfly2.rope.scaling.yarn_beta_fast", 32.0);
+        df_beta_slow = p.num("dfly2.rope.scaling.yarn_beta_slow", 1.0);
+        df_targets = p.list("dfly2.target_kv_layers");
+        df_target_index = p.list("dfly2.target_index_layers");
+        df_ratios = p.list("dfly2.attention.compress_ratios");
+        const auto flist = [&](const std::string& k) {
+            std::vector<float> v;
+            std::stringstream ss(p.str(k));
+            std::string x;
+            while (std::getline(ss, x, ','))
+                if (!x.empty()) v.push_back((float) std::atof(x.c_str()));
+            return v;
+        };
+        df_clamp_exp = flist("dfly2.swiglu_clamp_exp");
+        df_clamp_shexp = flist("dfly2.swiglu_clamp_shexp");
         // the DSpark blocks: an EXL3 pack's, or a GGUF pack's from DeepSeek's checkpoint (tools/ds4/drafter_pack.py)
         n_mtp = d_block > 0 && (int) ratios.size() > nl &&
                         (p.get("mtp.0.attn.wq_a.trellis") != nullptr || p.get("mtp.0.attn.wq_a.weight") != nullptr)
@@ -701,6 +758,11 @@ struct Dev {
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
+    // (--drafter dfly2, M1) target-context capture: the target layers' indexer picks ring [df_stages][kDfPickRing]
+    // [topk_stride()] ints on each device that holds one (L[df_targets[st]].dev); the head device's final-normed
+    // hidden row before the anchor, float[dim]
+    int* df_picks = nullptr;
+    float* df_prev_hidden = nullptr;
     // (DS4_DRAFT_DEV) a device that holds DSpark blocks: the drafter's main_proj / main_norm (each block device seeds
     // its own blocks' rings from the taps), and the event its last read of h_taps recorded (the next taps wait for
     // every block device's: wait_seed)
@@ -960,6 +1022,10 @@ struct Layer {
     std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
     int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
     bool mtp = false;         // a DSpark block (index stage = il - n_layers)
+    // (--drafter dfly2) a DFly2 stage layer (later milestones) / one of the DFly2 target layers 28/32/36 whose indexer
+    // picks and final-normed hidden the M1 capture hooks read (df_stage: its DFly2 stage index, -1: not a target)
+    bool dfly2 = false;
+    int df_stage = -1, df_target = -1;
     bool back = false;        // DS4_SPLIT's n@g: the first of the trunk's last layers on a group that ran earlier ones
     bool kv_src = false, ix_src = false, owns_k = false, cand_src = false, uses_cand = false;
     int src = -1;      // the kv source whose compressed KV this layer reads (index into Impl::srcs)
@@ -1421,6 +1487,18 @@ struct Model::Impl {
     static bool helper_copy_fail(int, void*, const void*, size_t) { return false; }   // (DS4_FLOW_HELPER_FAIL=copy)
     std::vector<int> draft_gpu;       // DS4_DRAFT_GPU: each block's selected device, across TP groups
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
+    // (--drafter dfly2, M1) target-context state: the latest captured target layers' picks ring rows and the
+    // final-normed hidden row before the next position.  Only one conversation (no --parallel) for now; invalidated by
+    // reset() / restore() / slot_load() and by any pass that does not capture, and refreshed by every prompt pass,
+    // verify window or plain step.  anchor = hidden_row + 1 = the position the next draft would start from.
+    static constexpr int kDfPickRing = 16;
+    static constexpr int kDfStages = 3;
+    struct Dfly2State {
+        bool valid = false;
+        int64_t anchor = 0;                  // A: the next position (hidden_row + 1)
+        int64_t hidden_row = -1;             // the row df_prev_hidden holds (A - 1)
+        int64_t picks_row[kDfStages] = {-1, -1, -1};   // the row each stage's picks ring row holds (A - 1)
+    } dfs;
     // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
     // drafter's routing (the async path's route_publish / route_pair) add route_prior to the selection score of each
     // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
@@ -4257,6 +4335,51 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        // --drafter dfly2 (M1): validate the pack's dfly2.* config (tools/ds4/dfly2_pack.py) against this target and
+        // turn the target-context capture on.  Without --drafter dfly2 any dfly2.* rows are ignored.
+        g.dfly2 = false;
+        if (o.dfly2) {
+            if (o.seqs > 1) {
+                err = "--drafter dfly2 does not support --parallel yet (the DFly2 context is per conversation)";
+                return false;
+            }
+            if (part_srv || front_only || !o.remote_part.empty()) {
+                err = "--drafter dfly2 does not support the pool (--remote-part / --part-serve / MAYA_MIXED_FRONT) yet";
+                return false;
+            }
+            if (g.df_kind != "dfly2") {
+                err = o.pack + ": no DFly2 drafter config (dfly2.kind \"" + g.df_kind + "\"): build the pack with "
+                      "tools/ds4/dfly2_pack.py";
+                return false;
+            }
+            if (g.df_stages != 3 || g.df_block != 6) {
+                err = "DFly2: expected 3 stages (dfly2.block_count) and block size 6 (dfly2.block_size), got " +
+                      std::to_string(g.df_stages) + " and " + std::to_string(g.df_block);
+                return false;
+            }
+            const std::vector<int> want_t = {28, 32, 36};
+            if (g.df_targets != want_t || g.df_target_index != want_t) {
+                err = "DFly2: expected target_kv_layers and target_index_layers 28,32,36";
+                return false;
+            }
+            for (int t : g.df_targets) {
+                if (t < 0 || t >= g.nl) {
+                    err = "DFly2: target layer " + std::to_string(t) + " is outside the target's " +
+                          std::to_string(g.nl) + " layers";
+                    return false;
+                }
+                if (g.ratios[(size_t) t] != 1) {
+                    err = "DFly2: target layer " + std::to_string(t) + " has compress ratio " +
+                          std::to_string(g.ratios[(size_t) t]) + " (DFly2 needs ratio-1 target layers)";
+                    return false;
+                }
+            }
+            g.dfly2 = true;
+            std::fprintf(stderr,
+                         "ds4: DFly2 target context: %d stages, block %d, target layers %d/%d/%d (M1: picks + "
+                         "prev_hidden capture, no drafts)\n",
+                         g.df_stages, g.df_block, g.df_targets[0], g.df_targets[1], g.df_targets[2]);
+        }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -4862,6 +4985,13 @@ struct Model::Impl {
                 l.k_exp = o.experts;
             }
             l.ratio = g.ratios[(size_t) il];
+            if (g.dfly2 && !l.mtp) {   // the DFly2 target layers 28/32/36: tag them with their stage index
+                const auto dft = std::find(g.df_targets.begin(), g.df_targets.end(), il);
+                if (dft != g.df_targets.end()) {
+                    l.df_stage = (int) (dft - g.df_targets.begin());
+                    l.df_target = il;
+                }
+            }
             if (l.mtp) {   // window attention only: no compressor, indexer or Engram
                 if (l.ratio != 0 || l.n_exp <= 0 || l.k_exp <= 0 || l.k_exp > kPicks) {
                     err = l.name + ": a DSpark block of compress ratio " + std::to_string(l.ratio) + ", " +
@@ -4896,6 +5026,31 @@ struct Model::Impl {
             auto eg = std::find(g.eg_layers.begin(), g.eg_layers.end(), il);
             if (eg != g.eg_layers.end()) l.eg = (int) (eg - g.eg_layers.begin());
             if (!expert_layout(l, err)) return false;
+        }
+        if (g.dfly2) {   // every target layer tagged, and each with its indexer reading the common KV source
+            std::vector<int> seen((size_t) g.df_stages, 0);
+            int src0 = -2;
+            for (const Layer& l : L) {
+                if (l.df_stage < 0) continue;
+                if (!l.ix_src || l.src < 0 || l.ik_src != l.src) {
+                    err = "DFly2: target layer " + std::to_string(l.il) + " needs its indexer (ix_src " +
+                          std::to_string(l.ix_src) + ", source " + std::to_string(l.src) + ", index source " +
+                          std::to_string(l.ik_src) + ")";
+                    return false;
+                }
+                if (src0 == -2) src0 = l.src;
+                else if (l.src != src0) {
+                    err = "DFly2: target layers do not share one compressed-KV source";
+                    return false;
+                }
+                seen[(size_t) l.df_stage] = 1;
+            }
+            for (int st = 0; st < g.df_stages; ++st)
+                if (!seen[(size_t) st]) {
+                    err = "DFly2: target layer " + std::to_string(g.df_targets[(size_t) st]) +
+                          " is not a trunk layer of this pack";
+                    return false;
+                }
         }
 
         // the split: each layer's dense weights + its experts, the head on the last GPU
@@ -5060,6 +5215,14 @@ struct Model::Impl {
             }
             head_dev = L[(size_t) g.nl - 1].dev;
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
+            if (g.dfly2) {   // (M1: a target layer in a tensor-parallel group has partial heads; capture needs it whole)
+                for (const Layer& l : L)
+                    if (l.df_stage >= 0 && groups[(size_t) l.grp].mem.size() > 1) {
+                        err = "DFly2: target layer " + std::to_string(l.il) + " is in a tensor-parallel group of " +
+                              std::to_string(groups[(size_t) l.grp].mem.size()) + " GPUs; use --tp 1";
+                        return false;
+                    }
+            }
         }
         // the dense weights (attention, the shared experts, the head) always live in VRAM - only the routed experts
         // can go to RAM, the CPU lane or the disk - so a GPU whose free memory cannot hold its layers' dense weights
@@ -5308,6 +5471,14 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
+            if (g.dfly2) {   // (M1) the target-context capture: picks ring on each target layer's device, hidden on head
+                bool target_dev = false;
+                for (int t : g.df_targets) target_dev = target_dev || L[(size_t) t].dev == (int) di;
+                if (target_dev &&
+                    !dalloc(d, d.df_picks, (size_t) g.df_stages * kDfPickRing * topk_stride(), err))
+                    return false;
+                if ((int) di == head_dev && !dalloc(d, d.df_prev_hidden, (size_t) D, err)) return false;
+            }
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
@@ -11596,6 +11767,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::snprintf(line, sizeof line, "ds4: %d routed experts on the CPU lane (%.1f GB of RAM, %d NUMA parts), %d threads\n", nh,
                           hb_ / 1e9, NH, cpu_threads());
         s << line;
+        if (g.dfly2)
+            s << "ds4: DFly2 target context capture: " << g.df_stages << " stages, block " << g.df_block
+              << ", target layers " << g.df_targets[0] << "/" << g.df_targets[1] << "/" << g.df_targets[2]
+              << " (M1: picks + prev_hidden, no drafts)\n";
         return s.str();
     }
 
@@ -12019,6 +12194,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     void reset() {
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
+        dfs = Dfly2State{};   // (--drafter dfly2) no conversation: the captured context is gone
         if (kg_on && !sqs.empty()) sqs[(size_t) sq_bound].pos = 0;   // (kg_pos: the parked copy is not this conversation's)
         if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         toks.clear();
@@ -12181,6 +12357,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             cudaStreamSynchronize(d.st);
         }
         pos = c.pos;
+        dfs = Dfly2State{};   // (--drafter dfly2) the restored state has no captured context: the next pass refreshes it
         if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -12353,6 +12530,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (!ok && wrote) p.reset();
             }
         } guard{*this, wrote, ok};
+        dfs = Dfly2State{};   // (--drafter dfly2) a loaded slot carries no captured context: the next pass refreshes it
         const auto room = [&](size_t b) { return b <= bytes && off <= bytes - b; };
         uint64_t magic = 0, il = 0, n = 0;
         if (!room(16)) {
@@ -12600,7 +12778,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         };
         std::ostringstream id;
         id << "maya-ds4-session-2 engine=" << MAYA_VERSION << " mtp=" << g.n_mtp << " dim=" << g.dim << " hd=" << g.hd
-           << " win=" << g.win << " ratios=";
+           << " win=" << g.win;
+        if (g.dfly2) id << " dfly2=" << g.df_stages;   // (only in DFly2 mode: normal slots' identity is unchanged)
+        id << " ratios=";
         for (int r : g.ratios) id << r << ",";
         id << " kv=";
         for (int v : g.kv_src) id << v << ",";
@@ -22187,6 +22367,169 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::fprintf(stderr, "ds4 sample: %s\n", cudaGetErrorString(e));
         return -1;
     }
+
+    // ---- --drafter dfly2 (M1): target-context capture and dump (docs/DFLY2-HOOKS.md §2, docs/M1-IMPLEMENTATION.md)
+    // Copy T rows' indexer picks of target layer l into its stage's ring on stream s (the topk's stream: the copies
+    // follow it): row t at position p0 + t, min(ix_topk, (p0 + t + 1) / R) ints from picks + t * topk_stride().
+    bool dfly2_save_picks(Layer& l, Dev& d, int64_t p0, int T, int R, const int* picks, cudaStream_t s,
+                          std::string& err) {
+        if (!g.dfly2 || l.df_stage < 0 || d.df_picks == nullptr) return true;
+        const size_t stride = topk_stride();
+        const int st = l.df_stage;
+        for (int t = 0; t < T; ++t) {
+            const int64_t row = p0 + t;
+            const int np = std::min(g.ix_topk, (int) ((row + 1) / std::max(1, R)));
+            if (np <= 0) continue;
+            int* dst = d.df_picks + ((size_t) st * kDfPickRing + (size_t) (row % kDfPickRing)) * stride;
+            CK(cudaMemcpyAsync(dst, picks + (size_t) t * stride, (size_t) std::min(np, (int) stride) * 4,
+                               cudaMemcpyDeviceToDevice, s));
+        }
+        return true;
+    }
+    // Copy row xrow of the head device's d.x (final-normed hidden) into df_prev_hidden, and set the state to global row
+    // `row`: anchor = row + 1, all stages' picks from that row.  Queued on the head's stream; the next write of d.x is
+    // ordered after it (and the dump syncs before reading).
+    bool dfly2_commit_hidden(int xrow, int64_t row, std::string& err) {
+        if (!g.dfly2) return true;
+        Dev& hd = devs[(size_t) head_dev];
+        if (hd.df_prev_hidden == nullptr) {
+            err = "DFly2: the head device has no prev_hidden buffer";
+            return false;
+        }
+        cudaSetDevice(hd.id);
+        CK(cudaMemcpyAsync(hd.df_prev_hidden, hd.x + (size_t) xrow * g.dim, (size_t) g.dim * 4,
+                           cudaMemcpyDeviceToDevice, hd.st));
+        dfs.hidden_row = row;
+        dfs.anchor = row + 1;
+        for (int st = 0; st < kDfStages; ++st) dfs.picks_row[st] = row;
+        dfs.valid = true;
+        return true;
+    }
+    bool dfly2_ready() const {
+        if (!g.dfly2 || !dfs.valid || o.seqs > 1 || part_link()) return false;
+        if (dfs.anchor != pos || dfs.hidden_row != pos - 1 || pos < 1) return false;
+        for (int st = 0; st < g.df_stages && st < kDfStages; ++st)
+            if (dfs.picks_row[st] != pos - 1) return false;
+        return true;
+    }
+    // The M1 dump (little-endian, offsets in docs/M1-IMPLEMENTATION.md): prev_hidden[D] and each stage's npicks picks
+    // from the target layer's ring row picks_row[st] % kDfPickRing.  Window rows and source-20 ckv rows are a TODO.
+    bool dfly2_dump(const std::string& path, std::string& err) {
+        if (!g.dfly2) {
+            err = "DFly2 is not enabled (--drafter dfly2)";
+            return false;
+        }
+        if (!dfs.valid) {
+            err = "DFly2 context is not valid (no capture yet, or after reset / restore / slot load)";
+            return false;
+        }
+        if (g.df_stages != kDfStages || (int) g.df_targets.size() != kDfStages || g.dim <= 0) {
+            err = "DFly2: bad config for dump";
+            return false;
+        }
+        if (dfs.anchor != dfs.hidden_row + 1) {
+            err = "DFly2: inconsistent state (anchor " + std::to_string(dfs.anchor) + ", hidden row " +
+                  std::to_string(dfs.hidden_row) + ")";
+            return false;
+        }
+        const int D = g.dim;
+        // the capture lives on the head device (hidden) and each target layer's device (picks ring): let their work
+        // finish before the host reads (the dump is opt-in: its device waits are not a decode cost)
+        std::vector<int> used;
+        used.push_back(head_dev);
+        for (int t : g.df_targets) used.push_back(L[(size_t) t].dev);
+        for (int di : used) {
+            Dev& d = devs[(size_t) di];
+            cudaSetDevice(d.id);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "DFly2 dump: CUDA" + std::to_string(d.id) + " sync failed: " +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        Dev& hd = devs[(size_t) head_dev];
+        if (hd.df_prev_hidden == nullptr) {
+            err = "DFly2 dump: no prev_hidden buffer";
+            return false;
+        }
+        std::vector<float> prev((size_t) D);
+        cudaSetDevice(hd.id);
+        if (cudaMemcpy(prev.data(), hd.df_prev_hidden, (size_t) D * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = std::string("DFly2 dump: prev_hidden read failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        uint32_t npicks[kDfStages] = {0, 0, 0};
+        std::vector<int> picks[kDfStages];
+        for (int st = 0; st < kDfStages; ++st) {
+            const int64_t row = dfs.picks_row[st];
+            if (row != dfs.hidden_row) {
+                err = "DFly2 dump: stage " + std::to_string(st) + " picks row " + std::to_string(row) +
+                      " != hidden row " + std::to_string(dfs.hidden_row);
+                return false;
+            }
+            const int np = (int) std::min<int64_t>(g.ix_topk, row + 1);   // ratio-1 target layers: min(ix_topk, A)
+            npicks[st] = (uint32_t) std::max(0, np);
+            const int t = g.df_targets[(size_t) st];
+            const Dev& td = devs[(size_t) L[(size_t) t].dev];
+            if (td.df_picks == nullptr) {
+                err = "DFly2 dump: target layer " + std::to_string(t) + " has no picks ring";
+                return false;
+            }
+            picks[st].resize((size_t) npicks[st]);
+            if (npicks[st] > 0) {
+                const size_t stride = topk_stride();
+                const int* src = td.df_picks + ((size_t) st * kDfPickRing + (size_t) (row % kDfPickRing)) * stride;
+                cudaSetDevice(td.id);
+                if (cudaMemcpy(picks[st].data(), src, (size_t) npicks[st] * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("DFly2 dump: picks read failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+        }
+        // the header (little-endian; 92 bytes, all naturally aligned):
+        //   0  magic "DFLY2D1\0" (8)          40 int64 anchor              80 uint32 npicks[3]
+        //   8  uint32 version=1               48 int64 hidden_row          92 float32 prev_hidden[D]
+        //   12 uint32 stages=3                56 int64 picks_row[3]        .. int32 picks for stage 0, then 1, 2
+        //   16 uint32 dim                     80 ...
+        //   20 uint32 ix_topk
+        //   24 uint32 targets[3] (28,32,36)
+        //   36 uint32 reserved=0
+        const std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) {
+            err = "DFly2 dump: cannot write " + tmp + ": " + std::strerror(errno);
+            return false;
+        }
+        const auto wr = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+        const char magic[8] = {'D', 'F', 'L', 'Y', '2', 'D', '1', '\0'};
+        const uint32_t ver = 1, stages = (uint32_t) kDfStages, dim = (uint32_t) D, ixtk = (uint32_t) g.ix_topk;
+        const uint32_t tgts[3] = {(uint32_t) g.df_targets[0], (uint32_t) g.df_targets[1],
+                                  (uint32_t) g.df_targets[2]};
+        const uint32_t reserved = 0;
+        const int64_t anchor = dfs.anchor, hrow = dfs.hidden_row;
+        const int64_t prow[3] = {dfs.picks_row[0], dfs.picks_row[1], dfs.picks_row[2]};
+        bool ok = wr(magic, 8) && wr(&ver, 4) && wr(&stages, 4) && wr(&dim, 4) && wr(&ixtk, 4) && wr(tgts, 12) &&
+                  wr(&reserved, 4) && wr(&anchor, 8) && wr(&hrow, 8) && wr(prow, 24) && wr(npicks, 12) &&
+                  wr(prev.data(), (size_t) D * 4);
+        for (int st = 0; ok && st < kDfStages; ++st)
+            ok = ok && wr(picks[st].data(), (size_t) npicks[st] * 4);
+        ok = ok && std::fflush(f) == 0;
+        if (std::fclose(f) != 0) ok = false;
+        if (!ok || !os::replace_file(tmp, path)) {
+            std::remove(tmp.c_str());
+            err = "DFly2 dump: writing " + path + " failed";
+            return false;
+        }
+        return true;
+    }
+    // DS4_DFLY2_DUMP=<path>: write the captured context after each capture (the latest state wins); no-op without it
+    bool dfly2_dump_if_requested(std::string& err) {
+        if (!g.dfly2 || !dfs.valid) return true;
+        const char* p = std::getenv("DS4_DFLY2_DUMP");
+        if (p == nullptr || *p == 0) return true;
+        return dfly2_dump(p, err);
+    }
+
     // a pick's log-probabilities (lp_k >= 0 only; set_logprobs): its T tokens `ids` (lp_force in place of the last),
     // `rows` the T logit rows they came from on the head device, the penalty windows as the pick's (pen_rows from end0,
     // hist as there) -> lp_rows.  Called after the pick's own wait: its penalty rows and its token copy are done
@@ -22407,6 +22750,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         drafts_q = false;
         rollback(p0, T, m + 1);
         pp_mark(4);
+        if (g.dfly2) {   // (--drafter dfly2, M1) the kept row m: its final-normed hidden and target picks
+            if (!dfly2_commit_hidden(m, p0 + m, err)) return false;
+            if (!dfly2_dump_if_requested(err)) return false;
+        }
         if (!seed_drafter(p0, m + 1, 0, err)) return false;
         pp_mark(5);
         accepted = m;
@@ -23337,6 +23684,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                                             (int) cand_stride(), s);
                             }
                             topk(c.scores, ssr, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
+                        }
+                        // (--drafter dfly2, M1) this slab's target-layer picks into the stage's ring (on s, after topk)
+                        if (g.dfly2 && l.df_stage >= 0) {
+                            if (!dfly2_save_picks(l, d, pa, na, std::max(1, R), tk, s, err)) return false;
                         }
                     }
                 }
@@ -26397,6 +26748,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int cut_kl = 0, cut_rl = 0;   // (the last layer's cut)
         if (fp.skip >= 0) plan_cut(fp, g.nl - 1, cut_kl, cut_rl);
         const bool kv_only = fp.skip >= 0 && cut_kl >= k1;
+        if (g.dfly2 && took == n && run_end && after == 0 && !kv_only && !yielded && !part_link() && !part_run &&
+            !away(g.nl - 1)) {   // (M1) the prompt run's last row: d.x holds the last n_logits rows (or last block's)
+            const int hid_rows = logits_all ? ((T_last - 1) % kWin + 1) : n_logits;
+            if (hid_rows > 0) {
+                if (!dfly2_commit_hidden(hid_rows - 1, pos - 1, err)) return false;
+                if (!dfly2_dump_if_requested(err)) return false;
+            }
+        }
         const int nr = std::min(T_last, tap_cap);
         const double trc_warm = now_ms();
         if (run_end && took == n && !kv_only && !part_run && !seed_drafter(pos - nr, nr, 0, err)) return false;
@@ -26663,6 +27022,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         prof_collect(false);
         pos += T;
         st.tokens += T;
+        if (g.dfly2 && !spec_win && !part_link() && n_logits > 0) {   // (M1) the window's last row: hidden + picks
+            if (!dfly2_commit_hidden(n_logits - 1, pos - 1, err)) return false;
+            if (!dfly2_dump_if_requested(err)) return false;
+        }
         cache_tick(T);
         if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
         if (graphs_armed && graphs_on && !part_link()) {
@@ -28039,6 +28402,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                         }
                     }
                 }
+            }
+            // (--drafter dfly2, M1) the target layer's indexer picks for this window's rows, right after the topk branch
+            // (on stream s: MAYA_DS4_ATTN_OL's st2 when the indexer ran there)
+            if (g.dfly2 && l.df_stage >= 0 && l.ix_src && !skip_indexer && clen_max > 0) {
+                if (!dfly2_save_picks(l, d, p0, T, std::max(1, R), topk_r, s, err)) return false;
             }
             if (l.kv_src && ng > 0) {
                 Finish fc;
@@ -30469,6 +30837,8 @@ int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
 bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
+bool Model::dfly2_ready() const { return p_->dfly2_ready(); }
+bool Model::dfly2_dump(const std::string& path, std::string& err) { return p_->dfly2_dump(path, err); }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }

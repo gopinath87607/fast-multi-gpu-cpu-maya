@@ -53,6 +53,10 @@ struct Options {
     int experts = 0;                  // routed experts a token takes: the router's top n, renormalised (0: the model's)
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this
+    // (--drafter dfly2) DFly2 drafter mode: M1 validates the pack's dfly2.* config and captures the target context
+    // (target layers 28/32/36 indexer picks and the final-normed hidden before the anchor) for a later draft path; no
+    // DFly2 weights are loaded and nothing is drafted yet (the decode runs plain steps)
+    bool dfly2 = false;
     // prompt lookup (ds4_main's --suffix-draft): its verify windows run without the drafter too - their buffers (the
     // rows and states a rejected draft undoes) are allocated with the drafter, or with this
     bool lookup = false;
@@ -258,6 +262,12 @@ public:
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax
     bool drafts_sampled() const;
+    /// DFly2 target-context capture (--drafter dfly2; M1): ready() when the pack's dfly2.* config validated and the
+    /// capture holds the current position's context (picks of target layers 28/32/36 and the final-normed hidden row
+    /// before the next position); dump() writes that context in the M1 binary format (docs/M1-IMPLEMENTATION.md) to
+    /// `path` - DS4_DFLY2_DUMP=<path> writes it at each capture too
+    bool dfly2_ready() const;
+    bool dfly2_dump(const std::string& path, std::string& err);
 
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).

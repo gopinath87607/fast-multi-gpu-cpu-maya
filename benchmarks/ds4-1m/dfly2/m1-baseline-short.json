@@ -1,0 +1,1 @@
+{"content": "The sky is blue because air molecules scatter sunlight much more strongly at shorter (blue) wavelengths than at longer (red) wavelengths\u2014a phenomenon called Rayleigh scattering\u2014", "finish": "length", "usage": {"prompt_tokens": 14, "completion_tokens": 32, "total_tokens": 46, "prompt_tokens_details": {"cached_tokens": 0}}, "wall": 3.49}

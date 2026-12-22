@@ -134,7 +134,7 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
-                 "           [--suffix-draft N]\n"
+                 "           [--drafter dspark|dfly2|off] [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
@@ -4284,6 +4284,24 @@ int main(int argc, char** argv) {
             o.dspark = v != "none";   // none: not even loaded
             dspark_on_asked = v == "on";
             dspark_set = true;
+        } else if (a == "--drafter") {
+            const std::string v = val("--drafter");
+            if (v == "dfly2") {   // (M1) capture the DFly2 target context; DSpark blocks still load as before, no drafts
+                o.dfly2 = true;
+                spec = false;
+            } else if (v == "dspark") {
+                o.dfly2 = false;
+                o.dspark = true;
+                spec = true;
+                dspark_on_asked = true;
+                dspark_set = true;
+            } else if (v == "off" || v == "none") {
+                o.dfly2 = false;
+                spec = false;
+            } else {
+                std::fprintf(stderr, "--drafter needs dspark, dfly2 or off, not \"%s\"\n", v.c_str());
+                return 2;
+            }
         } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
         else if (a == "--tp") {
@@ -4382,6 +4400,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (o.dfly2) spec = false;   // (M1) no DFly2 drafting yet: whatever else was asked, the decode runs plain steps
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
@@ -4425,6 +4444,11 @@ int main(int argc, char** argv) {
     if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {
         usage();
+        return 2;
+    }
+    if (o.dfly2 && (!spec_eval_path.empty() || sampler_n > 0)) {
+        std::fprintf(stderr, "maya-ds4: --drafter dfly2 does not draft yet (M1): --spec-eval / --sampler-test need the "
+                             "DSpark drafter (use --drafter dspark)\n");
         return 2;
     }
     if (o.profile.empty()) {   // the pack's own ("none": no profile); while it has none, the shipped one is read

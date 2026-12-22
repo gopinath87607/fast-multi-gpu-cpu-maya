@@ -93,3 +93,33 @@ cost.  No speed claim until step 4 is measured against the current ~19 tok/s DSp
   18.55 vs 18.71 and temp-1.0 code 17.45 vs 18.37 (hit 0.629 vs 0.665, CPU 37.2%), because the
   larger drafter takes more VRAM/CPU slots.  Rejected; the 2-bit pack stays.  (Test artifacts
   removed; tool kept for future drafter-precision checks.)
+
+## Round 2 progress (M1 implemented and validated)
+
+M1 is in the tree: `src/ds4/ds4_model.hpp`, `src/ds4/ds4_model.cu`, `src/ds4/ds4_main.cpp`.
+No DFly2 weights are loaded and no DFly2 drafting happens yet; DSpark still loads as before and
+the effective decode spec is forced off under `--drafter dfly2` so the target runs plain steps.
+
+- **Option/config**: `--drafter dspark|dfly2|off`; `Options::dfly2`; `Geo::from` parses `dfly2.*`
+  and `Impl::load` validates 3 stages, block 6, target layers 28/32/36, ratio-1 targets that own
+  their indexer and share one KV source.  `--drafter dfly2` refuses `--parallel`, pool, TP groups
+  containing a target layer, and `--spec-eval`/`--sampler-test` for now.
+- **Capture**: target-layer picks are copied after the indexer `topk` into a per-target-device
+  `[3][16][topk_stride]` int ring in both `attn_sel` (decode windows) and `layer_chunk` (prompt
+  chunks).  The final-normed hidden row is copied from the head device's `d.x` into
+  `df_prev_hidden` in `forward` (last row of a plain/prompt window), `forward_chunks` (prompt final
+  rows) and `verify` (kept row `m`).  `reset`, `restore` and `slot_load` invalidate the state.
+- **Dump**: `DS4_DFLY2_DUMP=<file>` writes the latest valid context.  Layout (little endian, 92-byte
+  header): `magic[8]="DFLY2D1\0"`; `u32 version=1, stages=3, dim, ix_topk, targets[3], reserved`;
+  `i64 anchor, hidden_row, picks_row[3]`; `u32 npicks[3]`; `f32 prev_hidden[dim]`; then
+  `i32 picks[npicks[st]]` per stage.  Picks are positions in the shared target KV source;
+  `npicks = min(ix_topk, anchor)`.  `tools/ds4/dfly2_dump.py` validates magic/shapes, anchor =
+  hidden_row+1, npicks, pick ranges/uniqueness and finite hidden.  Window rows and ckv decoding
+  are the next dump extension (needed to feed the full `dfly2_ref.py` forward).
+- **Validation**: with the active 1M config switched to the DFly2 pack and `--drafter dfly2`,
+  short (14-token prompt + 32 greedy tokens) and long (140-token prompt + 32 tokens, prompt-chunk
+  path) requests produced **token-identical content** to the normal path.  Dumps validated:
+  short anchor=45/hidden_row=44/npicks=45; long anchor=171/npicks=171, unique picks in range,
+  finite 5120-d hidden.  Evidence: `benchmarks/ds4-1m/dfly2/` (`m1-dump-long.bin`,
+  `m1-dump-long.txt`, baseline/DFly2 response JSONs, `m1_req.py`).  The active server was restored
+  on the original 2-bit DSpark 1M config and is healthy.
