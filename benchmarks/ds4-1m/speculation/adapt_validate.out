@@ -1,0 +1,60 @@
+===== base temp1.0
+READY v_base after 16s
+code  temp=1.0 dec=18.26 hit=0.671 cpu=33.0% drafts=176/222 wall=21.1
+ocean temp=1.0 dec=17.95 hit=0.684 cpu=31.7% drafts=129/137 wall=21.5
+MEAN 18.11
+===== base greedy
+code  dec=19.15 hit=0.705 cpu=29.6% wall=26.9s
+ocean dec=18.13 hit=0.663 cpu=33.8% wall=28.4s
+MEAN 18.64 HIT 0.684 CPU 31.7
+===== ad2 temp1.0
+READY v_ad2 after 16s
+code  temp=1.0 dec=18.84 hit=0.666 cpu=33.5% drafts=190/228 wall=20.5
+ocean temp=1.0 dec=17.48 hit=0.666 cpu=33.5% drafts=126/149 wall=20.4
+MEAN 18.16
+===== ad2 greedy
+code  dec=18.49 hit=0.726 cpu=27.5% wall=27.8s
+ocean dec=17.62 hit=0.686 cpu=31.5% wall=29.2s
+MEAN 18.05 HIT 0.706 CPU 29.5
+===== ad1 temp1.0
+READY v_ad1 after 16s
+code  temp=1.0 dec=18.24 hit=0.648 cpu=35.3% drafts=207/267 wall=21.2
+ocean temp=1.0 dec=17.28 hit=0.678 cpu=32.3% drafts=116/132 wall=22.3
+MEAN 17.76
+===== ad1 greedy
+code  dec=19.75 hit=0.709 cpu=29.2% wall=26.0s
+Traceback (most recent call last):
+  File "/tmp/ds4perf/multi_decode.py", line 15, in <module>
+    ask(p,512,51); d,c,h,w=ask(p,512,52); res.append((d,c,h)); print(f'{n:5s} dec={d:5.2f} hit={h} cpu={c:4.1f}% wall={w:.1f}s',flush=True)
+                           ~~~^^^^^^^^^^
+  File "/tmp/ds4perf/multi_decode.py", line 11, in ask
+    met=json.loads(urllib.request.urlopen(f'http://127.0.0.1:{PORT}/metrics',timeout=10).read()); r=(met.get('requests') or [{}])[0]
+                   ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 187, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 487, in open
+    response = self._open(req, data)
+  File "/usr/lib/python3.14/urllib/request.py", line 504, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+                              '_open', req)
+  File "/usr/lib/python3.14/urllib/request.py", line 464, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.14/urllib/request.py", line 1350, in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/urllib/request.py", line 1325, in do_open
+    r = h.getresponse()
+  File "/usr/lib/python3.14/http/client.py", line 1459, in getresponse
+    response.begin()
+    ~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.14/http/client.py", line 336, in begin
+    version, status, reason = self._read_status()
+                              ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.14/http/client.py", line 297, in _read_status
+    line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+               ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/usr/lib/python3.14/socket.py", line 725, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+ConnectionResetError: [Errno 104] Connection reset by peer

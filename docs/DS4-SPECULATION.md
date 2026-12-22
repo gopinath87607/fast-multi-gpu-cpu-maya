@@ -66,3 +66,41 @@ Raw screen output: `benchmarks/ds4-1m/speculation/spec_sweep.out`. Scripts:
 
 Goal blocked here: no in-engine, installable speculative method available today outperforms
 DSpark; DFly2 requires engine/target work outside this session's scope.
+
+## Implementation attempts (this tree, opt-in, all default off)
+
+These were implemented and A/B'd after the research pass; the active config keeps DSpark + prompt
+lookup unchanged.
+
+### 1. Adaptive draft-depth hysteresis (`DS4_SPEC_ADAPTIVE` / `MAYA_DS4_SPEC_ADAPTIVE`)
+
+New `include/maya/spec/adaptive_depth.hpp` ports the deterministic controller from project-maya's
+`glm_draft_adaptive.hpp` / llama.cpp #27210: depth climbs on consecutive full accepts and drops on
+accumulated miss pressure. Wired into `Lookup`/`round()` in `src/ds4/ds4_main.cpp`: it caps
+DSpark's verified drafts (and the drafts requested) when enabled; default off.
+
+Results (256-token temp-1.0 code probe unless noted; baseline 18.37): floor 2 = **19.11**
+(+4.0%), floor 3 = 18.44, floor 4 = 18.10, floor 5 = 17.88, floor 1 = 17.76. But on the two-prompt
+validation, floor 2 was temp-1.0 **18.16 vs 18.11** baseline and greedy **18.05 vs 18.64** (-3.2%);
+no robust gain. Default off.
+
+### 2. Independent n-gram/copy override (`DS4_LOOKUP_OVERRIDE` / `MAYA_DS4_LOOKUP_OVERRIDE`)
+
+Upstream GLM's n-gram chooser replaces the drafter's token when the n-gram is preferred, even if the
+first token differs. Our `round()` previously considered prompt lookup only when the lookup's first
+draft matched DSpark's first draft. The env override removes that equality requirement while keeping
+the measured `DraftPolicy` comparison.
+
+Results (greedy, code+ocean): mean **18.80 vs 18.71** baseline (+0.5%, code 19.50 vs 20.02, ocean
+18.09 vs 17.41); repetitive prompt wall 15.8 vs 16.0 s; code-edit prompt wall 9.5 vs 9.6 s; lookup
+drafts kept a few more with same DSpark acceptance. No robust win; default off.
+
+### 3. Wider copy-candidate matching (`SuffixDrafter::WAYS = 16`)
+
+Tried raising the suffix-drafter candidate list from 4 to 16 occurrences per trigram (upstream's
+matcher examines 16). Normal greedy mean fell to 18.04 vs 18.71; repeat/edit wall time unchanged;
+lookup acceptance did not improve. Reverted to `WAYS = 4`.
+
+Source changes retained (opt-in only): `include/maya/spec/adaptive_depth.hpp`,
+`src/ds4/ds4_main.cpp`. Benchmark outputs: `benchmarks/ds4-1m/speculation/`. The active server and
+config still use DSpark + prompt lookup; no speculative setting was changed.

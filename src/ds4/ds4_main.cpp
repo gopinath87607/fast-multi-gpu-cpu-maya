@@ -37,6 +37,7 @@
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
 #include "maya/platform/idle_gate.hpp"
+#include "maya/spec/adaptive_depth.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
@@ -362,19 +363,41 @@ float dspark_cum_default() {
 // drafted round is current); such a round's time counts with the draft's measured time added, so the policy keeps
 // comparing rounds that drafted.  MAYA_DS4_LOOKUP_TRUST=0: every round drafts first (a request's lookup_trust=0|1 key
 // over it)
+// DS4_SPEC_ADAPTIVE / MAYA_DS4_SPEC_ADAPTIVE=<floor> (1..8; 0/unset off): DSpark's draft depth follows
+// the deterministic hysteresis controller in maya/spec/adaptive_depth.hpp instead of the cost model's
+// window alone.  Adaptive caps the verified DSpark drafts (and the drafts it asks for); lookup windows
+// keep their own DraftPolicy.  Same verified tokens, only the window size moves.
+static int spec_adaptive_floor() {
+    const char* v = std::getenv("MAYA_DS4_SPEC_ADAPTIVE");
+    if (v == nullptr) v = std::getenv("DS4_SPEC_ADAPTIVE");
+    if (v == nullptr || *v == '\0') return 0;
+    const int n = std::atoi(v);
+    return n <= 0 ? 0 : std::min(n, 8);
+}
+
 struct Lookup {
     maya::spec::SuffixDrafter sfx;
     maya::spec::DraftPolicy policy;   // (over the engine's life: the round times are this PC's)
+    maya::spec::AdaptiveDepth ad;     // (DS4_SPEC_ADAPTIVE: DSpark's adaptive draft depth)
     std::vector<int32_t> buf;
     long long windows = 0, offered = 0, accepted = 0;   // the lookup's own rounds and drafts
     long long trusted = 0;                               // ... of them verified alone (no draft made)
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
+    int ad_floor = 0;                                    // (0: cost model alone)
+    int ad_cap = 1;                                      // (the drafter's block, at most 8)
+    Lookup(int min_match, int max_t, size_t cap, int dspark_cap = 0)
+        : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {
+        ad_floor = spec_adaptive_floor();
+        ad_cap = std::max(1, std::min(8, dspark_cap > 0 ? dspark_cap : 8));
+        if (ad_floor > ad_cap) ad_floor = ad_cap;
+        if (ad_floor > 0) ad.reset(ad_cap, ad_floor);
+    }
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
         sfx.reset();
         sfx.append(ctx.data(), ctx.size());
+        if (ad_floor > 0) ad.reset(ad_cap, ad_floor);
     }
 };
 
@@ -490,6 +513,14 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             const char* e = ds4_env("DS4_LOOKUP_TRUST");
             return e == nullptr || std::atoi(e) != 0;
         }();
+        // DS4_LOOKUP_OVERRIDE=1: let the n-gram/copy drafter replace DSpark's window even when its first
+        // draft differs from DSpark's (upstream GLM's n-gram chooser does this).  The measured DraftPolicy still
+        // decides by expected committed tokens per ms; off by default because a mismatched lookup window costs
+        // its full verification when wrong.
+        static const bool lookup_override = [] {
+            const char* e = ds4_env("DS4_LOOKUP_OVERRIDE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
         const bool trust = k > 0 && (lk->trust_req < 0 ? trust_on : lk->trust_req != 0);
         if (trust && lk->draft_ms > 0.0 && lk->policy.trust(lk->t_mtp, k, lk->sfx.last_match())) {
             match = lk->sfx.last_match();
@@ -516,7 +547,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // running product), the plain cut the product too
         const bool dc_win = dc != nullptr && cum_min < 0;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
-        const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
+        const int ad_depth = lk != nullptr && lk->ad_floor > 0 ? lk->ad.depth() : 0;
+        int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
+        if (ad_depth > 0) max_n = std::max(1, std::min(max_n, ad_depth));
         const double td = now_ms();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                      dc_win ? 0.0f : cum_min, k > 0 ? 1 : 0))
@@ -540,11 +573,12 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                    (cum *= conf[(size_t) keep]) >= cum_min)
                 ++keep;
         }
+        if (ad_depth > 0 && keep > ad_depth) keep = ad_depth;   // (DS4_SPEC_ADAPTIVE: hysteresis cap)
         bool from_lk = false;
         if (lk != nullptr) lk->t_mtp = keep + 1;
         if (lk != nullptr && !drafts.empty() && !m.drafts_sampled()) {
             match = lk->sfx.last_match();
-            if (k > 0 && lk->buf[0] == drafts[0]) {
+            if (k > 0 && (lookup_override || lk->buf[0] == drafts[0])) {
                 const maya::spec::DraftPolicy::Pick pk = lk->policy.choose(keep + 1, k, match);
                 if (pk.lookup) {
                     keep = pk.t - 1;
@@ -569,6 +603,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             }
             if (lk != nullptr) {
                 lk->policy.observe(from_lk, keep + 1, acc, match, now_ms() - t0);
+                if (lk->ad_floor > 0 && !from_lk) lk->ad.update(keep, acc, lk->ad_cap, lk->ad_floor);
                 if (from_lk) {
                     ++lk->windows;
                     lk->offered += keep;
@@ -4465,7 +4500,10 @@ int main(int argc, char** argv) {
                              "decoding with prompt lookup only (no drafter)\n");
     std::unique_ptr<Lookup> lk;   // (prompt lookup beside DSpark, or alone: one policy over every request of this run)
     if (suffix_draft > 0)
-        lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
+        lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096, m.draft_block());
+    if (lk != nullptr && lk->ad_floor > 0)
+        std::fprintf(stderr, "maya-ds4: DS4_SPEC_ADAPTIVE=%d: DSpark draft depth by hysteresis (cap %d, floor %d)\n",
+                     lk->ad_floor, lk->ad_cap, lk->ad_floor);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
     if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
         dc = std::make_unique<DraftCost>(m.verify_max());

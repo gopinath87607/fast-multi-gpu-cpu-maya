@@ -1,0 +1,19 @@
+===== ways16 normal greedy
+READY w16 after 16s
+code  dec=19.12 hit=0.731 cpu=27.0% wall=26.9s
+ocean dec=16.96 hit=0.681 cpu=32.0% wall=30.3s
+MEAN 18.04 HIT 0.706 CPU 29.5
+===== ways16 repeat
+maya ds4 serve: prompt lookup: 9 rounds (8 without a draft), 83 of its 90 drafts kept (in the above)
+maya ds4 serve: drafts 91 of 108 kept (DSpark 48 of 48); per position (kept / reached): 1: 17/17 100% 2: 17/17 100% 3: 17/17 100% 4: 17/17 100% 5: 4/5 80% 6: 4/4 100% 7: 4/4 100% 8: 4/4 100%
+maya ds4 serve: prompt lookup: 5 rounds (0 without a draft), 43 of its 60 drafts kept (in the above)
+maya ds4 serve: drafts 83 of 90 kept (DSpark 0 of 0); per position (kept / reached): 1: 9/9 100% 2: 9/9 100% 3: 9/9 100% 4: 9/9 100% 5: 9/9 100% 6: 9/9 100% 7: 9/9 100% 8: 8/9 89%
+maya ds4 serve: prompt lookup: 9 rounds (8 without a draft), 83 of its 90 drafts kept (in the above)
+wall 16.0 content_tokens 43
+===== ways16 edit
+maya ds4 serve: prompt lookup: 2 rounds (0 without a draft), 12 of its 20 drafts kept (in the above)
+maya ds4 serve: drafts 99 of 108 kept (DSpark 26 of 28); per position (kept / reached): 1: 15/15 100% 2: 15/15 100% 3: 14/15 93% 4: 13/14 93% 5: 7/7 100% 6: 7/7 100% 7: 7/7 100% 8: 7/7 100%
+maya ds4 serve: prompt lookup: 8 rounds (6 without a draft), 73 of its 80 drafts kept (in the above)
+maya ds4 serve: drafts 24 of 33 kept (DSpark 12 of 13); per position (kept / reached): 1: 6/6 100% 2: 5/5 100% 3: 4/5 80% 4: 3/3 100% 5: 1/2 50% 6: 1/1 100% 7: 1/1 100% 8: 1/1 100%
+maya ds4 serve: prompt lookup: 2 rounds (0 without a draft), 12 of its 20 drafts kept (in the above)
+wall 9.6 tokens 77
