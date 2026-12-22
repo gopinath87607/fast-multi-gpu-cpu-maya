@@ -45,6 +45,10 @@ tokens / ~30 s).  So both sources must be addressed:
 ## Notes
 
 - A cold page-cache start (after dropping caches / reboot) takes several minutes to read the
-  199 GB of weights from NVMe; once the pin helper has locked them, restarts are fast.
+  199 GB of weights from NVMe; the launcher now warms them with 32 sequential streams
+  (~4–5 min at ~800 MB/s), then pins (~25 s) and starts the engine (~15 s).  Once the pin helper
+  has locked them, restarts are fast (~15–20 s).
+- `drop_caches` alone does not remove the 208 GB of mlocked pages; for a true cold start kill
+  `pin_experts` first (`pkill -x pin_experts`) and then drop caches.
 - Start with `tools/ds4/start-ds4-1m-fast.sh`; the plain server command still works for decode but
   will not pin experts unless the pin helper is running.
