@@ -123,3 +123,38 @@ the effective decode spec is forced off under `--drafter dfly2` so the target ru
   finite 5120-d hidden.  Evidence: `benchmarks/ds4-1m/dfly2/` (`m1-dump-long.bin`,
   `m1-dump-long.txt`, baseline/DFly2 response JSONs, `m1_req.py`).  The active server was restored
   on the original 2-bit DSpark 1M config and is healthy.
+
+## Round 3 progress (M2 weights + placement implemented)
+
+M2 is in `src/ds4/ds4_model.cu` / `ds4_main.cpp` (details in `docs/M2-IMPLEMENTATION.md`):
+
+- `--drafter dfly2` sets `o.dspark=false` (`n_mtp=0`), appends 3 stage layers (40-42,
+  `dfly2.stage.N.*`, `l.dfly2/l.mtp`, 128 experts x 3 active, ratio 0) and loads all 1,258
+  DFly2 rows: stage dense 532.3 MB, fusion/correction/output_norm globals 340.7 MB, MXFP4 experts
+  7.22 GB (18.80 MB each).  Every expected tensor name/dtype/shape is validated up front.
+- Placement: stages + globals on **CUDA0**; `DS4_DFLY2_VRAM` caps experts per stage (default 20 =
+  60 slots, ~1.1 GB); the rest stay on the CPU lane in place from the DFly2 GGUF; the active
+  config's `DS4_DRAFT_VRAM=32` is ignored with a log line in DFly2 mode.  A 132.4 MB head-GPU
+  reserve keeps target VRAM placement close to the DSpark baseline (`DS4_DFLY2_KEEP_PLACEMENT=0`
+  disables).
+- Profile safety: `prof`/`rcnt` cover `L.size()` rows; a 43-row profile loads target rows 0-39 and
+  preserves rows 40-42 so saving never shrinks/zeroes the shared profile.
+- DSpark from the same DFly2-augmented pack still loads its 3 `mtp.*` blocks, places identically
+  and produces **token-identical** output to the original baseline.
+
+Validation (evidence in `benchmarks/ds4-1m/dfly2/m2-*`):
+
+- `--drafter dfly2` loads and runs (`rc=0`); M1 capture/dump still works (`anchor=21`, npicks=21,
+  picks unique/in range, hidden finite).  Load logs report all bytes/caps/stages.
+- DSpark from the DFly2 pack: server response token-identical to baseline; CUDA0 placement
+  weights 1.77 GB / experts 7.72 GB (298 slots), same as baseline.
+- Profile save with a non-readonly copy: file stays 66,048 bytes, non-target rows 40-42 unchanged,
+  target rows updated.
+- Caveat: DFly2 mode's **target tokens differ from the DSpark baseline** when DFly2 weights are
+  loaded, because the target's expert VRAM placement shifts (CUDA0 target slots 298 -> 257;
+  CUDA3 194 -> 192; CUDA1/2 unchanged).  Engine answers can move slightly when expert placement
+  moves; this is not a target code change.  For the M5 performance A/B, compare DFly2 drafting
+  against a no-draft run with the same stages/weights loaded (matched placement), and also report
+  the DSpark baseline.
+- Server restored on original fastest 1M DSpark config; normal path response still token-identical
+  to baseline.

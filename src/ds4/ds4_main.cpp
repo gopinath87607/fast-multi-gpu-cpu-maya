@@ -4286,8 +4286,9 @@ int main(int argc, char** argv) {
             dspark_set = true;
         } else if (a == "--drafter") {
             const std::string v = val("--drafter");
-            if (v == "dfly2") {   // (M1) capture the DFly2 target context; DSpark blocks still load as before, no drafts
+            if (v == "dfly2") {   // (M2) DFly2 stages + globals load; DSpark blocks are not loaded (n_mtp = 0); no drafts
                 o.dfly2 = true;
+                o.dspark = false;
                 spec = false;
             } else if (v == "dspark") {
                 o.dfly2 = false;
@@ -4400,7 +4401,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.dfly2) spec = false;   // (M1) no DFly2 drafting yet: whatever else was asked, the decode runs plain steps
+    if (o.dfly2) {   // (M2) DFly2 mode: its stages replace the DSpark blocks; no DFly2 drafting yet
+        o.dspark = false;
+        spec = false;
+    }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {

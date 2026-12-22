@@ -1,0 +1,4 @@
+rc=0
+-rw-rw-r-- 1 gopi gopi 66048 Dec 22 12:45 /tmp/ds4perf/profile-m2-save.bin
+sizes 66048 66048 tail_equal True
+target rows changed 1416 of 15360

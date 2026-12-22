@@ -577,6 +577,7 @@ struct Geo {
     // the DFly2 drafter (tools/ds4/dfly2_pack.py's dfly2.* rows; docs/DFLY2-HOOKS.md §1.5): M1 parses and validates
     // the config and captures the target context; no DFly2 weights are loaded yet
     bool dfly2 = false;   // set by Impl::load once Options::dfly2 and the pack's dfly2.* config validated
+    int n_dfly2 = 0;      // the DFly2 stage layers appended to L after the target's (and DSpark's) layers: 3
     std::string df_kind;
     int df_stages = 0, df_block = 0, df_mask = -1, df_dim = 0, df_ff = 0, df_n_exp = 0, df_k = 0, df_shared = 0,
         df_heads = 0, df_kv_heads = 0, df_hd = 0, df_q_lora = 0, df_o_lora = 0, df_o_groups = 0, df_win = 0,
@@ -1499,6 +1500,27 @@ struct Model::Impl {
         int64_t hidden_row = -1;             // the row df_prev_hidden holds (A - 1)
         int64_t picks_row[kDfStages] = {-1, -1, -1};   // the row each stage's picks ring row holds (A - 1)
     } dfs;
+    // (--drafter dfly2, M2) the DFly2 global weights (fusion / correction / output_norm) and stage geometry; loaded
+    // on df_dev (the lead device) after the stage layers' dense weights.  Field names follow docs/DFLY2-HOOKS.md §1.5.
+    struct Dfly2W {
+        x3::Mat eh_proj;                          // dfly2.fusion.eh_proj [D, 2D] Q8_0
+        x3::Mat corr_q_a, corr_q_b, corr_kv;      // corr attention input projections (Q8_0)
+        x3::Mat corr_oa, corr_ob;                 // corr grouped output a [G*o_lora, hd*(heads/G)], b [D, G*o_lora]
+        x3::Mat corr_ffn_gate, corr_ffn_up, corr_ffn_down;   // corr SwiGLU (Q8_0)
+        x3::Mat corr_block_gate;                  // corr.block_gate BF16 [heads, 2D]
+        float *fusion_enorm = nullptr, *fusion_hnorm = nullptr, *fusion_gate = nullptr;
+        float *output_norm = nullptr;
+        float *corr_hidden_norm = nullptr, *corr_embed_norm = nullptr, *corr_q_a_norm = nullptr,
+              *corr_kv_a_norm = nullptr, *corr_attn_sinks = nullptr, *corr_block_gate_bias = nullptr,
+              *corr_block_rel_bias = nullptr, *corr_block_sinks = nullptr;
+        int dev = 0;               // devs index (df_dev)
+        size_t stage_dense_bytes = 0, global_bytes = 0, expert_bytes = 0;   // the three stages, fusion+corr+norm, experts
+    } dfw;
+    int df_dev = 0;               // (--drafter dfly2, M2) the device holding all DFly2 stages, fusion and correction
+    // (--drafter dfly2, M2) in DFly2 mode prof has L.size() rows; the non-target rows loaded from the shared profile
+    // (the DSpark blocks' rows 40-42) are kept here and written back unchanged by save_profile, so a DFly2 run never
+    // shrinks or zeroes the 43-row profile a DSpark run uses
+    std::vector<uint32_t> prof_tail;
     // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
     // drafter's routing (the async path's route_publish / route_pair) add route_prior to the selection score of each
     // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
@@ -4302,6 +4324,7 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        if (o.dfly2) o.dspark = false;   // (M2) DFly2 mode never loads the DSpark blocks (n_mtp = 0)
         const double t0 = now_ms();
         // the pool: a part server runs the trunk's layers from part_from on (the others never touched here)
         if (o.part_from > 0) {
@@ -4326,6 +4349,8 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "MAYA_DS4_LT_STORE");
         g.from(pk);
+        const int mtp_pack = g.n_mtp;   // (M2: the DSpark blocks the pack has, for the head-side placement reserve)
+        if (o.dfly2) g.n_mtp = 0;   // (M2) DFly2 stages replace the DSpark blocks (n_mtp = 0 before anything sizes L)
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
@@ -4338,6 +4363,7 @@ struct Model::Impl {
         // --drafter dfly2 (M1): validate the pack's dfly2.* config (tools/ds4/dfly2_pack.py) against this target and
         // turn the target-context capture on.  Without --drafter dfly2 any dfly2.* rows are ignored.
         g.dfly2 = false;
+        g.n_dfly2 = 0;
         if (o.dfly2) {
             if (o.seqs > 1) {
                 err = "--drafter dfly2 does not support --parallel yet (the DFly2 context is per conversation)";
@@ -4374,11 +4400,65 @@ struct Model::Impl {
                     return false;
                 }
             }
+            // the rest of the config the stage/global loaders assume (docs/DFLY2-HOOKS.md §1.5 item 2)
+            const auto close = [](double a, double b) {
+                return std::fabs(a - b) <= 1e-5 * std::max(1.0, std::max(std::fabs(a), std::fabs(b)));
+            };
+            auto bad = [&](const std::string& why) { err = "DFly2: " + why; return false; };
+            if (g.df_dim != g.dim || g.df_heads != g.heads || g.df_hd != g.hd || g.df_q_lora != g.q_lora ||
+                g.df_o_lora != g.o_lora || g.df_o_groups != g.o_groups || g.df_ff != g.ff)
+                return bad("stage geometry (embedding " + std::to_string(g.df_dim) + ", heads " + std::to_string(g.df_heads) +
+                           ", head_dim " + std::to_string(g.df_hd) + ", q_lora " + std::to_string(g.df_q_lora) +
+                           ", o_lora " + std::to_string(g.df_o_lora) + ", o_groups " + std::to_string(g.df_o_groups) +
+                           ", ff " + std::to_string(g.df_ff) + ") differs from the target");
+            if (g.df_hc != g.hc || g.df_sinkhorn != g.sinkhorn)
+                return bad("hyper-connection geometry differs from the target (hc " + std::to_string(g.df_hc) + "/" +
+                           std::to_string(g.hc) + ", sinkhorn " + std::to_string(g.df_sinkhorn) + "/" +
+                           std::to_string(g.sinkhorn) + ")");
+            if (g.df_win != g.win || g.df_ix_topk != g.ix_topk)
+                return bad("window/indexer geometry differs from the target (window " + std::to_string(g.df_win) + "/" +
+                           std::to_string(g.win) + ", index_topk " + std::to_string(g.df_ix_topk) + "/" +
+                           std::to_string(g.ix_topk) + ")");
+            if (g.df_n_exp != 128 || g.df_k != 3 || g.df_shared != 1)
+                return bad("expected 128 experts / 3 active / 1 shared, got " + std::to_string(g.df_n_exp) + "/" +
+                           std::to_string(g.df_k) + "/" + std::to_string(g.df_shared));
+            if (!close(g.df_rope_theta, g.comp_theta) || !close(g.df_factor, g.factor) ||
+                !close(g.df_orig_ctx, g.orig_ctx) || !close(g.df_beta_fast, g.beta_fast) ||
+                !close(g.df_beta_slow, g.beta_slow))
+                return bad("rope scaling differs from the target's compressed rope");
+            if (!close(g.df_eps, g.eps) || !close(g.df_hc_eps, g.hc_eps) || !close(g.df_route_scale, g.route_scale))
+                return bad("norms / routing scale differ from the target");
+            if (g.df_causal != 0 || g.df_single_pass != 1 || g.df_sample_anchor != 0 || g.df_has_conf != 0)
+                return bad("expected causal=0, single_pass=1, sample_from_anchor=0, has_confidence_head=0");
+            if (!g.df_ratios.empty() && std::any_of(g.df_ratios.begin(), g.df_ratios.end(), [](int r) { return r != 0; }))
+                return bad("stage compress_ratios are not all 0");
+            if (g.df_mask < 0 || g.df_mask >= g.vocab)
+                return bad("mask_token_id " + std::to_string(g.df_mask) + " is outside the target vocabulary");
+            if ((!g.df_clamp_exp.empty() && g.df_clamp_exp.size() != 3) ||
+                (!g.df_clamp_shexp.empty() && g.df_clamp_shexp.size() != 3))
+                return bad("swiglu clamp lists are not 3 values");
             g.dfly2 = true;
+            g.n_dfly2 = g.df_stages;
             std::fprintf(stderr,
-                         "ds4: DFly2 target context: %d stages, block %d, target layers %d/%d/%d (M1: picks + "
-                         "prev_hidden capture, no drafts)\n",
+                         "ds4: DFly2: %d stages, block %d, target layers %d/%d/%d (weights + target context capture; "
+                         "M2: no drafts)\n",
                          g.df_stages, g.df_block, g.df_targets[0], g.df_targets[1], g.df_targets[2]);
+            if (!dfly2_validate(err)) return false;
+        }
+        // (M2) In DFly2 mode the DSpark blocks are not loaded: their head-side weights (markov head, confidence head
+        // and final norm, ~132 MB on this pack's head GPU) used to sit in the head device's room.  Hold that room as
+        // scratch so the target layers keep the same VRAM expert placement as the DSpark baseline (and the same
+        // target outputs).  DS4_DFLY2_KEEP_PLACEMENT=0 lets the target layers use it instead.
+        size_t df_head_reserve = 0;
+        if (g.n_dfly2 > 0 && mtp_pack > 0 &&
+            (ds4_env("DS4_DFLY2_KEEP_PLACEMENT") == nullptr || std::atoi(ds4_env("DS4_DFLY2_KEEP_PLACEMENT")) != 0)) {
+            for (const auto& kv : pk.t) {
+                const std::string& n = kv.first;
+                if (n.rfind("mtp.", 0) != 0) continue;
+                if (n.find("markov_head.") != std::string::npos || n.find("confidence_head.") != std::string::npos ||
+                    n == "mtp." + std::to_string(mtp_pack - 1) + ".norm.weight")
+                    df_head_reserve += kv.second.bytes;
+            }
         }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
@@ -4887,7 +4967,7 @@ struct Model::Impl {
             for (const auto& kt : pk.t) {
                 const std::string& n = kt.first;
                 if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
-                    (!o.dspark && n.rfind("mtp.", 0) == 0))
+                    (!o.dspark && n.rfind("mtp.", 0) == 0) || n.rfind("dfly2.", 0) == 0)
                     continue;
                 (n.find(".ffn.experts.") != std::string::npos ? exp_b : other_b) += (double) kt.second.bytes;
             }
@@ -4918,7 +4998,7 @@ struct Model::Impl {
             for (const auto& kt : pk.t) {
                 const std::string& n = kt.first;
                 if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
-                    (!o.dspark && n.rfind("mtp.", 0) == 0))
+                    (!o.dspark && n.rfind("mtp.", 0) == 0) || n.rfind("dfly2.", 0) == 0)
                     continue;
                 (n.find(".ffn.experts.") != std::string::npos ? exp_b : other_b) += (double) kt.second.bytes;
             }
@@ -4971,18 +5051,42 @@ struct Model::Impl {
 
         // layers: roles and the sources they read
         if (!o.dspark) g.n_mtp = 0;
-        L.resize((size_t) (g.nl + g.n_mtp));
+        if (g.n_dfly2 != 0 && g.n_mtp != 0) {
+            err = "DFly2: DSpark blocks and DFly2 stages cannot be loaded together yet";
+            return false;
+        }
+        L.resize((size_t) (g.nl + g.n_mtp + g.n_dfly2));
         int last_src = -1;
-        for (int il = 0; il < g.nl + g.n_mtp; ++il) {
+        for (int il = 0; il < g.nl + g.n_mtp + g.n_dfly2; ++il) {
             Layer& l = L[(size_t) il];
             l.il = il;
             l.mtp = il >= g.nl;
-            l.name = l.mtp ? "mtp." + std::to_string(il - g.nl) + "." : "layers." + std::to_string(il) + ".";
-            l.n_exp = l.mtp ? g.d_n_exp : g.n_exp;
-            l.k_exp = l.mtp ? g.d_k : g.k_exp;
+            const bool dspark_blk = l.mtp && il < g.nl + g.n_mtp;
+            const bool dfly2_stage = il >= g.nl + g.n_mtp;
+            l.dfly2 = dfly2_stage;
+            l.name = dfly2_stage ? "dfly2.stage." + std::to_string(il - g.nl - g.n_mtp) + "."
+                                 : l.mtp ? "mtp." + std::to_string(il - g.nl) + "." : "layers." + std::to_string(il) + ".";
+            l.n_exp = dspark_blk ? g.d_n_exp : dfly2_stage ? g.df_n_exp : g.n_exp;
+            l.k_exp = dspark_blk ? g.d_k : dfly2_stage ? g.df_k : g.k_exp;
             if (!l.mtp && o.experts > 0 && o.experts < l.k_exp) {   // --experts N: the router's top N (route renormalises)
                 if (il == 0) std::fprintf(stderr, "ds4: experts per token: %d of %d\n", o.experts, l.k_exp);
                 l.k_exp = o.experts;
+            }
+            if (dfly2_stage) {   // a DFly2 stage: window-only block, no compressor / indexer / Engram / source
+                const int st = il - g.nl - g.n_mtp;
+                if (l.n_exp <= 0 || l.k_exp <= 0 || l.k_exp > kPicks) {
+                    err = l.name + ": " + std::to_string(l.n_exp) + " experts / " + std::to_string(l.k_exp) +
+                          " is not covered";
+                    return false;
+                }
+                l.ratio = 0;
+                l.kv_src = l.ix_src = l.owns_k = l.cand_src = l.uses_cand = false;
+                l.src = l.ik_src = -1;
+                l.eg = -1;
+                l.df_stage = st;
+                l.df_target = g.df_targets[(size_t) st];
+                if (!expert_layout(l, err)) return false;
+                continue;
             }
             l.ratio = g.ratios[(size_t) il];
             if (g.dfly2 && !l.mtp) {   // the DFly2 target layers 28/32/36: tag them with their stage index
@@ -5031,7 +5135,7 @@ struct Model::Impl {
             std::vector<int> seen((size_t) g.df_stages, 0);
             int src0 = -2;
             for (const Layer& l : L) {
-                if (l.df_stage < 0) continue;
+                if (l.df_stage < 0 || l.dfly2) continue;   // (a stage layer has df_stage too: not a target)
                 if (!l.ix_src || l.src < 0 || l.ik_src != l.src) {
                     err = "DFly2: target layer " + std::to_string(l.il) + " needs its indexer (ix_src " +
                           std::to_string(l.ix_src) + ", source " + std::to_string(l.src) + ", index source " +
@@ -5051,13 +5155,21 @@ struct Model::Impl {
                           " is not a trunk layer of this pack";
                     return false;
                 }
+            for (int st = 0; st < g.n_dfly2; ++st) {
+                const Layer& l = L[(size_t) (g.nl + g.n_mtp + st)];
+                if (!l.dfly2 || l.df_stage != st || l.df_target != g.df_targets[(size_t) st] ||
+                    l.name != "dfly2.stage." + std::to_string(st) + ".") {
+                    err = "DFly2: stage layer " + std::to_string(st) + " was not set up";
+                    return false;
+                }
+            }
         }
 
         // the split: each layer's dense weights + its experts, the head on the last GPU
         for (Layer& l : L) {
             const std::string& P = l.name;
             size_t b = 0;
-            if (l.mtp && l.il == g.nl) b += mat_bytes("mtp.0.main_proj");
+            if (!l.dfly2 && l.mtp && l.il == g.nl) b += mat_bytes("mtp.0.main_proj");
             for (const char* m : {"attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "ffn.shared_experts.w1",
                                   "ffn.shared_experts.w2", "ffn.shared_experts.w3", "attn.compressor.wkv",
                                   "attn.compressor.wgate", "attn.indexer.wq_b", "attn.indexer.wk", "engram.wkv"})
@@ -5079,6 +5191,8 @@ struct Model::Impl {
             avail_sum += avail[gi];
         }
         double need_sum = (double) head_b;
+        const size_t df_glob_b = g.n_dfly2 > 0 ? dfw.global_bytes + (2u << 20) : 0;
+        need_sum += (double) df_glob_b;
         for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
         {
             // contiguous layer ranges, each group's share of the total by its free memory
@@ -5190,6 +5304,22 @@ struct Model::Impl {
                 l.dev = groups[(size_t) l.grp].mem[0];
                 l.nm = l.mtp ? 1 : (int) groups[(size_t) l.grp].mem.size();   // (the drafter's blocks: whole, on the lead
             }                                                                  //  unless DS4_DRAFT_DEV names their members)
+            if (g.n_dfly2 > 0) {   // (M2) the DFly2 stages, fusion, correction and output norm on the lead device (CUDA0)
+                const int ddi = 0;
+                if (groups[(size_t) devs[(size_t) ddi].grp].mem.size() != 1) {
+                    err = "DFly2: the lead device CUDA" + std::to_string(devs[(size_t) ddi].id) +
+                          " is in a tensor-parallel group; use --tp 1";
+                    return false;
+                }
+                df_dev = ddi;
+                dfw.dev = ddi;
+                for (int st = 0; st < g.n_dfly2; ++st) {
+                    Layer& l = L[(size_t) (g.nl + g.n_mtp + st)];
+                    l.grp = devs[(size_t) ddi].grp;
+                    l.dev = ddi;
+                    l.nm = 1;
+                }
+            }
             if (!draft_devs(err)) return false;
             for (size_t i = 0; i < draft_dev.size(); ++i) {
                 Layer& l = L[(size_t) g.nl + i];
@@ -5217,7 +5347,7 @@ struct Model::Impl {
             d_dev = g.n_mtp > 0 ? L[(size_t) g.nl].dev : 0;
             if (g.dfly2) {   // (M1: a target layer in a tensor-parallel group has partial heads; capture needs it whole)
                 for (const Layer& l : L)
-                    if (l.df_stage >= 0 && groups[(size_t) l.grp].mem.size() > 1) {
+                    if (l.df_stage >= 0 && !l.dfly2 && groups[(size_t) l.grp].mem.size() > 1) {
                         err = "DFly2: target layer " + std::to_string(l.il) + " is in a tensor-parallel group of " +
                               std::to_string(groups[(size_t) l.grp].mem.size()) + " GPUs; use --tp 1";
                         return false;
@@ -5230,7 +5360,8 @@ struct Model::Impl {
         // an 8 GB card: 8.46 GB of dense weights).  A device with layers of a tensor parallel group holds a part of
         // them, so only the devices whose layers are whole are checked.
         for (size_t di = 0; di < devs.size(); ++di) {
-            double need = di == (size_t) head_dev ? (double) head_b : 0.0;
+            double need = (di == (size_t) head_dev ? (double) head_b : 0.0) +
+                          (g.n_dfly2 > 0 && (int) di == df_dev ? (double) df_glob_b : 0.0);
             int first = -1, last = -1;
             bool whole = true;
             for (const Layer& l : L) {
@@ -5434,7 +5565,7 @@ struct Model::Impl {
                       dalloc(d, d.ext, ((size_t) g.win + W) * g.hd, err) && dalloc(d, d.xe, P * D, err) &&
                       dalloc(d, d.xg, P * g.ff, err) && dalloc(d, d.xu, P * g.ff, err) && dalloc(d, d.xhh, P * g.ff, err) &&
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err) && dalloc(d, d.cpu_any, 1, err) &&
-                      dalloc(d, d.rcnt, (size_t) (g.nl + g.n_mtp) * g.n_exp, err) &&
+                      dalloc(d, d.rcnt, L.size() * (size_t) g.n_exp, err) &&
                       dalloc(d, d.d_ikrow, W, err) && halloc(d.h_ikrow, W, err);
             if (!ok) return false;
             CK(cudaMemset(d.cpu_any, 0, sizeof(int)));
@@ -5478,6 +5609,14 @@ struct Model::Impl {
                     !dalloc(d, d.df_picks, (size_t) g.df_stages * kDfPickRing * topk_stride(), err))
                     return false;
                 if ((int) di == head_dev && !dalloc(d, d.df_prev_hidden, (size_t) D, err)) return false;
+            }
+            if (g.n_dfly2 > 0 && df_head_reserve > 0 && (int) di == head_dev) {   // (M2) the baseline target placement
+                uint8_t* keep = nullptr;
+                if (!dalloc(d, keep, df_head_reserve, err)) return false;
+                std::fprintf(stderr, "ds4: DFly2: keeping %.1f MB on CUDA%d for the DSpark head weights' room, so the "
+                                     "target layers' VRAM expert placement matches the DSpark baseline "
+                                     "(DS4_DFLY2_KEEP_PLACEMENT=0: let the target use it)\n",
+                             df_head_reserve / 1e6, d.id);
             }
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
@@ -5785,7 +5924,10 @@ struct Model::Impl {
                                      "their layer; row cache %llu MB (%zu rows)\n",
                              nth, (unsigned long long) mb, eg_cache.capacity());
         }
-        prof.assign((size_t) (g.nl + g.n_mtp) * g.n_exp, 0u);
+        // (M2: L.size() rows - target layers, any DSpark blocks and the DFly2 stages; only the target layers' rows count)
+        const size_t prof_tail_n = (size_t) (L.size() - g.nl) * g.n_exp;
+        prof.assign(L.size() * (size_t) g.n_exp, 0u);
+        prof_tail.assign(g.n_dfly2 > 0 ? prof_tail_n : 0, 0u);
         if (!o.profile.empty()) {
             std::string from = o.profile;
             std::FILE* f = std::fopen(from.c_str(), "rb");
@@ -5802,6 +5944,11 @@ struct Model::Impl {
                 std::fclose(f);
                 if (n == p.size() || n == (size_t) g.nl * g.n_exp) {
                     std::copy(p.begin(), p.begin() + (long) n, prof.begin());
+                    if (g.n_dfly2 > 0) {   // keep the shared profile's non-target rows for save_profile, zero them for use
+                        if (n == p.size())
+                            std::copy(p.begin() + (long) ((size_t) g.nl * g.n_exp), p.end(), prof_tail.begin());
+                        std::fill(prof.begin() + (long) ((size_t) g.nl * g.n_exp), prof.end(), 0u);
+                    }
                     if (from == o.profile)
                         std::fprintf(stderr, "ds4: expert profile %s\n", from.c_str());
                     else
@@ -5809,9 +5956,10 @@ struct Model::Impl {
                                      from.c_str(), o.profile.c_str(),
                                      o.profile_readonly ? "" : "; what this run learns is saved there if it can be written");
                 } else {
-                    std::fprintf(stderr, "ds4: expert profile %s ignored: %zu counts, this model takes %zu (%d layers x %d "
-                                         "experts%s)\n", from.c_str(), n, prof.size(), g.nl + g.n_mtp, g.n_exp,
-                                 g.n_mtp > 0 ? ", or the trunk's alone" : "");
+                    std::fprintf(stderr, "ds4: expert profile %s ignored: %zu counts, this model takes %zu (%zu layers x %d "
+                                         "experts%s)\n", from.c_str(), n, prof.size(), L.size(), g.n_exp,
+                                 g.n_mtp > 0 ? ", or the trunk's alone"
+                                             : g.n_dfly2 > 0 ? ", or the target layers' alone" : "");
                 }
             }
         }
@@ -6465,7 +6613,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         for (const auto& kt : pk.t) {
             const std::string& n = kt.first;
             if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
-                n.rfind("mtp.", 0) == 0 || n.find(".ffn.experts.") != std::string::npos)
+                n.rfind("mtp.", 0) == 0 || n.rfind("dfly2.", 0) == 0 || n.find(".ffn.experts.") != std::string::npos)
                 continue;
             other_b += (double) kt.second.bytes;
         }
@@ -8778,6 +8926,141 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
     }
+    // ---- --drafter dfly2 (M2): every expected DFly2 tensor's name, dtype and shape checked against the loaded pack
+    bool dfly2_check(const std::string& name, const char* dtype, std::initializer_list<long long> shape,
+                     std::string& err) const {
+        const Tensor* t = pk.get(name);
+        if (t == nullptr) {
+            err = "DFly2: missing tensor " + name;
+            return false;
+        }
+        if (t->dtype != dtype) {
+            err = "DFly2: " + name + ": dtype " + t->dtype + ", expected " + dtype;
+            return false;
+        }
+        bool same = t->shape.size() == shape.size();
+        size_t i = 0;
+        for (long long d : shape)
+            same = same && i < t->shape.size() && t->shape[i++] == d;
+        if (!same) {
+            std::string got;
+            for (int64_t d : t->shape) got += (got.empty() ? "" : "x") + std::to_string(d);
+            std::string want;
+            for (long long d : shape) want += (want.empty() ? "" : "x") + std::to_string(d);
+            err = "DFly2: " + name + ": shape " + got + ", expected " + want;
+            return false;
+        }
+        return true;
+    }
+    bool dfly2_validate(std::string& err) {
+        const int D = g.dim, H = g.heads, HD = g.hd, QL = g.q_lora, OL = g.o_lora, OG = g.o_groups, HC = g.hc;
+        size_t sb = 0, gb = 0, eb = 0;
+        auto req = [&](const std::string& n, const char* dt, std::initializer_list<long long> sh, size_t& acc) {
+            if (!dfly2_check(n, dt, sh, err)) return false;
+            acc += pk.get(n)->bytes;
+            return true;
+        };
+        const long long d = D, hd = HD, ql = QL, ol = OL, og = OG, hc = HC, ff = g.ff, ne = g.df_n_exp;
+        const long long h = H, q4 = g.hd * (g.heads / std::max(1, g.o_groups));
+        // ---- globals: fusion, correction, output norm (docs/DFLY2-HOOKS.md §1.5 item 5)
+        if (!(req("dfly2.fusion.eh_proj.weight", "Q8_0", {d, 2 * d}, gb) &&
+              req("dfly2.fusion.enorm.weight", "F32", {d}, gb) &&
+              req("dfly2.fusion.hnorm.weight", "F32", {d}, gb) &&
+              req("dfly2.fusion.gate.weight", "F32", {d}, gb) &&
+              req("dfly2.output_norm.weight", "F32", {d}, gb) &&
+              req("dfly2.corr.attn_q_a.weight", "Q8_0", {ql, 2 * d}, gb) &&
+              req("dfly2.corr.attn_q_b.weight", "Q8_0", {h * hd, ql}, gb) &&
+              req("dfly2.corr.attn_kv.weight", "Q8_0", {hd, 2 * d}, gb) &&
+              req("dfly2.corr.attn_output_a.weight", "Q8_0", {og * ol, q4}, gb) &&
+              req("dfly2.corr.attn_output_b.weight", "Q8_0", {d, og * ol}, gb) &&
+              req("dfly2.corr.ffn_gate.weight", "Q8_0", {d, 2 * d}, gb) &&
+              req("dfly2.corr.ffn_up.weight", "Q8_0", {d, 2 * d}, gb) &&
+              req("dfly2.corr.ffn_down.weight", "Q8_0", {d, d}, gb) &&
+              req("dfly2.corr.block_gate.weight", "BF16", {h, 2 * d}, gb) &&
+              req("dfly2.corr.hidden_norm.weight", "F32", {d}, gb) &&
+              req("dfly2.corr.embed_norm.weight", "F32", {d}, gb) &&
+              req("dfly2.corr.attn_q_a_norm.weight", "F32", {ql}, gb) &&
+              req("dfly2.corr.attn_kv_a_norm.weight", "F32", {hd}, gb) &&
+              req("dfly2.corr.attn_sinks.weight", "F32", {h}, gb) &&
+              req("dfly2.corr.block_gate_bias.weight", "F32", {h, 16}, gb) &&
+              req("dfly2.corr.block_rel_bias.weight", "F32", {h, 16}, gb) &&
+              req("dfly2.corr.block_sinks.weight", "F32", {h}, gb)))
+            return false;
+        // ---- the three stages: target-style dense weights and 128 MXFP4 experts each
+        for (int st = 0; st < g.n_dfly2; ++st) {
+            const std::string P = "dfly2.stage." + std::to_string(st) + ".";
+            if (!(req(P + "attn.wq_a.weight", "Q8_0", {ql, d}, sb) &&
+                  req(P + "attn.wq_b.weight", "Q8_0", {h * hd, ql}, sb) &&
+                  req(P + "attn.wkv.weight", "Q8_0", {hd, d}, sb) &&
+                  req(P + "attn.wo_b.weight", "Q8_0", {d, og * ol}, sb) &&
+                  req(P + "attn.q_norm.weight", "F32", {ql}, sb) &&
+                  req(P + "attn.kv_norm.weight", "F32", {hd}, sb) &&
+                  req(P + "attn.attn_sink", "F32", {h}, sb) &&
+                  req(P + "attn_norm.weight", "F32", {d}, sb) &&
+                  req(P + "ffn_norm.weight", "F32", {d}, sb) &&
+                  req(P + "hc_attn_fn", "F32", {6 * hc, hc * d}, sb) &&
+                  req(P + "hc_attn_scale", "F32", {hc - 1}, sb) &&
+                  req(P + "hc_attn_base", "F32", {6 * hc}, sb) &&
+                  req(P + "hc_ffn_fn", "F32", {6 * hc, hc * d}, sb) &&
+                  req(P + "hc_ffn_scale", "F32", {hc - 1}, sb) &&
+                  req(P + "hc_ffn_base", "F32", {6 * hc}, sb) &&
+                  req(P + "ffn.gate.weight", "BF16", {ne, d}, sb) &&
+                  req(P + "ffn.gate.bias", "F32", {ne}, sb) &&
+                  req(P + "ffn.shared_experts.w1.weight", "Q8_0", {ff, d}, sb) &&
+                  req(P + "ffn.shared_experts.w2.weight", "Q8_0", {d, ff}, sb) &&
+                  req(P + "ffn.shared_experts.w3.weight", "Q8_0", {ff, d}, sb)))
+                return false;
+            for (int gi = 0; gi < g.o_groups; ++gi)
+                if (!req(P + "attn.wo_a.slice." + std::to_string(gi) + ".weight", "Q8_0", {ol, q4}, sb)) return false;
+            for (int e = 0; e < g.df_n_exp; ++e) {
+                const std::string E = P + "ffn.experts." + std::to_string(e) + ".";
+                if (!(req(E + "w1.weight", "MXFP4", {ff, d}, eb) && req(E + "w3.weight", "MXFP4", {ff, d}, eb) &&
+                      req(E + "w2.weight", "MXFP4", {d, ff}, eb)))
+                    return false;
+            }
+        }
+        dfw.stage_dense_bytes = sb;
+        dfw.global_bytes = gb;
+        dfw.expert_bytes = eb;
+        std::fprintf(stderr,
+                     "ds4: DFly2 weights: %d stages (layers %d-%d), dense %.1f MB, globals %.1f MB, experts %.2f GB "
+                     "(%d x %d, %.2f MB each); target layers %d/%d/%d\n",
+                     g.n_dfly2, g.nl + g.n_mtp, g.nl + g.n_mtp + g.n_dfly2 - 1, sb / 1e6, gb / 1e6, eb / 1e9,
+                     g.n_dfly2, g.df_n_exp, eb / 1e6 / std::max(1, g.n_dfly2 * g.df_n_exp), g.df_targets[0],
+                     g.df_targets[1], g.df_targets[2]);
+        return true;
+    }
+    bool load_dfly2_globals(int di, std::string& err, size_t* acct) {
+        Dev& d = devs[(size_t) di];
+        cudaSetDevice(d.id);
+        const int D = g.dim, H = g.heads, HD = g.hd, QL = g.q_lora;
+        if (!mat(d, "dfly2.fusion.eh_proj", dfw.eh_proj, err, acct) ||
+            !f32(d, "dfly2.fusion.enorm.weight", dfw.fusion_enorm, err, acct, (size_t) D) ||
+            !f32(d, "dfly2.fusion.hnorm.weight", dfw.fusion_hnorm, err, acct, (size_t) D) ||
+            !f32(d, "dfly2.fusion.gate.weight", dfw.fusion_gate, err, acct, (size_t) D) ||
+            !f32(d, "dfly2.output_norm.weight", dfw.output_norm, err, acct, (size_t) D) ||
+            !mat(d, "dfly2.corr.attn_q_a", dfw.corr_q_a, err, acct) ||
+            !mat(d, "dfly2.corr.attn_q_b", dfw.corr_q_b, err, acct) ||
+            !mat(d, "dfly2.corr.attn_kv", dfw.corr_kv, err, acct) ||
+            !mat(d, "dfly2.corr.attn_output_a", dfw.corr_oa, err, acct) ||
+            !mat(d, "dfly2.corr.attn_output_b", dfw.corr_ob, err, acct) ||
+            !mat(d, "dfly2.corr.ffn_gate", dfw.corr_ffn_gate, err, acct) ||
+            !mat(d, "dfly2.corr.ffn_up", dfw.corr_ffn_up, err, acct) ||
+            !mat(d, "dfly2.corr.ffn_down", dfw.corr_ffn_down, err, acct) ||
+            !mat(d, "dfly2.corr.block_gate", dfw.corr_block_gate, err, acct) ||
+            !f32(d, "dfly2.corr.hidden_norm.weight", dfw.corr_hidden_norm, err, acct, (size_t) D) ||
+            !f32(d, "dfly2.corr.embed_norm.weight", dfw.corr_embed_norm, err, acct, (size_t) D) ||
+            !f32(d, "dfly2.corr.attn_q_a_norm.weight", dfw.corr_q_a_norm, err, acct, (size_t) QL) ||
+            !f32(d, "dfly2.corr.attn_kv_a_norm.weight", dfw.corr_kv_a_norm, err, acct, (size_t) HD) ||
+            !f32(d, "dfly2.corr.attn_sinks.weight", dfw.corr_attn_sinks, err, acct, (size_t) H) ||
+            !f32(d, "dfly2.corr.block_gate_bias.weight", dfw.corr_block_gate_bias, err, acct, (size_t) H * 16) ||
+            !f32(d, "dfly2.corr.block_rel_bias.weight", dfw.corr_block_rel_bias, err, acct, (size_t) H * 16) ||
+            !f32(d, "dfly2.corr.block_sinks.weight", dfw.corr_block_sinks, err, acct, (size_t) H))
+            return false;
+        dfw.dev = di;
+        return true;
+    }
+
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
@@ -8937,6 +9220,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (!mat(d, "mtp.0.main_proj", d.d_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d.d_proj_norm, err, acct, (size_t) g.dim))
                 return false;
+        }
+        if (g.n_dfly2 > 0 && di == df_dev) {
+            if (!load_dfly2_globals(di, err, acct)) return false;
         }
         return true;
     }
@@ -9148,7 +9434,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         double exp_b = 0, all_b = 0, room = 0;
         for (const auto& kt : pk.t) {
             const std::string& n = kt.first;
-            if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight")
+            if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
+                n.rfind("dfly2.", 0) == 0)
                 continue;
             all_b += (double) kt.second.bytes;
             if (n.find(".ffn.experts.") != std::string::npos) exp_b += (double) kt.second.bytes;
@@ -9212,9 +9499,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         return true;
     }
 
-    // the most VRAM experts layer l keeps: a DSpark block DS4_DRAFT_VRAM's (draft_caps), every other layer all
+    // the most VRAM experts layer l keeps: a DSpark block DS4_DRAFT_VRAM's or a DFly2 stage DS4_DFLY2_VRAM's
+    // (draft_caps), every other layer all
     int vram_cap(const Layer& l) const {
-        return l.mtp && !draft_vram.empty() ? std::min(l.n_exp, draft_vram[(size_t) (l.il - g.nl)]) : l.n_exp;
+        const int base = l.dfly2 ? g.nl + g.n_mtp : g.nl;
+        return l.mtp && !draft_vram.empty() ? std::min(l.n_exp, draft_vram[(size_t) (l.il - base)]) : l.n_exp;
     }
     // MAYA_DS4_DRAFT_VRAM=n, or n0,n1,.. a block (or DS4_DRAFT_VRAM): the most VRAM
     // experts each DSpark block keeps - its profile's hottest (place_experts' order), the rest on the CPU lane - so the
@@ -9224,6 +9513,51 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // its experts in no other tier
     bool draft_caps(std::string& err) {
         draft_vram.clear();
+        // (--drafter dfly2): DS4_DFLY2_VRAM=n, or n0,n1,n2 a stage - the most VRAM experts each DFly2 stage keeps; the
+        // rest stay on the CPU lane in place from the DFly2 GGUF.  The active config's DS4_DRAFT_VRAM belongs to the
+        // DSpark blocks (not loaded here): ignored, not an error.  Default 20 a stage (60 experts, 1.128 GB): the
+        // DSpark blocks' CUDA0 footprint (dense ~0.30 GB + 3 x 32 experts ~1.70 GB) less the DFly2 dense/globals'
+        // ~0.87 GB leaves ~1.13 GB for DFly2 experts, so the target layers' VRAM placement stays as it was.
+        if (g.n_dfly2 > 0) {
+            if (ds4_env("DS4_DRAFT_VRAM") != nullptr)
+                std::fprintf(stderr, "ds4: DS4_DRAFT_VRAM ignored in DFly2 mode (no DSpark blocks loaded); "
+                                     "DS4_DFLY2_VRAM sets the DFly2 stages' caps\n");
+            const char* dv = ds4_env("DS4_DFLY2_VRAM");
+            const int nb = g.n_dfly2, def = 20;
+            if (dv == nullptr || *dv == '\0') {
+                draft_vram.assign((size_t) nb, def);
+            } else {
+                std::vector<long> n;
+                bool ok = *dv != '\0';
+                long cur = -1;
+                for (const char* q = dv; ok; ++q) {
+                    if (*q >= '0' && *q <= '9') {
+                        cur = (cur < 0 ? 0 : cur * 10) + (*q - '0');
+                        ok = cur <= 1000000;
+                    } else if ((*q == ',' || *q == '\0') && cur >= 0) {
+                        n.push_back(cur);
+                        cur = -1;
+                        if (*q == '\0') break;
+                    } else {
+                        ok = false;
+                    }
+                }
+                ok = ok && (n.size() == 1 || n.size() == (size_t) nb);
+                for (int i = 0; ok && i < nb; ++i)
+                    ok = n[n.size() == 1 ? 0 : (size_t) i] <= L[(size_t) (g.nl + g.n_mtp + i)].n_exp;
+                if (!ok) {
+                    err = std::string("DS4_DFLY2_VRAM=") + dv + ": not one whole number, or one a stage (" +
+                          std::to_string(nb) + "), each 0 .. " + std::to_string(g.df_n_exp);
+                    return false;
+                }
+                for (int i = 0; i < nb; ++i) draft_vram.push_back((int) n[n.size() == 1 ? 0 : (size_t) i]);
+            }
+            std::string caps;
+            for (size_t i = 0; i < draft_vram.size(); ++i) caps += (i ? "," : "") + std::to_string(draft_vram[i]);
+            std::fprintf(stderr, "ds4: DFly2 VRAM caps: %s experts a stage (DS4_DFLY2_VRAM %s; default %d a stage)\n",
+                         caps.c_str(), dv == nullptr || *dv == '\0' ? "(unset)" : dv, def);
+            return true;
+        }
         const char* v = ds4_env("DS4_DRAFT_VRAM");
         // (MAYA_MIXED_FRONT: the part drafts - this front keeps none of the drafter's experts in VRAM, its own layers
         //  take the room: a V100 holds 10 layers of a ~112 GB quant instead of 8)
@@ -10225,11 +10559,32 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                                      "%d), %d experts stay in VRAM (the default: %d)\n",
                              recent_fit, recent_n, fit_note.now, fit_note.def);
         }
-        for (const Layer& l : L)   // (DS4_DRAFT_VRAM: what each block kept - its slots, the cache's spare among them)
-            if (l.mtp && !draft_vram.empty())
-                std::fprintf(stderr, "ds4: DSpark block %d: %d of its %d experts' slots in VRAM, at most %d "
-                                     "(DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane\n",
-                             l.il - g.nl, l.n_slots, l.n_exp, vram_cap(l));
+        for (const Layer& l : L)   // (DS4_DRAFT_VRAM / DS4_DFLY2_VRAM: what each block kept - its slots, spare among them)
+            if (l.mtp && !draft_vram.empty()) {
+                if (l.dfly2)
+                    std::fprintf(stderr, "ds4: DFly2 stage %d (target layer %d): %d of its %d experts in VRAM, at most %d "
+                                         "(DS4_DFLY2_VRAM); the rest on the CPU lane\n",
+                                 l.df_stage, l.df_target, l.n_slots, l.n_exp, vram_cap(l));
+                else
+                    std::fprintf(stderr, "ds4: DSpark block %d: %d of its %d experts' slots in VRAM, at most %d "
+                                         "(DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane\n",
+                                 l.il - g.nl, l.n_slots, l.n_exp, vram_cap(l));
+            }
+        if (g.n_dfly2 > 0) {
+            int nv = 0, ne = 0;
+            double vrb = 0;
+            for (const Layer& l : L)
+                if (l.dfly2) {
+                    nv += l.n_vram;
+                    ne += l.n_exp;
+                    vrb += (double) l.n_vram * (double) l.blob;
+                }
+            std::fprintf(stderr,
+                         "ds4: DFly2 on CUDA%d: %d stages + fusion/correction (stage dense %.1f MB + globals %.1f MB); "
+                         "experts %d of %d in VRAM (%.2f GB), %d on the CPU lane in place from the DFly2 GGUF (%.2f GB)\n",
+                         devs[(size_t) df_dev].id, g.n_dfly2, dfw.stage_dense_bytes / 1e6, dfw.global_bytes / 1e6, nv,
+                         ne, vrb / 1e9, ne - nv, (double) (ne - nv) * (double) L[(size_t) (g.nl + g.n_mtp)].blob / 1e9);
+        }
         return true;
     }
 
@@ -10319,7 +10674,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         if (!pk.gguf) {
             if (o.verbose)
-                std::fprintf(stderr, "ds4: MXFP4 drafter experts: %zu loaded to VRAM (%.1f GB) in %.1f s\n",
+                std::fprintf(stderr, "%s: %zu loaded to VRAM (%.1f GB) in %.1f s\n",
+                             g.n_dfly2 > 0 ? "ds4: DFly2 experts" : "ds4: MXFP4 drafter experts",
                              jobs.size(), done_bytes.load() / 1e9, (now_ms() - t0) / 1000.0);
             return true;
         }
@@ -11767,10 +12123,15 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::snprintf(line, sizeof line, "ds4: %d routed experts on the CPU lane (%.1f GB of RAM, %d NUMA parts), %d threads\n", nh,
                           hb_ / 1e9, NH, cpu_threads());
         s << line;
-        if (g.dfly2)
-            s << "ds4: DFly2 target context capture: " << g.df_stages << " stages, block " << g.df_block
-              << ", target layers " << g.df_targets[0] << "/" << g.df_targets[1] << "/" << g.df_targets[2]
-              << " (M1: picks + prev_hidden, no drafts)\n";
+        if (g.dfly2) {
+            int dv = 0, dn = 0;
+            for (const Layer& l : L)
+                if (l.dfly2) dv += l.n_vram, dn += l.n_exp;
+            s << "ds4: DFly2: " << g.df_stages << " stages + fusion/correction on CUDA"
+              << devs[(size_t) df_dev].id << " (dense " << (dfw.stage_dense_bytes + dfw.global_bytes) / 1e6
+              << " MB, " << dv << " of " << dn << " experts in VRAM), target layers " << g.df_targets[0] << "/"
+              << g.df_targets[1] << "/" << g.df_targets[2] << " capture " << g.df_block << "-row context (M2: no drafts)\n";
+        }
         return s.str();
     }
 
@@ -22373,7 +22734,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // follow it): row t at position p0 + t, min(ix_topk, (p0 + t + 1) / R) ints from picks + t * topk_stride().
     bool dfly2_save_picks(Layer& l, Dev& d, int64_t p0, int T, int R, const int* picks, cudaStream_t s,
                           std::string& err) {
-        if (!g.dfly2 || l.df_stage < 0 || d.df_picks == nullptr) return true;
+        if (!g.dfly2 || l.dfly2 || l.df_stage < 0 || d.df_picks == nullptr) return true;
         const size_t stride = topk_stride();
         const int st = l.df_stage;
         for (int t = 0; t < T; ++t) {
@@ -23686,7 +24047,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                             topk(c.scores, ssr, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
                         }
                         // (--drafter dfly2, M1) this slab's target-layer picks into the stage's ring (on s, after topk)
-                        if (g.dfly2 && l.df_stage >= 0) {
+                        if (g.dfly2 && l.df_stage >= 0 && !l.dfly2) {
                             if (!dfly2_save_picks(l, d, pa, na, std::max(1, R), tk, s, err)) return false;
                         }
                     }
@@ -28405,7 +28766,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             }
             // (--drafter dfly2, M1) the target layer's indexer picks for this window's rows, right after the topk branch
             // (on stream s: MAYA_DS4_ATTN_OL's st2 when the indexer ran there)
-            if (g.dfly2 && l.df_stage >= 0 && l.ix_src && !skip_indexer && clen_max > 0) {
+            if (g.dfly2 && l.df_stage >= 0 && !l.dfly2 && l.ix_src && !skip_indexer && clen_max > 0) {
                 if (!dfly2_save_picks(l, d, p0, T, std::max(1, R), topk_r, s, err)) return false;
             }
             if (l.kv_src && ng > 0) {
@@ -30341,16 +30702,21 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             write(o.profile_out, run);
         }
         if (o.profile.empty() || o.profile_readonly) return;
+        if (g.n_dfly2 > 0) {   // (M2) keep the shared profile's DSpark-block rows as loaded: never shrink or zero them
+            const size_t base = (size_t) g.nl * g.n_exp;
+            for (size_t i = base; i < all.size(); ++i)
+                all[i] = i - base < prof_tail.size() ? prof_tail[i - base] : 0u;
+        }
         write(o.profile, all);
     }
     // a host-free layer's device counts (route_publish's count): layer il's row of the device's rcnt
     unsigned* dev_count(Dev& d, int il) const {
-        return d.rcnt != nullptr && il >= 0 && il < g.nl + g.n_mtp ? d.rcnt + (size_t) il * g.n_exp : nullptr;
+        return d.rcnt != nullptr && il >= 0 && (size_t) il < L.size() ? d.rcnt + (size_t) il * g.n_exp : nullptr;
     }
-    // every device's counts since the load added to v (the profile's [nl + n_mtp][n_exp]) - at a save, between
+    // every device's counts since the load added to v (the profile's [L.size()][n_exp]) - at a save, between
     // requests: each device's stream has finished the routings it counts
     void add_dev_counts(std::vector<uint32_t>& v) const {
-        const size_t n = (size_t) (g.nl + g.n_mtp) * g.n_exp;
+        const size_t n = L.size() * (size_t) g.n_exp;
         if (v.size() < n) return;
         std::vector<uint32_t> h(n);
         int cur = 0;
@@ -30412,6 +30778,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     z = l.il;
                     slots += l.n_slots;
                 }
+            if (g.n_dfly2 > 0 && (int) (&d - devs.data()) == df_dev) mtp_dense += dfw.global_bytes;
             mtp_dense = std::min(mtp_dense, d.weights);
             mtp_exp = std::min(mtp_exp, d.experts);
             const size_t tn = groups[(size_t) d.grp].mem.size();
@@ -30541,7 +30908,8 @@ int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb
     double shared = 0;
     for (const auto& kv : pk.t) {
         const std::string& n = kv.first;
-        if (n.rfind("mtp.", 0) == 0 || n.rfind("vision.", 0) == 0 || n.find(".engram.embed") != std::string::npos)
+        if (n.rfind("mtp.", 0) == 0 || n.rfind("dfly2.", 0) == 0 || n.rfind("vision.", 0) == 0 ||
+            n.find(".engram.embed") != std::string::npos)
             continue;
         if (n.rfind("layers.", 0) == 0) {
             const int il = std::atoi(n.c_str() + 7);
