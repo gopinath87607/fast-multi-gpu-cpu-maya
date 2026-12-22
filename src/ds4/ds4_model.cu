@@ -819,14 +819,19 @@ struct Chunk {
     float* fat_gu = nullptr;
     int fat_r = 0, fat_ff = 0;
     bool fat_off = false;
-    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), two in flight (slot = chunk % 2), each
-    // with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
+    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), one in flight, each with its flag and the
+    // next group's members' acknowledgements [member] (32 apart); the back pass has its own flags and acknowledgements
     uint8_t* hand[2] = {nullptr, nullptr};
     unsigned* hand_flag[2] = {nullptr, nullptr};
     unsigned* hand_ack = nullptr;
     uint8_t* hand2[2] = {nullptr, nullptr};       // (DS4_SPLIT_CYCLIC: pass-2 hand-off buffers, flags, acks)
     unsigned* hand_flag2[2] = {nullptr, nullptr};
     unsigned* hand_ack2 = nullptr;
+    // the last put into a hand-off buffer (shared by both passes where they go to the same next group): its sequence, the
+    // acknowledgements its receivers set and how many there are - the next put waits until they have read it
+    unsigned hand_last_seq[2] = {0, 0};
+    unsigned* hand_last_ack[2] = {nullptr, nullptr};
+    int hand_last_n[2] = {0, 0};
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
     // the attention's sums slab by slab beside the next slab's compute: a stream of their own (its own ArAux), and
@@ -912,6 +917,19 @@ struct Chunk {
     std::vector<int> lc_of;                  // expert -> its slot (-1: none)
     std::vector<int64_t> lc_writer;          // slot -> the item reading its expert into it
     uint64_t it_lc = 0;                      // items taken from the layer cache
+};
+
+
+struct ChunkHost {
+    uint8_t* hand = nullptr;
+    uint8_t* hand2 = nullptr;
+    unsigned* hand_flag = nullptr;
+    unsigned* hand_flag2 = nullptr;
+    unsigned* hand_ack = nullptr;
+    unsigned* hand_ack2 = nullptr;
+    uint16_t* emb_host[2] = {nullptr, nullptr};
+    uint8_t* eg_host[2] = {nullptr, nullptr};
+    bool done = false;
 };
 
 // the states a run of chunks keeps on the way, at most: the restore points inside it (feed_marks) and the checkpoint
@@ -1226,6 +1244,7 @@ struct Model::Impl {
     // take ~1.9 GB of VRAM experts (745 -> 644 on a 32 GB V100) from every decoded token
     static constexpr int kMaxChunk = 4 * kVlRows;
     std::vector<std::unique_ptr<Chunk>> chunks;   // per device
+    std::vector<ChunkHost> chunk_host;            // their pinned host buffers, allocated while the dense weights load
     size_t eg_cap = kWin;             // tokens h_eg holds
     int tap_cap = kWin;               // rows h_taps holds (a chunk seeds the drafter with its last 128)
     static constexpr int kYocoMin = 1024;   // a long prompt's skip (forward_chunks): the fewest rows worth skipping
@@ -2487,6 +2506,7 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+    std::mutex host_mu;   // (pinned host allocations may run on loader threads at once)
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2922,16 +2942,16 @@ struct Model::Impl {
     bool auto_borrow = false;
     // DS4_TP_BORROW=1 (off by default): a tensor-parallel group's members lend the prompt path their experts' room too
     // (Chunk::tp_lend) - on the flow only (DS4_FLOW_TP=1), which streams the lent slots' experts, each member its part
-    // DS4_EXL3_LEND (opt-in: 1 on): an EXL3 pack whose CPU-lane experts are copied into RAM (not read in place) and
-    // whose expert cache keeps recent slots - a tensor-parallel group's members lend the prompt path their tail of the
-    // cache's slots (the spare and the recent ones: copies of CPU-lane experts, streamed from RAM while lent and copied
-    // back after), so their chunk buffers hold no VRAM of their own between prompts and a larger chunk costs the
-    // decode nothing.  Not on one GPU: lent there, the answers came out wrong (not found yet).  Opt-in until a
-    // DeepSeek EXL3 pack has run it on our machines (a layer split that lends refuses to load where its layers keep too
-    // few recent slots for the chunk)
+    // DS4_EXL3_LEND (opt-in: 1 on): an EXL3 pack whose expert cache keeps recent slots - the devices lend the prompt
+    // path their tail of the cache's slots (the spare and the recent ones: copies of CPU-lane experts, streamed while
+    // lent and copied back after), so their chunk buffers hold no VRAM of their own between prompts and a larger chunk
+    // costs the decode nothing.  The experts come from the pinned host copies (--mmap-experts off) or from the
+    // page-cache mapping of the model files (--mmap-experts on); not on one GPU: lent there, the answers came out
+    // wrong (not found yet).  Opt-in until a DeepSeek EXL3 pack has run it on our machines (a layer split that lends
+    // refuses to load where its layers keep too few recent slots for the chunk)
     bool exl3_lend_on() const {
         const char* v = ds4_env("DS4_EXL3_LEND");
-        return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !file_experts && !pk.gguf && o.expert_cache &&
+        return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !pk.gguf && o.expert_cache &&
                recent_n > 0;
     }
     static bool tp_borrow_on() {
@@ -2988,14 +3008,17 @@ struct Model::Impl {
     }
     // host-mapped memory (the same address on the host and every device), zeroed
     template <class T>
-    bool hmap(T*& p, size_t n, std::string& err) {
+    bool hmap(T*& p, size_t n, std::string& err, bool zero = true) {
         void* v = nullptr;
         if (cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             err = "host-mapped memory (" + std::to_string((n * sizeof(T)) >> 20) + " MiB)";
             return false;
         }
-        std::memset(v, 0, n * sizeof(T) + 64);
-        host_allocs.push_back(v);
+        if (zero) std::memset(v, 0, n * sizeof(T) + 64);
+        {
+            std::lock_guard<std::mutex> lk(host_mu);
+            host_allocs.push_back(v);
+        }
         p = (T*) v;
         return true;
     }
@@ -3186,7 +3209,10 @@ struct Model::Impl {
             err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
             return false;
         }
-        host_allocs.push_back(v);
+        {
+            std::lock_guard<std::mutex> lk(host_mu);
+            host_allocs.push_back(v);
+        }
         p = (T*) v;
         return true;
     }
@@ -4005,9 +4031,41 @@ struct Model::Impl {
         for (int r = 0; r < 3; ++r)
             for (int q = 0; q < 3; ++q) {
                 const Tensor* t = pk.get(E + parts[r] + pieces[q]);
-                if (t == nullptr || !pk.read(*t, region + l.esrc[(size_t) e][(size_t) (r * 3 + q)])) return false;
+                if (t == nullptr) return false;
+                uint8_t* dst = region + l.esrc[(size_t) e][(size_t) (r * 3 + q)];
+                // In place in the model files: copy a mapped piece from the page cache without a pread syscall.
+                if (t->file >= 0 && (size_t) t->file < pk.maps.size() && pk.maps[(size_t) t->file].first != nullptr &&
+                    t->off + t->bytes <= (uint64_t) pk.maps[(size_t) t->file].second) {
+                    std::memcpy(dst, pk.maps[(size_t) t->file].first + t->off, (size_t) t->bytes);
+                } else if (!pk.read(*t, dst)) {
+                    return false;
+                }
             }
         return true;
+    }
+    // (file_experts) whether e's mapped file pieces look resident in the OS page cache.  A contiguous expert checks its
+    // region; a split expert checks each mapped piece (falling back to a normal read when a piece is not mapped yet).
+    bool expert_warm(const Layer& l, int e, int samples = 8) const {
+        if (e < (int) l.esplit.size() && l.esplit[(size_t) e]) {
+            static const char* parts[3] = {"w1", "w3", "w2"};
+            static const char* pieces[3] = {".trellis", ".suh", ".svh"};
+            const std::string E = l.name + "ffn.experts." + std::to_string(e) + ".";
+            for (int r = 0; r < 3; ++r)
+                for (int q = 0; q < 3; ++q) {
+                    const Tensor* t = pk.get(E + parts[r] + pieces[q]);
+                    if (t == nullptr || t->file < 0 || (size_t) t->file >= pk.maps.size() ||
+                        pk.maps[(size_t) t->file].first == nullptr ||
+                        t->off + t->bytes > (uint64_t) pk.maps[(size_t) t->file].second ||
+                        !os::resident_sampled(pk.maps[(size_t) t->file].first + t->off, (size_t) t->bytes, 4))
+                        return false;
+                }
+            return true;
+        }
+        const int f = l.region_file[(size_t) e];
+        return f >= 0 && (size_t) f < pk.maps.size() && pk.maps[(size_t) f].first != nullptr &&
+               l.region_off[(size_t) e] + l.region_bytes[(size_t) e] <= (uint64_t) pk.maps[(size_t) f].second &&
+               os::resident_sampled(pk.maps[(size_t) f].first + l.region_off[(size_t) e],
+                                    (size_t) l.region_bytes[(size_t) e], samples);
     }
     // bytes of VRAM slot s of l, member x's part (a mixed layer: its expert's class's blob)
     static size_t slot_bytes(const Layer& l, const Layer& x, int s) {
@@ -4037,6 +4095,130 @@ struct Model::Impl {
             std::memcpy(dst + h.suh[r], region + l.piece_src[r][1], (size_t) k * 2);
             std::memcpy(dst + h.svh[r], region + l.piece_src[r][2] + (size_t) first * 2, (size_t) h.n[r] * 2);
         }
+    }
+
+    struct ChunkHostPlan {
+        bool has_first = false, has_eg = false, hand_fwd = false, hand_back = false, share_hand = false;
+    };
+    ChunkHostPlan chunk_host_plan(size_t di) {
+        ChunkHostPlan p;
+        for (const Layer& l : L)
+            for (int m = 0; m < l.nm; ++m)
+                if ((m == 0 ? l : l.mates[(size_t) m - 1]).dev == (int) di && !l.mtp) {
+                    p.has_eg = p.has_eg || l.eg >= 0;
+                    p.has_first = p.has_first || l.il == 0;
+                }
+        const bool hands = devs[di].mi == 0 && groups.size() > 1;
+        const auto next_grp = [&](bool back) -> int {
+            if (!hands) return -2;
+            int dst = -2;
+            for (int il = 0; il + 1 < g.nl; ++il) {
+                const Layer& l0 = L[(size_t) il];
+                if (l0.grp == L[(size_t) il + 1].grp) continue;
+                const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
+                if (cb != back || l0.dev != (int) di) continue;
+                const int g1 = L[(size_t) il + 1].grp;
+                if (dst == -2) dst = g1;
+                else if (dst != g1) return -3;   // (more than one next group: keep the passes' buffers apart)
+            }
+            return dst;
+        };
+        const int fg = next_grp(false), bg = !back_grps.empty() ? next_grp(true) : -2;
+        p.hand_fwd = fg != -2;
+        p.hand_back = bg != -2;
+        p.share_hand = fg >= 0 && fg == bg;
+        return p;
+    }
+    bool ensure_chunk_host(size_t di, int chunk_sz, std::string& err) {
+        if (chunk_host.size() < devs.size()) chunk_host.resize(devs.size());
+        ChunkHost& h = chunk_host[di];
+        if (h.done) return true;
+        if (chunk_sz <= 0) {
+            h.done = true;
+            return true;
+        }
+        const ChunkHostPlan p = chunk_host_plan(di);
+        const size_t C = (size_t) chunk_sz, D = (size_t) g.dim;
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
+        const size_t hb = C * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
+        if (p.hand_fwd && !hmap(h.hand, hb, err, false)) return false;
+        if (p.hand_back) {
+            if (p.share_hand) h.hand2 = h.hand;
+            else if (!hmap(h.hand2, hb, err, false)) return false;
+        }
+        if (p.hand_fwd && !hmap(h.hand_flag, 32, err)) return false;
+        if (p.hand_back && !hmap(h.hand_flag2, 32, err)) return false;
+        for (int sl = 0; sl < 2; ++sl) {
+            if (p.has_first && !halloc(h.emb_host[sl], C * D, err)) return false;
+            if (p.has_eg &&
+                !halloc(h.eg_host[sl], C * (size_t) pk.eg_layers * (size_t) cols * (size_t) (ehd + ehd / 32), err))
+                return false;
+        }
+        if (p.hand_fwd && !hmap(h.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
+        if (p.hand_back && !hmap(h.hand_ack2, (size_t) 2 * 8 * 32, err)) return false;
+        h.done = true;
+        return true;
+    }
+    bool load_embed(std::string& err) {
+        const Tensor* t = pk.get("embed.weight");
+        const size_t nv = (size_t) g.vocab * g.dim;
+        const bool f16 = t != nullptr && t->dtype == "F16" && t->bytes == nv * 2;
+        const bool q8 = t != nullptr && t->dtype == "Q8_0" && t->bytes == nv / 32 * gg::kQ8Bytes;
+        // (Q4_K: 144 bytes every 256 values; Q5_K: 176; Q6_K: 210)
+        const bool q4k = t != nullptr && t->dtype == "Q4_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * 144;
+        const bool q5k = t != nullptr && t->dtype == "Q5_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * 176;
+        const bool q6k = t != nullptr && t->dtype == "Q6_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * kQ6kBytes;
+        if (t == nullptr || (!f16 && !q8 && !q4k && !q5k && !q6k && (t->dtype != "BF16" || t->bytes != nv * 2))) {
+            err = "embed.weight: not a BF16 or exact finite F16 (or Q8_0, Q4_K, Q5_K, Q6_K) [vocab][dim] table";
+            return false;
+        }
+        if (!halloc(embed_pinned, nv, err)) return false;
+        if (f16) {
+            // A pack may store originally BF16 embedding values in F16. Accept only an
+            // exact conversion: never silently round a genuinely higher-precision F16 embedding.
+            std::vector<uint16_t> row((size_t) g.dim);
+            for (size_t r = 0; r < (size_t) g.vocab; ++r) {
+                if (!pk.read_at(t->file, t->off + r * row.size() * 2, row.size() * 2, row.data())) {
+                    err = "embed.weight: F16 read failed";
+                    return false;
+                }
+                for (size_t c = 0; c < row.size(); ++c) {
+                    uint16_t converted;
+                    if (!::ds4::f16_to_exact_bf16(row[c], converted)) {
+                        err = "embed.weight: F16 value cannot be represented exactly as finite BF16";
+                        return false;
+                    }
+                    embed_pinned[r * g.dim + c] = converted;
+                }
+            }
+        } else if (q8 || q4k || q5k || q6k) {   // (a GGUF's: each value rounded to BF16, a row at a time)
+            const size_t kb = q4k ? 144 : q5k ? 176 : kQ6kBytes;   // (a K-quant's bytes every 256 values)
+            std::vector<uint8_t> row(q8 ? (size_t) g.dim / 32 * gg::kQ8Bytes : (size_t) g.dim / 256 * kb);
+            for (size_t r = 0; r < (size_t) g.vocab; ++r) {
+                if (!pk.read_at(t->file, t->off + r * row.size(), row.size(), row.data())) {
+                    err = "embed.weight: read failed";
+                    return false;
+                }
+                std::vector<float> v;
+                if (q8) {
+                    v = q8_values(row.data(), (size_t) g.dim);
+                } else {
+                    v.resize((size_t) g.dim);
+                    for (size_t b = 0; b < (size_t) g.dim / 256; ++b)
+                        (q4k ? q4k_values : q5k ? q5k_values : q6k_values)(row.data() + b * kb, v.data() + b * 256);
+                }
+                for (size_t c = 0; c < (size_t) g.dim; ++c) {
+                    uint32_t u;
+                    std::memcpy(&u, &v[c], 4);
+                    u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even
+                    embed_pinned[r * g.dim + c] = (uint16_t) (u >> 16);
+                }
+            }
+        } else if (!pk.read(*t, embed_pinned)) {
+            err = "embed.weight: read failed";
+            return false;
+        }
+        return true;
     }
 
     // ---- loading
@@ -4637,8 +4819,9 @@ struct Model::Impl {
         }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
-        // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
-        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land)) ? 32.0f : 0.0f));
+        // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM; an EXL3 pack
+        // in place in the model files: CPU-lane experts are cached in VRAM as well, filled from the page-cache mapping)
+        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || !pk.gguf || ln_land) ? 32.0f : 0.0f));
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -5272,24 +5455,49 @@ struct Model::Impl {
                 CK(cudaEventRecord(d.ev_seed, d.st));
             }
         }
+        // the embedding table and the chunk path's pinned host buffers: loaded while the dense weights load
+        chunk_host.assign(chunk > 0 ? devs.size() : 0, ChunkHost{});
+        std::vector<std::string> pre_err(devs.size());
+        std::vector<std::thread> pre_th;
+        for (size_t di = 0; di < chunk_host.size(); ++di)
+            pre_th.emplace_back([this, di, chunk = chunk, &pre_err] {
+                std::string e;
+                if (!ensure_chunk_host(di, chunk, e)) pre_err[di] = e;
+            });
+        std::string embed_err;
+        std::thread embed_th([this, &embed_err] {
+            std::string e;
+            if (!load_embed(e)) embed_err = e.empty() ? "embed.weight: load failed" : e;
+        });
         // the dense weights, each device's layers by a thread of its own
+        std::vector<std::string> dense_errs(devs.size());
         {
-            std::vector<std::string> errs(devs.size());
             std::vector<std::thread> th;
             for (size_t di = 0; di < devs.size(); ++di)
-                th.emplace_back([this, di, &errs] {
+                th.emplace_back([this, di, &dense_errs] {
                     std::string e;
-                    if (!load_dense((int) di, e)) errs[di] = e;
+                    if (!load_dense((int) di, e)) dense_errs[di] = e;
                 });
             for (auto& t : th) t.join();
-            for (auto& e : errs)
-                if (!e.empty()) {
-                    err = e;
-                    return false;
-                }
         }
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
+        for (auto& t : pre_th) t.join();
+        embed_th.join();
+        for (const auto& e : dense_errs)
+            if (!e.empty()) {
+                err = e;
+                return false;
+            }
+        for (const auto& e : pre_err)
+            if (!e.empty()) {
+                err = e;
+                return false;
+            }
+        if (!embed_err.empty()) {
+            err = embed_err;
+            return false;
+        }
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
         // host-mapped, the steps' slots
         // (only where every member holds its rows of the markov head: a type load_dense does not take keeps the lead's)
@@ -5311,67 +5519,7 @@ struct Model::Impl {
             mk_split = true;
         }
 
-        // the embedding table, pinned on the host
-        {
-            const Tensor* t = pk.get("embed.weight");
-            const size_t nv = (size_t) g.vocab * g.dim;
-            const bool f16 = t != nullptr && t->dtype == "F16" && t->bytes == nv * 2;
-            const bool q8 = t != nullptr && t->dtype == "Q8_0" && t->bytes == nv / 32 * gg::kQ8Bytes;
-            // (Q4_K: 144 bytes every 256 values; Q5_K: 176; Q6_K: 210)
-            const bool q4k = t != nullptr && t->dtype == "Q4_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * 144;
-            const bool q5k = t != nullptr && t->dtype == "Q5_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * 176;
-            const bool q6k = t != nullptr && t->dtype == "Q6_K" && g.dim % 256 == 0 && t->bytes == nv / 256 * kQ6kBytes;
-            if (t == nullptr || (!f16 && !q8 && !q4k && !q5k && !q6k && (t->dtype != "BF16" || t->bytes != nv * 2))) {
-                err = "embed.weight: not a BF16 or exact finite F16 (or Q8_0, Q4_K, Q5_K, Q6_K) [vocab][dim] table";
-                return false;
-            }
-            if (!halloc(embed_pinned, nv, err)) return false;
-            if (f16) {
-                // A pack may store originally BF16 embedding values in F16. Accept only an exact
-                // conversion: never silently round a genuinely higher-precision F16 embedding.
-                std::vector<uint16_t> row((size_t) g.dim);
-                for (size_t r = 0; r < (size_t) g.vocab; ++r) {
-                    if (!pk.read_at(t->file, t->off + r * row.size() * 2, row.size() * 2, row.data())) {
-                        err = "embed.weight: F16 read failed";
-                        return false;
-                    }
-                    for (size_t c = 0; c < row.size(); ++c) {
-                        uint16_t converted;
-                        if (!::ds4::f16_to_exact_bf16(row[c], converted)) {
-                            err = "embed.weight: F16 value cannot be represented exactly as finite BF16";
-                            return false;
-                        }
-                        embed_pinned[r * g.dim + c] = converted;
-                    }
-                }
-            } else if (q8 || q4k || q5k || q6k) {   // (a GGUF's: each value rounded to BF16, a row at a time)
-                const size_t kb = q4k ? 144 : q5k ? 176 : kQ6kBytes;   // (a K-quant's bytes every 256 values)
-                std::vector<uint8_t> row(q8 ? (size_t) g.dim / 32 * gg::kQ8Bytes : (size_t) g.dim / 256 * kb);
-                for (size_t r = 0; r < (size_t) g.vocab; ++r) {
-                    if (!pk.read_at(t->file, t->off + r * row.size(), row.size(), row.data())) {
-                        err = "embed.weight: read failed";
-                        return false;
-                    }
-                    std::vector<float> v;
-                    if (q8) {
-                        v = q8_values(row.data(), (size_t) g.dim);
-                    } else {
-                        v.resize((size_t) g.dim);
-                        for (size_t b = 0; b < (size_t) g.dim / 256; ++b)
-                            (q4k ? q4k_values : q5k ? q5k_values : q6k_values)(row.data() + b * kb, v.data() + b * 256);
-                    }
-                    for (size_t c = 0; c < (size_t) g.dim; ++c) {
-                        uint32_t u;
-                        std::memcpy(&u, &v[c], 4);
-                        u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even
-                        embed_pinned[r * g.dim + c] = (uint16_t) (u >> 16);
-                    }
-                }
-            } else if (!pk.read(*t, embed_pinned)) {
-                err = "embed.weight: read failed";
-                return false;
-            }
-        }
+        // the embedding table was loaded alongside the dense weights
         // the host side of the CPU lane and the Engram rows
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
@@ -5565,6 +5713,31 @@ struct Model::Impl {
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
+        if (file_experts) {
+            // The earlier estimate subtracted all expert slots on the GPUs (including recent/spare slots that copy
+            // CPU-lane experts and do not remove them from the host side), so with a roomy host it warmed only the
+            // hottest part.  Now that the real VRAM placement is known, extend the read-ahead to every CPU-lane expert
+            // that fits in the RAM left for the page cache (still capped by DS4_WARM_CAP_GB when set).
+            uint64_t cpu_bytes = 0, n_cpu = 0;
+            for (const Layer& l : L) {
+                if (l.lay.fmt == gg::kFmtMXFP4) continue;
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e)) {
+                        cpu_bytes += l.region_bytes[(size_t) e];
+                        ++n_cpu;
+                    }
+            }
+            const uint64_t avail = ram_room();
+            uint64_t room = avail == ~uint64_t{0} ? cpu_bytes : (avail > ram_margin() ? avail - ram_margin() : 0);
+            if (warm_cap >= 0) room = std::min<uint64_t>(room, (uint64_t) (warm_cap * 1e9));
+            const uint64_t want = std::min(cpu_bytes, room);
+            if (want > warm_bytes) {
+                if (o.verbose)
+                    std::fprintf(stderr, "ds4: read ahead extended to %.1f GB: %llu CPU-lane experts (%.1f GB) fit \
+the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_cpu, (double) cpu_bytes / 1e9);
+                warm_bytes = want;
+            }
+        }
         if (!load_experts(err)) return false;
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
@@ -5628,7 +5801,8 @@ struct Model::Impl {
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
                 // 17-token prompt from the page cache: 2.5-2.7 s on the flow, 1.3-1.6 s in the group's windows)
                 const bool flow_tp = std::getenv("DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("DS4_FLOW_TP")) != 0;
-                std::vector<size_t> reader_off(core_threads.size(), 0);
+                std::vector<char> fl_dev(chunks.size(), 0);
+                std::vector<int> n_exp_dev(chunks.size(), 0);
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
                     if (cp == nullptr || cp->ring == nullptr) continue;
@@ -5649,7 +5823,34 @@ struct Model::Impl {
                     if (fl)   // (each part read unbuffered from its offset rounded down: a page more each)
                         cp->stage_stride = std::max(cp->stage_stride, flow_stride());
                     cp->S = cp->ring_n;
-                    if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, err)) return false;
+                    fl_dev[di] = fl ? 1 : 0;
+                    n_exp_dev[di] = n_exp_max;
+                }
+                // the staging buffers are large pinned allocations: one thread a device
+                {
+                    std::vector<std::string> s_err(chunks.size());
+                    std::vector<std::thread> sth;
+                    for (size_t di = 0; di < chunks.size(); ++di) {
+                        Chunk* cp = chunks[di].get();
+                        if (cp == nullptr || cp->ring == nullptr) continue;
+                        sth.emplace_back([this, cp, &s_err, di] {
+                            std::string e;
+                            if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, e)) s_err[di] = e;
+                        });
+                    }
+                    for (auto& t : sth) t.join();
+                    for (const auto& e : s_err)
+                        if (!e.empty()) {
+                            err = e;
+                            return false;
+                        }
+                }
+                std::vector<size_t> reader_off(core_threads.size(), 0);
+                for (size_t di = 0; di < chunks.size(); ++di) {
+                    auto& cp = chunks[di];
+                    if (cp == nullptr || cp->ring == nullptr) continue;
+                    const bool fl = fl_dev[di] != 0;
+                    const int n_exp_max = n_exp_dev[di];
                     // the flow's readers pinned on the GPU's own node (a host of two nodes or more: left where the OS
                     // put them before, they drifted across sockets - the staged bytes and the arena part they feed on
                     // the GPU's node.  The decode lanes have their own per-node pools; this is the prompt path's)
@@ -5779,18 +5980,28 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
-            if (hc_fuse && !hc_fuse_win && !hc_fuse_check(err)) return false;   // (no request yet)
-            if (hc_fuse_win && !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
+            // MAYA_DS4_LOAD_CHECKS=0 (default on): skip the load-time bit-for-bit kernel self-checks below.  They
+            // validate the fused kernels on synthetic/edge inputs (and allocate temporary buffers), but do not
+            // initialize any state the first request needs; skipping them cuts a warm start by ~15 s on 4 GPUs.
+            const bool load_checks = [] {
+                const char* v = ds4_env("DS4_LOAD_CHECKS");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (!load_checks && o.verbose)
+                std::fprintf(stderr, "ds4: load checks skipped (MAYA_DS4_LOAD_CHECKS=0)\n");
+            if (load_checks && hc_fuse && !hc_fuse_win && !hc_fuse_check(err)) return false;   // (no request yet)
+            if (load_checks && hc_fuse_win &&
+                !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
                 return false;
-            if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
+            if (load_checks && hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
                 return false;   // (DS4_HC_MSN: no request yet)
             if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
-            if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
+            if (load_checks && route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (MAYA_DS4_ROUTER_CHECK=1: at load, no request yet)
-            if ((decode_trim & 3) && !trim_q8_check(err)) return false;   // (DS4_DECODE_TRIM: no request yet)
-            if ((decode_trim & 12) && !trim_copy_check(err)) return false;
-            if (route_fuse_win && !(route_fuse_check(err, 3) && route_fuse_check(err, kWin)))   // (=2: windows too)
+            if (load_checks && (decode_trim & 3) && !trim_q8_check(err)) return false;   // (DS4_DECODE_TRIM: no request yet)
+            if (load_checks && (decode_trim & 12) && !trim_copy_check(err)) return false;
+            if (load_checks && route_fuse_win && !(route_fuse_check(err, 3) && route_fuse_check(err, kWin)))   // (=2: windows too)
                 return false;
             if (tp_uneven && (std::getenv("MAYA_DS4_TP_CHECK") != nullptr || std::getenv("DS4_TP_CHECK") != nullptr) &&
                 !tp_check(err))
@@ -6428,20 +6639,25 @@ struct Model::Impl {
                 err = "cuBLAS on CUDA" + std::to_string(d.id);
                 return false;
             }
-            // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
-            const bool hands = d.mi == 0 && groups.size() > 1;
-            for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
-                if (hands && !back_grps.empty() &&
-                    (!hmap(c.hand2[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag2[sl], 32, err)))
-                    return false;
-                if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
-                if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (ehd + ehd / 32), err)) return false;
-                CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
-                CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
+            // (the chunk's pinned host buffers were allocated while the dense weights loaded; the embedding and Engram
+            // rows take two slots, the hand-off buffer is one in flight - shared between the passes when they go to the
+            // same next group)
+            if (!ensure_chunk_host(di, chunk, err)) return false;
+            {
+                const ChunkHost& h = chunk_host[di];
+                c.hand[0] = h.hand;
+                c.hand2[0] = h.hand2;
+                c.hand_flag[0] = h.hand_flag;
+                c.hand_flag2[0] = h.hand_flag2;
+                c.hand_ack = h.hand_ack;
+                c.hand_ack2 = h.hand_ack2;
+                for (int sl = 0; sl < 2; ++sl) {
+                    c.emb_host[sl] = h.emb_host[sl];
+                    c.eg_host[sl] = h.eg_host[sl];
+                    CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
+                    CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
+                }
             }
-            if (hands && !hmap(c.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
-            if (hands && !back_grps.empty() && !hmap(c.hand_ack2, (size_t) 2 * 8 * 32, err)) return false;
             CK(cudaStreamCreateWithFlags(&c.ar_aux.s2, cudaStreamNonBlocking));
             for (cudaEvent_t& e : c.ar_aux.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&c.ar_s, cudaStreamNonBlocking));
@@ -6978,6 +7194,17 @@ struct Model::Impl {
             return true;
         }
         if (l.lay.fmt == gg::kFmtMXFP4) return l.nm > 1 ? read_mx_part(l, e, mi, si) : read_mx(l, e, si);
+        // In place in the model files: copy the already-mapped region straight out of the OS page cache rather than
+        // issuing a second read through a syscall.  Split experts still go through pk.read_at piece by piece.
+        if (file_experts && (e >= (int) l.esplit.size() || !l.esplit[(size_t) e])) {
+            const int f = l.region_file[(size_t) e];
+            const uint64_t off = l.region_off[(size_t) e], bytes = l.region_bytes[(size_t) e];
+            if (f >= 0 && (size_t) f < pk.maps.size() && pk.maps[(size_t) f].first != nullptr &&
+                off + bytes <= pk.maps[(size_t) f].second) {
+                std::memcpy(si, pk.maps[(size_t) f].first + off, bytes);
+                return true;
+            }
+        }
         return pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e], si);
     }
     // (DS4_FLOW_HELPER_CHECK) an EXL3 item staged out of the pool against its file region repacked the same way
@@ -9233,7 +9460,7 @@ struct Model::Impl {
             // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1
             bool fitted = false;
             if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
-                o.expert_cache && (!file_experts || (pk.gguf && ln_land)) &&
+                o.expert_cache && (!file_experts || !pk.gguf || ln_land) &&
                 std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends)) {
                 std::vector<place::QLayer> q;
                 for (const Layer& l : L)
@@ -9561,11 +9788,11 @@ struct Model::Impl {
                 }();
                 const int nt = n_tail[(size_t) (&l - &L[0])];
                 int r = 0;
-                if (is_x3l && lend_auto && nt > 0 && (!file_experts || (pk.gguf && ln_land))) {
+                if (is_x3l && lend_auto && nt > 0 && (!file_experts || !pk.gguf || ln_land)) {
                     const int want_r = std::max(recent_n, nt);
                     r = l.n_slots - 2 >= nt ? std::min(want_r, l.n_slots - 2) : 0;
                 } else {
-                    r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
+                    r = recent_n > 0 && !l.mtp && (!file_experts || !pk.gguf || ln_land) &&
                         l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
                 }
                 // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
@@ -9573,7 +9800,7 @@ struct Model::Impl {
                 bool x3l = false;
                 for (int m = 0; m < l.nm && recent_fit > 0; ++m) x3l = x3l || x3_lends(member(l, m).dev);
                 if (recent_fit > 0 && r == 0 && !x3l)
-                    r = place::recent_slots(l.n_slots, recent_n, !l.mtp && (!file_experts || (pk.gguf && ln_land)),
+                    r = place::recent_slots(l.n_slots, recent_n, !l.mtp && (!file_experts || !pk.gguf || ln_land),
                                             recent_fit);
                 l.n_vram = l.n_slots - 1 - r;   // (the recent slots: [n_vram, n_vram + r), from the profile's coldest)
                 l.spare_vram = l.n_slots - 1;
@@ -11158,6 +11385,8 @@ struct Model::Impl {
             for (uint64_t r : l.region_bytes) maxr = std::max<size_t>(maxr, r);
         }
         std::atomic<int64_t> done_bytes{0};
+        std::atomic<int64_t> warm_cached{0};
+        std::atomic<int64_t> warm_cached_bytes{0};
         const double t0 = now_ms();
         if (o.verbose)
             std::fprintf(stderr, "ds4: loading %zu experts (regions up to %.1f MB, blobs up to %.1f MB)\n", jobs.size(),
@@ -11175,10 +11404,34 @@ struct Model::Impl {
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
-                    if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]
-                              ? read_split(l, e, region.data())
-                              : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e],
-                                           region.data()))) {
+                    // In-place CPU-lane experts: on a later start their file-backed pages can already be in the OS
+                    // page cache (MAYA_DS4_LOAD_DROP_CACHE=0).  Do not copy those regions through a temporary buffer
+                    // again; sample a few pages of the mapping instead.  A warm load that has not run yet falls
+                    // through to the read below, which fills the cache once.
+                    if (file_experts && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && expert_warm(l, e)) {
+                        warm_cached.fetch_add(1, std::memory_order_relaxed);
+                        warm_cached_bytes.fetch_add((int64_t) l.region_bytes[(size_t) e], std::memory_order_relaxed);
+                        const int64_t db = done_bytes.fetch_add((int64_t) l.region_bytes[(size_t) e]) +
+                                           (int64_t) l.region_bytes[(size_t) e];
+                        if (o.verbose && (i % 1024) == 0)
+                            std::fprintf(stderr, "ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(),
+                                         db / 1e9, db / 1e6 / std::max(1.0, now_ms() - t0));
+                        continue;
+                    }
+                    const bool split_e = e < (int) l.esplit.size() && l.esplit[(size_t) e];
+                    const int rf = l.region_file[(size_t) e];
+                    bool mapped_read = false;
+                    if (!split_e && file_experts && rf >= 0 && (size_t) rf < pk.maps.size() &&
+                        pk.maps[(size_t) rf].first != nullptr &&
+                        l.region_off[(size_t) e] + l.region_bytes[(size_t) e] <= (uint64_t) pk.maps[(size_t) rf].second) {
+                        std::memcpy(region.data(), pk.maps[(size_t) rf].first + l.region_off[(size_t) e],
+                                    (size_t) l.region_bytes[(size_t) e]);
+                        mapped_read = true;
+                    }
+                    if (!(split_e ? read_split(l, e, region.data())
+                                  : mapped_read ||
+                                        pk.read_at(rf, l.region_off[(size_t) e], l.region_bytes[(size_t) e],
+                                                   region.data()))) {
                         std::lock_guard<std::mutex> lk(emu);
                         ferr = "reading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
                         failed.store(true);
@@ -11265,8 +11518,10 @@ struct Model::Impl {
             return false;
         }
         if (file_experts)
-            std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead)\n",
-                         (now_ms() - t0) / 1000.0, warm / 1e9);
+            std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead; %lld experts"
+                                 " / %.1f GB already in page cache, skipped)\n",
+                         (now_ms() - t0) / 1000.0, warm / 1e9, (long long) warm_cached.load(),
+                         (double) warm_cached_bytes.load() / 1e9);
         if (has_mx && !load_experts_mx(err)) return false;
         return true;
     }
@@ -23746,6 +24001,7 @@ struct Model::Impl {
         c.at_k.store(-1, std::memory_order_relaxed);
         c.at_il.store(-1, std::memory_order_relaxed);
         c.at.store("starting a run of chunks", std::memory_order_relaxed);
+        for (int b = 0; b < 2; ++b) c.hand_last_seq[b] = 0;
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
@@ -24061,11 +24317,11 @@ struct Model::Impl {
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
                         const bool pb = !layer_in_back.empty() && layer_in_back[(size_t) il - 1] != 0;
-                        uint8_t* ah = pb ? a.hand2[slot] : a.hand[slot];
-                        unsigned* af = pb ? a.hand_flag2[slot] : a.hand_flag[slot];
+                        uint8_t* ah = pb ? a.hand2[0] : a.hand[0];
+                        unsigned* af = pb ? a.hand_flag2[0] : a.hand_flag[0];
                         unsigned* aa = pb ? a.hand_ack2 : a.hand_ack;
                         xfer_get(chunk_xfer(ah, c, T, false), af, wp.win, s);
-                        set_flag(aa + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        set_flag(aa + (size_t) mi * 32, wp.win, s);
                     }
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
@@ -24100,11 +24356,15 @@ struct Model::Impl {
                 if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
                     const int nnext = L[(size_t) il + 1].nm;
                     const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
-                    uint8_t* ch = cb ? c.hand2[slot] : c.hand[slot];
-                    unsigned* cf = cb ? c.hand_flag2[slot] : c.hand_flag[slot];
+                    uint8_t* ch = cb ? c.hand2[0] : c.hand[0];
+                    unsigned* cf = cb ? c.hand_flag2[0] : c.hand_flag[0];
                     unsigned* ca = cb ? c.hand_ack2 : c.hand_ack;
-                    if (k >= 2 && run.runs(k - 2, il + 1))
-                        wait_flags(ca + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
+                    const int bi = cb && c.hand2[0] != c.hand[0] ? 1 : 0;
+                    if (c.hand_last_seq[bi] != 0)
+                        wait_flags(c.hand_last_ack[bi], c.hand_last_n[bi], 32, c.hand_last_seq[bi], s);
+                    c.hand_last_seq[bi] = wp.win;
+                    c.hand_last_ack[bi] = ca;
+                    c.hand_last_n[bi] = nnext;
                     xfer_put(chunk_xfer(ch, c, T, true), cf, wp.win, d.xcnt, s);
                 }
             }

@@ -157,10 +157,18 @@ __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, 
             const uint4* src = (const uint4*) s_src[i];
             uint4* dst = (uint4*) (vram + (size_t) i * stride);
             const size_t n16 = ((size_t) s_bytes[i] + 15u) >> 4;
-            for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16;
-                 j += (size_t) gridDim.x * blockDim.x) {
-                dst[j] = src[j];
+            const size_t gid = (size_t) blockIdx.x * blockDim.x + tid;
+            const size_t gstr = (size_t) gridDim.x * blockDim.x;
+            size_t j = gid;
+            // Four independent 16-byte loads in flight per thread: a single load per loop is latency-bound over PCIe.
+            for (; j + 3 * gstr < n16; j += 4 * gstr) {
+                const uint4 a = src[j], b = src[j + gstr], c = src[j + 2 * gstr], d = src[j + 3 * gstr];
+                dst[j] = a;
+                dst[j + gstr] = b;
+                dst[j + 2 * gstr] = c;
+                dst[j + 3 * gstr] = d;
             }
+            for (; j < n16; j += gstr) dst[j] = src[j];
         }
     }
     __syncthreads();
@@ -285,7 +293,15 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
         const uint4* s4 = (const uint4*) s_src[i];
         uint4* d4 = (uint4*) (pvram + (size_t) i * stride);
         const size_t n16 = ((size_t) s_bytes + 15u) >> 4;
-        for (size_t j = gid; j < n16; j += gstr) d4[j] = s4[j];
+        size_t j = gid;
+        for (; j + 3 * gstr < n16; j += 4 * gstr) {
+            const uint4 a = s4[j], b = s4[j + gstr], c = s4[j + 2 * gstr], d = s4[j + 3 * gstr];
+            d4[j] = a;
+            d4[j + gstr] = b;
+            d4[j + 2 * gstr] = c;
+            d4[j + 3 * gstr] = d;
+        }
+        for (; j < n16; j += gstr) d4[j] = s4[j];
     }
     if (s_x != nullptr) {
         const size_t d4n = (size_t) D >> 2;
