@@ -59,3 +59,25 @@ Risks: drafter was trained on base DeepSeek-V4.1-Flash, not 1214 (acceptance on 
 unmeasured); EXL3 compressed-latent/KV layout must match what DFly2 expects; target-context reads
 and the serial correction add draft latency on a CPU-lane-bound setup; 8 GB Q8_0 drafter VRAM/RAM
 cost.  No speed claim until step 4 is measured against the current ~19 tok/s DSpark config.
+
+## Round 1 progress
+
+- `tools/ds4/dfly2_pack.py` builds a DFly2-augmented copy of a pack without copying target weights:
+  it keeps the target `model_dir`/tensors, adds the DFly2 GGUF as one extra pack file, and writes
+  1,237 `dfly2.*` tensor rows (94 GGUF tensors; the 9 MXFP4 expert stacks split into 128 experts
+  each, torch-order shapes, offsets into the GGUF) plus `dfly2.*` config keys parsed from the
+  GGUF.  Verified with `maya-ds4 --pack <new> --pack-info`: the target pack loads
+  as before (40 layers, 3 DSpark blocks) and all DFly2 rows resolve; the last row ends exactly at
+  the GGUF's 8,097,658,080-byte size.  Generated pack:
+  `/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw/maya-ds4-dfly2` (13 MB metadata; references the
+  target shards and `/mnt/nvme/mxxm/DeepSeek-V4.1-Flash-DFly2-MXFP4-Q8_0.gguf`).
+- `tools/ds4/dfly2_ref.py` + `docs/DFLY2-REF.md`: standalone NumPy DFly2 forward, validated
+  against llmx's tiny golden (drafts/prev tokens all match; worst logit error 5.0e-7) and against
+  the real GGUF (94/94 tensors parse; F32/F16/Q8_0/BF16/MXFP4 decode; synthetic 6-row forward
+  finite).  `python3 tools/ds4/dfly2_ref.py self-test` passes.
+- Side experiment against the current DSpark config: a DSpark **MXFP4** drafter (8 GB) was mapped
+  into a pack copy with `tools/ds4/dspark_pack.py` and loaded (mixed MXFP4 MTP supported; `wo_a`
+  slices must be `.weight` rows).  It was slower than the 2-bit DSpark: greedy code+ocean mean
+  18.55 vs 18.71 and temp-1.0 code 17.45 vs 18.37 (hit 0.629 vs 0.665, CPU 37.2%), because the
+  larger drafter takes more VRAM/CPU slots.  Rejected; the 2-bit pack stays.  (Test artifacts
+  removed; tool kept for future drafter-precision checks.)
