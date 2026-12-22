@@ -12,8 +12,16 @@ typedef struct {
     void *p;
     size_t len;
     long pages;
-    unsigned char *vec;
 } PinMap;
+
+static long proc_rss_pages(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long size = 0, resident = 0;
+    if (fscanf(f, "%ld %ld", &size, &resident) != 2) resident = 0;
+    fclose(f);
+    return resident;
+}
 
 int main(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : "/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw";
@@ -65,29 +73,22 @@ int main(int argc, char **argv) {
         fflush(stdout);
         long pages = (long)((len + (size_t)page - 1) / (size_t)page);
         maps[nm].p = p; maps[nm].len = len; maps[nm].pages = pages;
-        maps[nm].vec = calloc((size_t)pages, 1);
-        if (!maps[nm].vec) { perror("calloc"); return 1; }
         nm++;
     }
     printf("pin_scales: done, sleeping\n"); fflush(stdout);
-    volatile unsigned char sink = 0;
     for (;;) {
         sleep(5);
+        long rss_before = proc_rss_pages();
         for (int i = 0; i < nm; ++i) {
-            if (mincore(maps[i].p, maps[i].len, maps[i].vec) != 0) {
-                perror("mincore");
-                continue;
-            }
-            long miss = 0;
-            unsigned char *b = (unsigned char *)maps[i].p;
-            for (long pg = 0; pg < maps[i].pages; ++pg)
-                if (!(maps[i].vec[pg] & 1)) { sink += b[(size_t)pg * (size_t)page]; miss++; }
-            if (miss) {
-                int rc = mlock(maps[i].p, maps[i].len);
-                printf("pin_scales: restored %ld pages on map %d, mlock=%s\n",
-                       miss, i, rc ? strerror(errno) : "yes");
-                fflush(stdout);
-            }
+            /* mlock() faults in and locks any pages missing from this mapping, so re-assert
+               it periodically even when mincore() still sees page-cache pages from the engine. */
+            if (mlock(maps[i].p, maps[i].len) != 0)
+                perror("mlock");
+        }
+        long rss_after = proc_rss_pages();
+        if (rss_after > rss_before) {
+            printf("pin_scales: restored %ld pages (mlock)\n", rss_after - rss_before);
+            fflush(stdout);
         }
     }
 }
