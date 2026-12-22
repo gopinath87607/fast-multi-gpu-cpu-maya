@@ -11,7 +11,7 @@ if ! pgrep -x pin_experts >/dev/null; then
   if [ "$(awk '/^Mlocked:/ {print $2}' /proc/meminfo)" -lt 1000000 ]; then
     echo "expert pages cold: warming 199 GB sequentially (takes several minutes on this NVMe) ..."
     ( cd "$PACKDIR" && ls model-*-of-00041.safetensors | \
-      xargs -P 32 -I{} sh -c 'cat "$1" >/dev/null' _ {} )
+      /usr/bin/numactl --interleave=0,1 xargs -P 32 -I{} sh -c 'cat "$1" >/dev/null' _ {} )
     echo "expert pages warm; pinning ..."
   fi
   echo "pinning target experts in RAM (NUMA interleaved) ..."
