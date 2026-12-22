@@ -229,8 +229,9 @@ tools/ds4/start-ds4-1m-fast.sh
     **24.91 tok/s** decode at 450K context (vs 903 tok/s / 12.66 tok/s with page-cache experts).
   - Short decode (512 tokens, code/ocean): **19.97 / 17.75 tok/s**, mean **18.86 tok/s**,
     expert-cache hit 75.2%, CPU-lane share 24.9%.
-  - GPU checks: no Engram stalls after startup (all four GPUs at 100%; 60K cold run 55.2 s vs
-    131 s before scale pinning; 450K decode 24.91 tok/s vs 12.66 tok/s).
+  - GPU checks: a full cold 60K dmon capture showed only the first startup sample idle, then all
+    four GPUs at 100% for the rest of prefill; 450K tail capture had zero idle samples.  (60K cold
+    run 55.2 s vs 131 s before scale pinning; 450K decode 24.91 tok/s vs 12.66 tok/s.)
 - Details and the page-cache comparison: [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md).
 
 ### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)

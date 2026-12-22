@@ -72,11 +72,13 @@ Verified on the 4-GPU FastMaya rig (no engine swap, no engine swap-out):
 | disk read 450K | 45.5 GB | 45.7 GB |
 | engine `VmSwap` | 0 kB | **0 kB** |
 
-GPU checks (`nvidia-smi dmon -s pucm -d 1`): the 60K capture showed GPU0/GPU2 idle only for the
-first 2–4 startup samples, then all four GPUs at 100%; a 450K tail capture (26 s) had **zero**
-idle samples on any GPU.  The previous 131 s / 498 s runs stalled for tens of seconds per chunk.
-RAM-pin load is cold (~200 GB anonymous copy, ~430 s from this NVMe at ~0.5 GB/s); the launcher
-drops file page cache first so load uses **0 kB swap** (verified `SwapFree` delta 0).  The
+GPU checks (`nvidia-smi dmon -s pucm -d 1`): a full cold 60K run (53.0 s = 1,171 tok/s, 32 decode
+tokens = 28.93 tok/s) had **only the first startup sample idle on all GPUs, then all four GPUs at
+100% for every sample during prefill**; a 450K tail capture (26 s) had **zero** idle samples on
+any GPU.  The previous 131 s / 498 s runs stalled for tens of seconds per chunk.  The `pin_scales`
+watchdog also logged restoring 44 reclaimed pages on map 0 during the 450K run, keeping the scale
+pin intact.  RAM-pin load is cold (~200 GB anonymous copy, ~430 s from this NVMe at ~0.5 GB/s); the
+launcher drops file page cache first so load uses **0 kB swap** (verified `SwapFree` delta 0).  The
 450K run had only ~3.7 MB of system swap-out from desktop apps; engine `VmSwap` stayed 0 kB.
 
 ## Cause
