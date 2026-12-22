@@ -118,6 +118,9 @@ Tried/verified here: downloaded and inspected `llmx 0.3.0` (flags confirmed abov
 download the 403 GB target because it cannot fit RAM/VRAM and would fill the HDD for a runner
 whose DFly2 speed path is explicitly unfinished.
 
+The active implementation effort is tracked in `DFLY2-PORT.md` (drafter acquired, geometry mapped,
+engine hooks/forward phases).
+
 ## Implementation attempts (this tree, opt-in, all default off)
 
 These were implemented and A/B'd after the research pass; the active config keeps DSpark + prompt
