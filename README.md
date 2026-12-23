@@ -222,6 +222,9 @@ tools/ds4/start-ds4-1m-fast.sh
   (~7 min on this NVMe when page cache is cold); keep `VmSwap: 0 kB`.
 - The scale pin removes half of the random 4 KB Engram reads that previously stalled GPU0/GPU2
   (Engram layers 1 and 14) and has a `mincore` watchdog to re-lock any reclaimed pages.
+- **Multi-GPU Engram prefetch (`DS4_ENGRAM_PREFETCH=1`, enabled in the RAM-pin config):**
+  per-Engram-layer prefetch workers read both Engram tables into the 8 GB row cache while compute
+  runs, so GPU0/GPU2 no longer stall on cold row fetches after start-up.
 - **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**
   - Cold **62,055-token** prompt: **55.2 s = 1,124.6 tok/s** prefill, 8.34 GB disk read; **21.22 tok/s**
     decode at 62K context.
@@ -229,8 +232,9 @@ tools/ds4/start-ds4-1m-fast.sh
     **24.91 tok/s** decode at 450K context (vs 903 tok/s / 12.66 tok/s with page-cache experts).
   - Short decode (512 tokens, code/ocean): **19.97 / 17.75 tok/s**, mean **18.86 tok/s**,
     expert-cache hit 75.2%, CPU-lane share 24.9%.
-  - GPU checks: the earlier agentic 60K capture had all four GPUs at 100% after startup, but fresh
-    random **repo-code** prompts still show intermittent cold-Engram stalls on GPU0/GPU2 (see below).
+  - GPU checks: with multi-GPU Engram prefetch enabled, a fresh 100K repo-code prompt had GPU0/GPU2
+    idle only 3/4 of 83 samples (vs 14/19 of 109 before prefetch) and finished in **80.78 s =
+    1,237.5 tok/s** vs **106.93 s = 935.0 tok/s** (+32%) on the same prompt.
 - **Repo code-context sweep** (random source chunks from this repo, fresh prompts, 256 decode tokens):
 
   | Context | Prompt tokens | Prefill | Decode | Disk read |
@@ -244,7 +248,12 @@ tools/ds4/start-ds4-1m-fast.sh
   - The 60K/100K averages are dragged down by intermittent ~10–20 s slow chunks (cold Engram row
     reads): the 400K run had the same ~50 s penalty but amortized it over 4× tokens. A monitored
     fresh 100K run confirmed this with `nvidia-smi dmon`: GPU0/GPU2 were idle in ~20% of samples
-    vs ~3–4% for GPU1/GPU3 during prefill. Engine `VmSwap` stayed **0 kB** throughout.
+    vs ~3–4% for GPU1/GPU3 during prefill.
+  - **Prefetch A/B on identical fresh 99,973-token repo-code prompt:** baseline **106.93 s =
+    935.0 tok/s**, disk 9.67 GB, first chunk 48 s, GPU0/GPU2 idle 14/19 of 109 samples; prefetch
+    **80.78 s = 1,237.5 tok/s**, disk 9.66 GB, first chunk 22 s, GPU0/GPU2 idle 3/4 of 83 samples.
+    400K verification: 399,897 tokens in **337.18 s = 1,186.0 tok/s**, disk 28.5 GB, engine
+    `VmSwap: 0 kB` (disk-throughput bound; `Engram prefetch: auto whole`, 19.2M/32.5M rows).
 - Details, benchmark logs, and the page-cache comparison: [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md).
 
 ### Run Mistral 5 NemoChonk-Nano-95B (`1M` Context, Web UI, Unlimited Max Thinking)

@@ -97,7 +97,8 @@
     "MAYA_DS4_LOAD_CHECKS": "0",
     "DS4_ENGRAM_THREADS": "64",
     "DS4_RECENT_FIT": "2",
-    "MAYA_DS4_RESTORE_TAIL": "0"
+    "MAYA_DS4_RESTORE_TAIL": "0",
+    "DS4_ENGRAM_PREFETCH": "1"
   },
   "sampling": {
     "temperature": 1.0,
@@ -181,7 +182,8 @@
         "MAYA_DS4_LOAD_CHECKS": "0",
         "DS4_ENGRAM_THREADS": "64",
         "DS4_RECENT_FIT": "2",
-        "MAYA_DS4_RESTORE_TAIL": "0"
+        "MAYA_DS4_RESTORE_TAIL": "0",
+        "DS4_ENGRAM_PREFETCH": "1"
       },
       "images": true,
       "reserve_mib": 450,

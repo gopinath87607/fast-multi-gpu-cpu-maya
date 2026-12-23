@@ -104,6 +104,32 @@ cut the peak penalty by more than half (60K cold 131 s → 55–83 s; 450K 498 s
 first-touch Engram rows remain the next bottleneck; increasing the row cache alone does not
 avoid first reads on fresh prompts.
 
+### Multi-GPU Engram prefetch (Dec 23, 2026)
+
+The engine's `EgPrefetch` path was gated to `devs.size() == 1` and used one worker looping over
+`(engram layer, chunk)` units, which serializes the two tables on a 4-GPU split (layer 1 on CUDA0,
+layer 14 on CUDA2).  Changed `EgPrefetch` to spawn **one worker per Engram layer** (both read into
+the shared row cache through the 64-thread `EgReader`), removed the single-GPU gate, and set
+`DS4_ENGRAM_PREFETCH=1` in `maya-ds4-1214-1m-rampin.json`.
+
+A/B on the **identical** fresh 99,973-token repo-code prompt (old vs new binary, cold row cache):
+
+| run | prefill | disk read | first chunk | GPU0/GPU2 zero-util samples |
+|---|---:|---:|---:|---:|
+| baseline | 106.93 s = 935.0 tok/s | 9.67 GB | 48 s | 14 / 19 of 109 |
+| **prefetch** | **80.78 s = 1,237.5 tok/s (+32%)** | **9.66 GB** | **22 s** | **3 / 4 of 83** |
+
+Prefetch log confirmed whole-prompt mode: `Engram prefetch: auto whole, chunk-major, 26 units,
+chunk 8384, ahead 13 (99973 tokens max), live <= 4798704 / 32537631 rows`.  The same read volume
+is now overlapped with compute instead of stalling GPU0/GPU2; remaining chunks run 4–5 s each.
+
+400K verification on a fresh 399,897-token repo-code prompt: **337.18 s = 1,186.0 tok/s**,
+disk 28.5 GB, `Engram prefetch: auto whole, 98 units, ahead 49, live <= 19,195,056 / 32,537,631
+rows`, engine `VmSwap: 0 kB`.  The 400K case is mostly disk-throughput bound (28.5 GB read) and
+showed GPU0/GPU2 idle 32/22 of 337 samples (vs GPU1/GPU3 5/0), so its gain over the older 345.6 s
+run is modest; the row cache already holds the whole 400K prompt rows, so a 20 GB row cache would
+not reduce the cold first-touch reads.
+
 ## Cause
 
 The active 1M config (`maya-ds4-1214-1m.json`) was tuned for decode: expert weights are

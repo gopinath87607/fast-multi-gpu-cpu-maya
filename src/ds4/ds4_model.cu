@@ -25202,21 +25202,39 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::condition_variable cv;
         std::atomic<bool> stop{false};
         bool done = false;
-        std::thread worker;
+        std::vector<std::thread> workers;   // one per Engram layer, so multi-GPU tables read concurrently
+        std::atomic<int> active{0};
         EgPrefetch(Impl* p, const Run& run, std::vector<std::pair<int, int>> units, bool lm, int ahead)
             : p(p), run(run), units(std::move(units)), ready(this->units.size(), 0),
               seen((size_t) p->pk.eg_layers, -1), lm(lm), ahead(ahead) {}
         ~EgPrefetch() {
             stop.store(true, std::memory_order_release);
             cv.notify_all();
-            if (worker.joinable()) worker.join();
+            for (auto& t : workers) if (t.joinable()) t.join();
             if (p->eg_pf == this) p->eg_pf = nullptr;
         }
-        void start() { worker = std::thread([this] { work(); }); }
+        void start() {
+            std::vector<int> lis;
+            for (const auto& unit : units)
+                if (std::find(lis.begin(), lis.end(), unit.first) == lis.end()) lis.push_back(unit.first);
+            active.store((int) lis.size(), std::memory_order_release);
+            for (int li : lis) workers.emplace_back([this, li] { work_layer(li); });
+            if (lis.empty()) finish_worker();
+        }
         void wake() { cv.notify_all(); }   // halt/eg_abort are set by other threads, not through this prefetcher
-        void work() {
+        void finish_worker() {
+            if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    done = true;
+                }
+                cv.notify_all();
+            }
+        }
+        void work_layer(int only_li) {
             const size_t per = (size_t) (p->pk.eg_ngram - 1) * p->pk.eg_heads * (p->pk.eg_hd + p->pk.eg_hd / 32);
             size_t zone = std::getenv("DS4_EG_ZONE_KB") ? (size_t) std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) << 10 : 0;
+            const int nk = (int) run.T.size();
             auto publish = [&](size_t u) {
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -25224,84 +25242,61 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
                 cv.notify_all();
             };
-            auto gate = [&](int li, int start) {
+            auto canceled = [&] {
+                return stop.load(std::memory_order_acquire) || p->halt.load(std::memory_order_acquire) ||
+                       p->eg_abort.load(std::memory_order_acquire);
+            };
+            auto gate = [&](int start) {
                 if (start == 0) return;
                 std::unique_lock<std::mutex> lk(mu);
                 cv.wait(lk, [&] {
-                    const int seen_at = li >= 0 ? seen[(size_t) li] : seen_chunk;
-                    return seen_at >= start - ahead || stop.load(std::memory_order_acquire) ||
-                           p->halt.load(std::memory_order_acquire) || p->eg_abort.load(std::memory_order_acquire);
+                    const int seen_at = lm ? seen[(size_t) only_li] : seen_chunk;
+                    return seen_at >= start - ahead || canceled();
                 });
             };
             if (zone) {
-                std::vector<int> lis;
-                for (const auto& unit : units)
-                    if (std::find(lis.begin(), lis.end(), unit.first) == lis.end()) lis.push_back(unit.first);
-                for (int li : lis) {
-                    size_t count = 0;
-                    for (const auto& unit : units) count += unit.first == li;
-                    if (count != run.T.size()) {
-                        zone = 0;
-                        break;
-                    }
-                }
-                auto load = [&](int li, int start) {
-                    const int end = std::min((int) run.T.size(), start + ahead);
+                size_t count = 0;
+                for (const auto& unit : units) count += unit.first == only_li;
+                if (count != run.T.size()) zone = 0;
+            }
+            if (zone && ahead > 0) {
+                auto load = [&](int start) {
+                    const int end = std::min(nk, start + ahead);
                     int total = 0;
                     for (int k = start; k < end; ++k) total += run.T[(size_t) k];
                     std::vector<uint8_t> scratch((size_t) total * per);
                     EgBatch b;
                     static const bool profile = std::getenv("DS4_EG_PROFILE") != nullptr;
                     const double t0 = now_ms();
-                    p->eg_issue(run.p0[(size_t) start], total, li, scratch.data(), b, false, false, true);
+                    p->eg_issue(run.p0[(size_t) start], total, only_li, scratch.data(), b, false, false, true);
                     const double t1 = now_ms();
                     p->eg_io.submit_zones(b, zone);
                     const double t2 = now_ms();
                     p->eg_finish(b, false);
                     if (profile)
                         std::fprintf(stderr, "ds4: Engram window: layer %d, chunk %d, %d tokens: generate %.1f ms, plan %.1f ms, read/cache %.1f ms\n",
-                                     li, start, total, t1 - t0, t2 - t1, now_ms() - t2);
+                                     only_li, start, total, t1 - t0, t2 - t1, now_ms() - t2);
                     for (size_t u = 0; u < units.size(); ++u)
-                        if (units[u].first == li && units[u].second >= start && units[u].second < end) publish(u);
+                        if (units[u].first == only_li && units[u].second >= start && units[u].second < end) publish(u);
                 };
-                if (lm) {
-                    for (int li : lis)
-                        for (int start = 0; start < (int) run.T.size() && zone; start += ahead) {
-                            gate(li, start);
-                            if (stop.load(std::memory_order_acquire) || p->halt.load(std::memory_order_acquire) ||
-                                p->eg_abort.load(std::memory_order_acquire)) break;
-                            load(li, start);
-                        }
-                } else {
-                    for (int start = 0; start < (int) run.T.size() && zone; start += ahead) {
-                        gate(-1, start);
-                        if (stop.load(std::memory_order_acquire) || p->halt.load(std::memory_order_acquire) ||
-                            p->eg_abort.load(std::memory_order_acquire)) break;
-                        for (int li : lis) load(li, start);
-                    }
+                for (int start = 0; start < nk && zone; start += ahead) {
+                    gate(start);
+                    if (canceled()) break;
+                    load(start);
                 }
-                if (zone) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    done = true;
-                    cv.notify_all();
-                    return;
-                }
+                if (zone) { finish_worker(); return; }
             }
             std::vector<uint8_t> scratch;
             for (size_t u = 0; u < units.size(); ++u) {
-                const int li = units[u].first, k = units[u].second;
-                gate(lm ? li : -1, k);
-                if (stop.load(std::memory_order_acquire) || p->halt.load(std::memory_order_acquire) ||
-                    p->eg_abort.load(std::memory_order_acquire)) break;
+                if (units[u].first != only_li) continue;
+                const int k = units[u].second;
+                gate(k);
+                if (canceled()) break;
                 scratch.resize((size_t) run.T[(size_t) k] * per);
-                p->engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, scratch.data(), false);
+                p->engram_rows(run.p0[(size_t) k], run.T[(size_t) k], only_li, scratch.data(), false);
                 publish(u);
             }
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                done = true;
-            }
-            cv.notify_all();
+            finish_worker();
         }
         void wait_unit(int li, int k) {
             size_t u = 0;
@@ -27547,7 +27542,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                                       std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) : 0;
         static const int eg_prefetch_chunks = std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS") ?
                                               std::max(-1, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
-        if (eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
+        if (eg_prefetch_on && eg_cache.capacity() > 0) {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
             const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads;
