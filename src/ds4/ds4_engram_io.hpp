@@ -145,6 +145,7 @@ public:
         stop();
 #if !defined(_WIN32)
         for (auto& r : ram_) { ::munlock(r.base, r.mapped); os::unmap(r.base, r.mapped); }
+        for (auto& m : maps_) os::unmap((void*) m.base, m.len);
 #endif
     }
     // A successful preload is fully resident and locked. In RAM mode a missing range is an error.
@@ -193,6 +194,33 @@ public:
 #endif
     }
     void require_ram() { ram_only_ = true; }
+    // Map a read-only range of a model file into the reader's address space (the resident Engram scale tables):
+    // scale bytes then come from the locked page cache with a memcpy instead of a pread syscall per row.
+    bool map_range(const std::string& path, int file, uint64_t off, uint64_t n) {
+#if defined(_WIN32)
+        (void) path; (void) file; (void) off; (void) n;
+        return false;
+#else
+        if (file < 0 || n == 0) return false;
+        for (const auto& m : maps_)
+            if (m.file == file && off >= m.off && n <= m.n && off - m.off <= m.n - n) return true;
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) return false;
+        const uint64_t begin = off - off % (uint64_t) page;
+        if (off - begin + n > std::numeric_limits<size_t>::max() ||
+            begin > (uint64_t) std::numeric_limits<off_t>::max()) return false;
+        const size_t length = (size_t) (off - begin + n);
+        const os::fd_t fd = os::open_ro(path);
+        if (fd == os::kBadFd) return false;
+        const uint64_t bytes = os::file_size(fd);
+        if (off > bytes || n > bytes - off) { os::close_fd(fd); return false; }
+        void* raw = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, (int) fd, (off_t) begin);
+        os::close_fd(fd);
+        if (raw == MAP_FAILED) return false;
+        maps_.push_back({file, off, n, (const uint8_t*) raw, length});
+        return true;
+#endif
+    }
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
         paths_ = paths;
@@ -416,12 +444,22 @@ public:
 
 private:
     struct RamRange { int file; uint64_t off, n; uint8_t* base; size_t mapped, delta; };
+    struct MapRange { int file; uint64_t off, n; const uint8_t* base; size_t len; };
     std::vector<RamRange> ram_;
+    std::vector<MapRange> maps_;
     bool ram_only_ = false;
     bool copy_ram(int file, uint64_t off, uint64_t n, void* dst) const {
         for (const auto& r : ram_) if (r.file == file && off >= r.off && n <= r.n && off - r.off <= r.n - n) {
             std::memcpy(dst, r.base + r.delta + (size_t) (off - r.off), (size_t) n); return true;
         }
+        return false;
+    }
+    bool copy_map(int file, uint64_t off, uint64_t n, void* dst) const {
+        for (const auto& m : maps_)
+            if (m.file == file && off >= m.off && n <= m.n && off - m.off <= m.n - n) {
+                std::memcpy(dst, m.base + (off - m.off), (size_t) n);
+                return true;
+            }
         return false;
     }
     void loop() {
@@ -520,6 +558,7 @@ private:
         if (!r.mx8) {
             if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
             if (r.n2 == 0) return true;
+            if (copy_map(r.file2, r.off2, r.n2, r.scales)) return true;
             const os::fd_t f2 = fd(r.file2);
             return f2 != os::kBadFd && os::pread_full(f2, r.scales, r.n2, r.off2);
         }

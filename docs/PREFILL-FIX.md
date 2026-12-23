@@ -188,3 +188,31 @@ tokens / ~30 s).  So both sources must be addressed:
   kill `pin_experts` first (`pkill -x pin_experts`) and then drop caches.  For the RAM-pinned
   launcher the script stops `pin_experts` automatically and uses `POSIX_FADV_DONTNEED` on the
   model files before starting the engine.
+
+
+### Short-prompt + lending audit, mapped scales and 20 GiB cache (Dec 23, 2026)
+
+- **Borrowing/lending audit:** with `DS4_TURN_TRACE=1`, 3K/10K prompts show `before the run`
+  **8.5–20.7 ms** and `hand-back` **0.17–0.42 s** (the 100K hand-back was 0.17 s).  Borrowing is
+  already adaptive: `borrow_begin(C)` sizes the lent room from the actual prompt's widest chunk, so
+  short prompts borrow only small space and restore few experts.  It is not the short-prompt bottleneck.
+- **Short-prompt bottleneck:** `DS4_PREFILL_STATS=1` on 100K showed each GPU streamed **282–296 GB**
+  of expert weights over PCIe (about **1.16 TB total** in 12 chunks); short prompts are dominated by
+  the same per-chunk expert streaming and the 4-GPU pipeline fill.  `MAYA_DS4_PREFILL_CPU=1` is only
+  wired into the GGUF/MXFP4 `flow` path; the EXL3 `Streamer` path leaves the CPU lane idle during
+  prefill.  Enabling an adaptive CPU expert share for EXL3 is the next short-prompt speed lever.
+- **Rejected experiments:** `DS4_ENGRAM_THREADS=128` (raw NVMe QD128 fell to ~8k IOPS; keep 64);
+  forcing larger YOCO skip-off for short prompts (slower: 3K 15.5→22.1 s, 10K 23.5→43.7 s in the
+  slow-disk run; keep `MAYA_DS4_PROMPT_SKIP=2`); `--prefill-chunk 16384` (CUDA0/1/2 fail the
+  half-the-room lending rule, allocate permanent prompt arenas and collapse decode slots: static
+  experts 632→528, decode mean 18.86→18.34; keep 8,384).
+- **Engram scales mapped:** `EgReader::map_range` maps both FP8 scale tables (6.14 GB total) into
+  the engine; a sampled scale range is copied from the pinned page cache with `memcpy` instead of
+  an 8-byte `pread` syscall per row (one syscall removed per sampled row on the NVMe path).
+- **20 GiB row cache:** `maya-ds4-1214-1m-rampin.json` now uses `DS4_ENGRAM_CACHE_MB=20480`
+  (81,344,077 rows, allocated lazily).  This preserves rows across many short prompts/multi-turn
+  sessions and lets auto-whole prefetch cover up to 1M context (48M lookups < 61M 75%-budget), while
+  a single cold prompt still reads each unique row once.  Verified load: `MemAvailable` 38 GB,
+  `VmSwap` 0 kB, scale tables mapped, all four GPUs lending up to 8,384-token chunks.
+- **NVMe note:** run-to-run random-read variance on this drive was large during validation (fio
+  QD64 from ~8k to ~65k IOPS), so cold prefill timings should be compared alongside disk state.

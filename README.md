@@ -207,9 +207,9 @@ PORT=9000 ./run.sh          # custom port
 
 ### Run DeepSeek-V4.1-Flash 2.9bpw (`1M` Context, Fast RAM-Pinned Launcher)
 
-The tuned 1M launcher uses RAM-pinned experts (`--mmap-experts off`), an 8 GB Engram row cache,
-the clean read-only expert profile, and 6 GB pinned Engram FP8 scale tables
-(`tools/ds4/pin_scales` + `tools/ds4/start-ds4-1m-fast.sh`):
+The tuned 1M launcher uses RAM-pinned experts (`--mmap-experts off`), a **20 GiB** (lazy) Engram
+row cache, the clean read-only expert profile, and 6 GB pinned Engram FP8 scale tables mapped
+directly into the engine for zero-syscall reads (`tools/ds4/pin_scales` + `tools/ds4/start-ds4-1m-fast.sh`):
 
 ```bash
 cd /home/gopi/strata-deepseek4
@@ -221,7 +221,10 @@ tools/ds4/start-ds4-1m-fast.sh
   `maya-ds4-1214-1m-rampin.json`.  Startup copies ~200 GB of experts into anonymous RAM
   (~7 min on this NVMe when page cache is cold); keep `VmSwap: 0 kB`.
 - The scale pin removes half of the random 4 KB Engram reads that previously stalled GPU0/GPU2
-  (Engram layers 1 and 14) and has a `mincore` watchdog to re-lock any reclaimed pages.
+  (Engram layers 1 and 14), maps both scale tables into the engine for direct memcpy reads
+  (no per-row scale `pread` syscall), and has an `mlock` watchdog to restore reclaimed pages.
+- **20 GiB Engram row cache (`DS4_ENGRAM_CACHE_MB=20480`, lazy allocation):** keeps rows across many
+  short prompts / multi-turn sessions and lets whole-prompt Engram prefetch cover up to 1M context.
 - **Multi-GPU Engram prefetch (`DS4_ENGRAM_PREFETCH=1`, enabled in the RAM-pin config):**
   per-Engram-layer prefetch workers read both Engram tables into the 8 GB row cache while compute
   runs, so GPU0/GPU2 no longer stall on cold row fetches after start-up.

@@ -6042,6 +6042,13 @@ struct Model::Impl {
                     return false;
                 }
                 eg_q6k.push_back(q6k ? 1 : iq4 ? 2 : q5k ? 3 : 0);
+                if (tw != nullptr && tw->dtype == "F8_E4M3") {
+                    const Tensor* ts = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.scale");
+                    if (ts != nullptr && !eg_io.ram_only() &&
+                        eg_io.map_range(paths[(size_t) ts->file], ts->file, ts->off, ts->bytes) && o.verbose)
+                        std::fprintf(stderr, "ds4: Engram layer %d scale table mapped for direct reads (%.2f GB)\n",
+                                     g.eg_layers[(size_t) li], (double) ts->bytes / 1e9);
+                }
             }
             if (o.verbose)
                 std::fprintf(stderr, "ds4: Engram rows read on %d threads, issued with the tokens, collected before "

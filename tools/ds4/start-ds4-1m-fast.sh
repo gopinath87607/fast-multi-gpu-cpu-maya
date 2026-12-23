@@ -1,6 +1,7 @@
 #!/bin/bash
-# Fast 1M DS4 launch: RAM-pinned experts (--mmap-experts off) + 8 GB Engram row cache
-# and the 6 GB Engram scale tables pinned in RAM.
+# Fast 1M DS4 launch: RAM-pinned experts (--mmap-experts off), 20 GiB Engram row cache,
+# 6 GB Engram scale tables pinned + mapped for direct reads, and multi-GPU Engram prefetch
+# (DS4_ENGRAM_PREFETCH=1 in the RAM-pin config).
 # Usage: tools/ds4/start-ds4-1m-fast.sh
 set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
