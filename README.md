@@ -228,6 +228,11 @@ tools/ds4/start-ds4-1m-fast.sh
 - **Multi-GPU Engram prefetch (`DS4_ENGRAM_PREFETCH=1`, enabled in the RAM-pin config):**
   per-Engram-layer prefetch workers read both Engram tables into the 8 GB row cache while compute
   runs, so GPU0/GPU2 no longer stall on cold row fetches after start-up.
+- **CPU + GPU prompt prefill (EXL3 CPU-share path):** short chunks/tail layers offload a suffix of
+  routed experts to the 28-core CPU lane while the GPUs stream the rest; adaptive cost model avoids
+  taking experts that are slower on the CPU. Measured: 512 tok 9.29 s (vs 12.15 s), 1024 tok
+  14.14 s (vs 16.86 s), 3K 13.68 s warm / 14.34 s cold (vs 15.47 / 17.41 s), 10K 19.63 s warm /
+  21.87 s cold (vs 22.06 / 24.69 s), 100K 74.60 s = **1,340.2 tok/s** (vs 80.78 s / 1,237.5).
 - **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**
   - Cold **62,055-token** prompt: **55.2 s = 1,124.6 tok/s** prefill, 8.34 GB disk read; **21.22 tok/s**
     decode at 62K context.

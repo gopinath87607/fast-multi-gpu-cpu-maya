@@ -8794,6 +8794,127 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         });
         return true;
     }
+    // Non-flow (EXL3 Streamer) prompt CPU share: take a suffix of host_list (the last virtual slots, so the
+    // preplanned streamed batches and original bounds indices stay valid), start the CPU lane on its rows, and let
+    // the caller zero those slots' bounds so the GPU skips their copies and compute.  Only chunks whose batches wait
+    // for routing (S.skips) use this.  k_cpu: number of host_list entries taken.
+    bool pcpu_plan_suffix(Dev& d, Chunk& c, Layer& L0, Layer& l, int T, const std::vector<int>& b, int& k_cpu,
+                          std::string& err) {
+        k_cpu = 0;
+        const PcpuCfg& cf = pcpu_cfg();
+        if (!cf.on || T > cf.max_t || L0.nm != 1 || l.packed_host || flow_helper || L0.host_list.empty()) return true;
+        const int pv = pve(L0), nh = (int) L0.host_list.size(), n_vs = pv + nh;
+        if (nh <= 0 || (int) b.size() < n_vs + 1) return true;
+        double call_ms = 0.0, row_ms = cf.row_ms;
+        {
+            std::lock_guard<std::mutex> lk(pc_mu);
+            if (pc_row_ms > 0) call_ms = pc_call_ms, row_ms = pc_row_ms;
+        }
+        const double exp_ms = pcpu_exp_ms(c, L0);
+        std::vector<double> ccost((size_t) nh, 0.0);
+        std::vector<char> picked((size_t) nh, 0);
+        int total_picked = 0;
+        for (int j = 0; j < nh; ++j) {
+            const int v = pv + j, r = b[(size_t) v + 1] - b[(size_t) v];
+            if (r <= 0) continue;
+            const int nc = (r + kc::kExl3CpuMaxN - 1) / kc::kExl3CpuMaxN;
+            ccost[(size_t) j] = (double) nc * call_ms + (double) r * row_ms;
+            picked[(size_t) j] = 1;
+            ++total_picked;
+        }
+        if (total_picked == 0) return true;
+        double best = (double) total_picked * exp_ms;
+        int best_k = 0;
+        double suf_cpu = 0.0;
+        int suf_picked = 0;
+        for (int K = 1; K <= nh; ++K) {
+            const int j = nh - K;
+            if (picked[(size_t) j]) {
+                suf_cpu += ccost[(size_t) j];
+                ++suf_picked;
+            }
+            if (suf_picked == 0) continue;
+            const double stream_t = (double) (total_picked - suf_picked) * exp_ms;
+            const double t = std::max(suf_cpu, stream_t);
+            if (t < best) {
+                best = t;
+                best_k = K;
+            }
+        }
+        if (best_k <= 0) return true;
+        const int v0 = pv + nh - best_k;
+        const int r0 = b[(size_t) v0], r1 = b[(size_t) n_vs];
+        if (r1 <= r0) return true;
+        const int D = g.dim;
+        cudaStream_t s = d.st;
+        const size_t xn = (size_t) T * D, tn = (size_t) T * l.k_exp;
+        if (c.pc_ev == nullptr) CK(cudaEventCreateWithFlags(&c.pc_ev, cudaEventDisableTiming));
+        if (!pcpu_grow(c.pc_x, c.pc_x_n, xn * 4, err) || !pcpu_grow(c.pc_tok, c.pc_tok_n, tn * 4, err))
+            return false;
+        CK(cudaMemcpyAsync(c.pc_x, c.x, xn * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(c.pc_tok, c.row_tok, tn * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        if (c.pc_ev_set) CK(cudaEventSynchronize(c.pc_ev));
+        if (!pcpu_grow(c.pc_y, c.pc_y_n, (size_t) (r1 - r0) * D * 4, err)) return false;
+        c.pc_v0 = v0;
+        c.pc_r0 = r0;
+        c.pc_r1 = r1;
+        std::vector<std::pair<int, int>> ex;   // (expert, virtual slot), ascending slot
+        for (int j = nh - best_k; j < nh; ++j) {
+            const int v = pv + j;
+            if (b[(size_t) v + 1] > b[(size_t) v]) ex.push_back({L0.host_list[(size_t) j], v});
+        }
+        c.pc_experts += (long long) ex.size();
+        c.pc_rows += r1 - r0;
+        ++c.pc_layers;
+        const Layer* lp = &l;
+        Chunk* cp = &c;
+        std::vector<int> bc = b;
+        c.pc_th = std::thread([this, lp, cp, ex = std::move(ex), bc = std::move(bc), r0, D] {
+            std::unique_lock<std::recursive_mutex> lk(lane_mu, std::try_to_lock);
+            if (!lk.owns_lock()) {
+                pcpu_busy.fetch_add(1, std::memory_order_relaxed);
+                lk.lock();
+            }
+            const double t0 = now_ms();
+            std::vector<Ent> ents;
+            std::vector<int> slot_row;
+            int slots = 0;
+            auto flush = [&] {
+                if (ents.empty()) return;
+                cpu_experts(*lp, cp->pc_x, ents, (size_t) D);
+                for (int sl = 0; sl < slots; ++sl)
+                    std::memcpy(cp->pc_y + (size_t) slot_row[(size_t) sl] * D, c_yd.data() + (size_t) sl * D,
+                                (size_t) D * 4);
+                ents.clear();
+                slot_row.clear();
+                slots = 0;
+            };
+            for (const auto& x : ex) {
+                const int rb = bc[(size_t) x.second], re = bc[(size_t) x.second + 1];
+                for (int r = rb; r < re;) {
+                    const int n = std::min(re - r, kc::kExl3CpuMaxN);
+                    if (slots + n > kSlots) flush();
+                    Ent en;
+                    en.e = x.first;
+                    en.n = n;
+                    en.slot0 = slots;
+                    for (int i = 0; i < n; ++i) {
+                        en.tok[i] = cp->pc_tok[r + i];
+                        slot_row.push_back(r + i - r0);
+                    }
+                    slots += n;
+                    ents.push_back(en);
+                    r += n;
+                }
+            }
+            flush();
+            cp->pc_last_ms = now_ms() - t0;
+            cp->pc_ms += cp->pc_last_ms;
+        });
+        k_cpu = best_k;
+        return true;
+    }
     // a run's CPU share on this device (DS4_PREFILL_STATS), then counted from 0 again
     void pcpu_report(bool on, int gpu, Chunk& c) {
         if (on && c.pc_layers > 0)
@@ -25075,7 +25196,21 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
         const int di = l.dev, P = Chunk::kParts;
+        struct PcpuEndNf {
+            Chunk& c;
+            ~PcpuEndNf() {
+                if (c.pc_th.joinable()) c.pc_th.join();
+                c.pc_v0 = INT_MAX;
+            }
+        } pcpu_end_nf{c};
         if (S.skips(wp.k)) {
+            int k_cpu = 0;
+            if (!pcpu_plan_suffix(d, c, L0, l, T, b, k_cpu, err)) return false;
+            if (k_cpu > 0) {   // the CPU lane's suffix: GPU skips their copies and compute (bounds zeroed)
+                const int v0 = c.pc_v0;
+                for (int v = v0 + 1; v <= n_vs; ++v) b[(size_t) v] = b[(size_t) v0];
+                CK(cudaMemcpyAsync(c.bounds, b.data(), (size_t) (n_vs + 1) * 4, cudaMemcpyHostToDevice, s));
+            }
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
             S.routed_bounds = b;
@@ -25107,6 +25242,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, pve(L0), T, err)) return false;
+        if (!pcpu_finish(d, c, l, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);

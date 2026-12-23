@@ -216,3 +216,29 @@ tokens / ~30 s).  So both sources must be addressed:
   `VmSwap` 0 kB, scale tables mapped, all four GPUs lending up to 8,384-token chunks.
 - **NVMe note:** run-to-run random-read variance on this drive was large during validation (fio
   QD64 from ~8k to ~65k IOPS), so cold prefill timings should be compared alongside disk state.
+
+
+### EXL3 CPU+GPU prefill share (implemented Dec 23, 2026)
+
+The earlier CPU prefill planner only ran in the MXFP4 `flow` path; EXL3 packs use the `Streamer`
+path.  Added `pcpu_plan_suffix` for the non-flow path: on chunks whose batches wait for routing
+(`S.skips`), it chooses a suffix of `host_list` (virtual slots stay contiguous), starts the CPU
+lane on those experts from RAM, zeroes their bounds/copies so the GPU skips them, and combines the
+CPU outputs in `pcpu_finish`.  The planner minimizes the max of CPU share time and remaining GPU
+stream time using the measured CPU call/row costs and per-GPU link times.
+
+Measured (same server rig, engine `VmSwap: 0 kB`; warm rows where noted):
+
+| Prompt | Before | With CPU+GPU share | Gain |
+|---|---:|---:|---:|
+| 512 tok | 12.15 s (warm) | **9.29 s (cold; 0.085 GB disk)** | ~24% |
+| 1,024 tok | 16.86 s (warm) | **14.14 s (cold; 0.161 GB disk)** | ~16% |
+| 3K | 15.47 s warm / 17.41 s cold | **13.68 s warm / 14.34 s cold** | **−12% / −18%** |
+| 10K | 22.06 s warm / 24.69 s cold | **19.63 s warm / 21.87 s cold** | **−11%** |
+| 100K | 80.78 s = 1,237.5 tok/s | **74.60 s = 1,340.2 tok/s** | **+8.3%** |
+
+CPU stats showed e.g. for 3K: 956/743/849/1196 experts and 10.9–15.1K rows per GPU computed on the
+CPU lane (`cpu_ms` 1.6–2.3 s per GPU, lane_busy=0–2), and for 100K the 128-row tail chunk shared
+619–1062 experts per GPU.  `DS4_PREFILL_CPU_MAX_T=4096` (default) leaves 10K/100K prefix chunks
+GPU-only; raising it to 8192 is the next opt-in test for larger-chunk CPU sharing.  Very small
+prompts (<512 tokens, e.g. 128) still take the windows path (`chunk_min=512`).
