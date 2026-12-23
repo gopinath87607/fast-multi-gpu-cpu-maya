@@ -1,5 +1,7 @@
 # DeepSeek-V4.1-Flash 2.9bpw 1M — Prefill Progress Map
 
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). All measurements and optimization experiments in this document were produced and credited to Gopi (`@gopinath87607`).
+
 Chart: [`prefill-progress.svg`](prefill-progress.svg) (open in a browser).
 
 Repo-code prompts from random source files in this repo; times are prefill seconds unless noted.

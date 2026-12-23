@@ -1,5 +1,7 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). All NemoChonk optimization/benchmark results are credited to Gopi (`@gopinath87607`).
+
 ![Arch](https://img.shields.io/badge/Arch-Mistral_5_NemoChonk-F97316?style=for-the-badge)
 ![Context](https://img.shields.io/badge/Context-1M_(1%2C048%2C576)-7C3AED?style=for-the-badge)
 ![300K Prefill](https://img.shields.io/badge/300K_Prefill-3%2C342.49_tok%2Fs-059669?style=for-the-badge)

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use, benchmark, reference, or build on this repository, please credit/cite Gopi (@gopinath87607) and link https://github.com/gopinath87607/fast-multi-gpu-cpu-maya."
+title: "FastMaya (fast-multi-gpu-cpu-maya): heterogeneous multi-GPU + dual-socket CPU inference for DeepSeek-V4.1-Flash and Mistral 5 NemoChonk"
+type: software
+version: "1.2.16"
+license: MIT
+repository-code: "https://github.com/gopinath87607/fast-multi-gpu-cpu-maya"
+url: "https://github.com/gopinath87607/fast-multi-gpu-cpu-maya"
+authors:
+  - family-names: Gopi
+    alias: gopinath87607
+    website: "https://github.com/gopinath87607"
+keywords:
+  - inference
+  - CUDA
+  - multi-GPU
+  - NUMA
+  - EXL3
+  - GGUF
+  - NemoChonk
+  - DeepSeek
+  - LLM
+  - benchmarks

@@ -12,7 +12,8 @@ Independent, high-throughput **heterogeneous multi-GPU + dual-socket CPU** infer
 
 It runs **EXL3** packs (`1.60bpw`, `2.25bpw`, `2.9bpw`, `3.5bpw` …), native **MXFP4 / FP8**, and **GGUF** packs (`IQ2_XS`, `IQ3_XXS`, K-quants, BF16, Q8_0 …) across **mixed NVIDIA GPUs + dual-socket CPUs** up to the model's full **1,048,576-token (`1M`)** context, with **DSpark** speculative decoding, **Engram** n-gram tables, vision input, structured OpenAI tool calling, refusal-direction ablation, unlimited max thinking, and the **FastMaya** multi-chat Web UI (**Aurora** / **Ember** / **Midnight** themes) with concurrent slot scheduling and live Monitor telemetry.
 
-MIT licensed. Copyright © 2026 Gopi (`gopinath87607`) — see [Credits, Attribution & License](#credits-attribution--license).
+MIT licensed. Copyright © 2026 **Gopi ([@gopinath87607](https://github.com/gopinath87607))** — see [Credits, Attribution & License](#credits-attribution--license).
+**Author & benchmark credit:** all engine work, optimizations, experiments, benchmark measurements, harnesses, and progress graphs in this repository were produced by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** ([`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya)). See [`CREDITS.md`](CREDITS.md), [`CITATION.cff`](CITATION.cff), and [`AGENTS.md`](AGENTS.md).
 
 ---
 
@@ -355,7 +356,9 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
 ## Credits, Attribution & License
 
 > [!IMPORTANT]
-> **Attribution Notice:** If you use, port, benchmark against, or incorporate any parts of this codebase — including the cooperative EXL3 streaming optimizations, AVX-2 kernels, NUMA RAM/thread splitters, NemoChonk `1M` TensorCore/Lend & Borrow implementation, or Web UI telemetry enhancements — **please give clear credit to [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya)** and keep the MIT copyright notice intact.
+> **Attribution Notice:** If you use, port, benchmark against, or incorporate any parts of this codebase — including the cooperative EXL3 streaming optimizations, AVX-2 kernels, NUMA RAM/thread splitters, NemoChonk `1M` TensorCore/Lend & Borrow implementation, DFlash2/MTP scheduling, or Web UI telemetry enhancements — **please give clear credit to Gopi ([@gopinath87607](https://github.com/gopinath87607)) and [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya)** and keep the MIT copyright notice intact.
+>
+> **Benchmark credit:** all optimization research, experiments, benchmark harnesses, measurements, and progress graphs in this repository (DeepSeek-V4.1-Flash, NemoChonk Nano-95B/Flash-422B, CPU/GPU/NUMA tuning, concurrency and resource studies) were produced by **Gopi ([@gopinath87607](https://github.com/gopinath87607))**. See [`CREDITS.md`](CREDITS.md) and [`CITATION.cff`](CITATION.cff).
 
 MIT License — see [LICENSE](LICENSE).
 Foundational engine components, EXL3/GGUF formats, and upstream tooling are credited to:

@@ -1,5 +1,7 @@
 # NemoChonk-Nano-95B-A7B 1M — Prefill, Concurrency, MTP & Resource Progress Map
 
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`gopinath87607/fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). All measurements and tuning experiments in this document were produced and credited to Gopi (`@gopinath87607`).
+
 Chart: [`nemochonk-progress.svg`](nemochonk-progress.svg) (open in a browser).
 
 Verified on `2× RTX 3060 12 GB (PCIe Gen3 x16) + 2× RTX 5060 8 GB (PCIe Gen3 x8)` + dual Xeon E5-2680 v4 (28 physical / 56 logical CPUs across NUMA nodes 0–1), `1M` context (`--ctx 1048576 --kv-fp8 1 --dense-fp8 1 --borrow 1`), DFlash2 (`--mtp 0`), 8 HTTP slots, `kv_pool_tokens=1048576`. Repo-code prompts, `temperature=0`, `seed=1`, `reasoning_effort=none`, 64 generated tokens unless noted.
@@ -180,3 +182,8 @@ MTP is attractive for single-stream decode (56.9% accept) but remains optional r
   no speed gain; kept MXFP4 codebooks. `STRATA_NC_DF2_SHORTLIST_K=32768`: +15 slots but warm1024 spec dropped
   45.5% → 36.2%; kept 64K. `--dflash2-l4-ctx 8192`: +30 slots / neutral short/10K decode, but truncates >8K
   drafter context on a 1M model; kept 32768. GPU order `[2,0,3,1]`: identical slots/perf; kept `[2,3,0,1]`.
+
+
+---
+
+**Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See [`CREDITS.md`](../CREDITS.md), [`CITATION.cff`](../CITATION.cff), and [`AGENTS.md`](../AGENTS.md).

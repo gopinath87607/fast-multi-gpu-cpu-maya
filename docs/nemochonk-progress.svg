@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="840" viewBox="0 0 1180 840">
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="856" viewBox="0 0 1180 856">
 <rect width="100%" height="100%" fill="#0f172a"/>
 <style>text{font-family:DejaVu Sans,Arial,sans-serif;fill:#e2e8f0}.t{font-size:12px}.h{font-size:15px;font-weight:700}.s{font-size:11px;fill:#94a3b8}.l{font-size:10.5px;fill:#64748b}.v{font-size:10px;fill:#cbd5e1}.small{font-size:9.5px;fill:#94a3b8}</style>
 <text x="28.0" y="30.0" class="h">NemoChonk-Nano-95B-A7B 1M: prefill, concurrency &amp; resource progress map</text>
@@ -211,5 +211,6 @@
 <text x="633.0" y="738.0" class="small">Idle: 0.4% system busy, ~1% of one engine core, 0% GPU util, 51.1 GiB RSS after workload</text>
 <text x="633.0" y="754.0" class="small">(49.4 GiB fresh startup; lazy vision saves ~4.6 GiB), 0 swap, 37.6 GiB VRAM used (2.3 GiB headroom).</text>
 <text x="633.0" y="770.0" class="small">Low-RAM config (--promote 0): 29.5 GiB RSS, ~5-10% slower decode, ~1.5x cached-decode CPU. Warm512 53.8 tok/s.</text>
-<text x="28.0" y="828.0" class="small">Data: docs/NEMOCHONK-PROGRESS.md. DeepSeek remains locked at c1aa1b19e.</text>
+<text x="28.0" y="832.0" class="small">Data: docs/NEMOCHONK-PROGRESS.md. DeepSeek remains locked at c1aa1b19e.</text>
+<text x="28.0" y="848.0" class="s">Benchmarks &amp; optimization: Gopi (@gopinath87607) - https://github.com/gopinath87607/fast-multi-gpu-cpu-maya</text>
 </svg>
