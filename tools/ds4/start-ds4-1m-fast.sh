@@ -42,12 +42,16 @@ if ! pgrep -x pin_scales >/dev/null; then
   echo "pinning Engram scale tables in RAM (NUMA interleaved) ..."
   : > "$SCALE_LOG"
   setsid nohup /usr/bin/numactl --interleave=0,1 "$SCALE_BIN" "$PACKDIR" >"$SCALE_LOG" 2>&1 &
+  # Give numactl a moment to exec pin_scales before checking pgrep (avoids an immediate-race exit).
+  sleep 2
   for _ in $(seq 1 300); do
     grep -q 'pin_scales: done' "$SCALE_LOG" 2>/dev/null && break
-    pgrep -x pin_scales >/dev/null || break
+    if ! pgrep -x pin_scales >/dev/null 2>&1 && [ "$(stat -c %s "$SCALE_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+      break
+    fi
     sleep 1
   done
-  if ! grep -q 'pin_scales: done' "$SCALE_LOG" 2>/dev/null || ! pgrep -x pin_scales >/dev/null || \
+  if ! grep -q 'pin_scales: done' "$SCALE_LOG" 2>/dev/null || ! pgrep -x pin_scales >/dev/null 2>&1 || \
      grep -q 'FAILED' "$SCALE_LOG"; then
     echo "Engram scale pin failed; see $SCALE_LOG" >&2
     tail -5 "$SCALE_LOG" >&2 || true
