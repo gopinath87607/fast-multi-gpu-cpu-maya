@@ -1302,11 +1302,39 @@ __global__ void k_fp8_block32_gemv_m1(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+__device__ __forceinline__ float2 d_fp8x2_e4m3_to_f32x2(uint16_t b2) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2_bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2_bits) : "h"(b2));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2_bits));
+#else
+    return make_float2(d_fp8_e4m3_to_f32((uint8_t)(b2 & 0xFFu)),
+                       d_fp8_e4m3_to_f32((uint8_t)(b2 >> 8)));
+#endif
+}
+
 __device__ __forceinline__ float fp8_dot16_lut(
     const uint4& wv, const float* __restrict__ s_lut,
     float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7,
     float a8, float a9, float aa, float ab, float ac, float ad, float ae, float af) {
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    (void)s_lut;
+    float b = 0.0f;
+    float2 p0 = d_fp8x2_e4m3_to_f32x2((uint16_t)w32[0]);
+    float2 p1 = d_fp8x2_e4m3_to_f32x2((uint16_t)(w32[0] >> 16));
+    b = fmaf(p0.x, a0, fmaf(p0.y, a1, fmaf(p1.x, a2, fmaf(p1.y, a3, b))));
+    float2 p2 = d_fp8x2_e4m3_to_f32x2((uint16_t)w32[1]);
+    float2 p3 = d_fp8x2_e4m3_to_f32x2((uint16_t)(w32[1] >> 16));
+    b = fmaf(p2.x, a4, fmaf(p2.y, a5, fmaf(p3.x, a6, fmaf(p3.y, a7, b))));
+    float2 p4 = d_fp8x2_e4m3_to_f32x2((uint16_t)w32[2]);
+    float2 p5 = d_fp8x2_e4m3_to_f32x2((uint16_t)(w32[2] >> 16));
+    b = fmaf(p4.x, a8, fmaf(p4.y, a9, fmaf(p5.x, aa, fmaf(p5.y, ab, b))));
+    float2 p6 = d_fp8x2_e4m3_to_f32x2((uint16_t)w32[3]);
+    float2 p7 = d_fp8x2_e4m3_to_f32x2((uint16_t)(w32[3] >> 16));
+    b = fmaf(p6.x, ac, fmaf(p6.y, ad, fmaf(p7.x, ae, fmaf(p7.y, af, b))));
+    return b;
+#else
     float b = 0.0f;
     uint32_t w = w32[0];
     b = fmaf(s_lut[w & 0xFFu], a0, fmaf(s_lut[(w >> 8) & 0xFFu], a1,
@@ -1321,6 +1349,7 @@ __device__ __forceinline__ float fp8_dot16_lut(
     b = fmaf(s_lut[w & 0xFFu], ac, fmaf(s_lut[(w >> 8) & 0xFFu], ad,
         fmaf(s_lut[(w >> 16) & 0xFFu], ae, fmaf(s_lut[w >> 24], af, b))));
     return b;
+#endif
 }
 
 template <typename OutT>
@@ -1400,11 +1429,15 @@ k_fp8_block32_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
                            const uint8_t* __restrict__ W_e8m0,
                            OutT* __restrict__ C,
                            int N, int K) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    const float* s_lut = nullptr;
+#else
     __shared__ float s_lut[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
         s_lut[i] = d_fp8_e4m3_to_f32((uint8_t)i);
     }
     __syncthreads();
+#endif
 
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
@@ -1473,17 +1506,19 @@ k_fp8_block32_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
 }
 
 template <typename OutT, int MAX_M = 8>
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(128, (MAX_M <= 4) ? 6 : 4)
 k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
                        const uint8_t* __restrict__ W_fp8,
                        const uint8_t* __restrict__ W_e8m0,
                        OutT* __restrict__ C,
                        int M, int N, int K) {
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890))
     __shared__ float s_lut[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) {
         s_lut[i] = d_fp8_e4m3_to_f32((uint8_t)i);
     }
     __syncthreads();
+#endif
 
     const int warp_in_blk = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
@@ -1500,10 +1535,22 @@ k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     for (int j = lane; j < K16; j += 32) {
         uint4 wv = __ldg(w_row + j);
         float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1)));
-        const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
-        float wf[16];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
+        float2 wf[8];
         #pragma unroll
-        for (int u = 0; u < 16; ++u) wf[u] = s_lut[wb[u]];
+        for (int u = 0; u < 4; ++u) {
+            wf[2 * u + 0] = d_fp8x2_e4m3_to_f32x2((uint16_t)w32[u]);
+            wf[2 * u + 1] = d_fp8x2_e4m3_to_f32x2((uint16_t)(w32[u] >> 16));
+        }
+#else
+        const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+        float2 wf[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            wf[u] = make_float2(s_lut[wb[2 * u]], s_lut[wb[2 * u + 1]]);
+        }
+#endif
 
         const int kbase = j << 4;
         #pragma unroll
@@ -1518,12 +1565,12 @@ k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 float2 af = nc_bf162_to_f32x2_dev(a0[u]);
-                b = fmaf(wf[2 * u], af.x, fmaf(wf[2 * u + 1], af.y, b));
+                b = fmaf(wf[u].x, af.x, fmaf(wf[u].y, af.y, b));
             }
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 float2 af = nc_bf162_to_f32x2_dev(a1[u]);
-                b = fmaf(wf[8 + 2 * u], af.x, fmaf(wf[8 + 2 * u + 1], af.y, b));
+                b = fmaf(wf[4 + u].x, af.x, fmaf(wf[4 + u].y, af.y, b));
             }
             acc[m] = fmaf(b, sc, acc[m]);
         }
@@ -6029,14 +6076,19 @@ __global__ void __launch_bounds__(128, 8) k_mxfp4_head_gemv_m1_4r(
     }
 }
 
-// Multi-row path (M=2..16): 1 row per warp, unpacks each MXFP4 weight block ONCE for all M batch rows
-// and factors the E8M0 block scale out of the 32-element dot product.
-template <int MAX_M, int MIN_BLKS = 4>
-__global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_head_gemv_vec(
+// Branchless register-only E2M1x2 -> 2xF32 pair (caller multiplies by 0.5f * e8m0 scale once per 32-block).
+__device__ __forceinline__ float2 d_e2m1x2_to_2xf32x2(uint8_t b) {
+    return make_float2(d_e2m1_2x_reg(b), d_e2m1_2x_reg(b >> 4));
+}
+
+// Multi-row path (M=1..16): 1 row per warp, unpacks each MXFP4 weight block ONCE for all M batch rows
+// and factors the 0.5 * E8M0 block scale out of the 32-element dot product.
+template <typename OutT, int MAX_M, int MIN_BLKS = 4>
+__global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_b32_gemv_vec(
     const __nv_bfloat16* __restrict__ A,
     const uint8_t* __restrict__ W_packed,
     const uint8_t* __restrict__ W_scale,
-    float* __restrict__ C,
+    OutT* __restrict__ C,
     int M, int N, int K) {
 
     const int warp_in_blk = threadIdx.x >> 5;
@@ -6064,14 +6116,10 @@ __global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_head_gemv_vec(
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const uint32_t pk = wp[q];
-            const float w0 = d_e2m1_2x_reg(pk);
-            const float w1 = d_e2m1_2x_reg(pk >> 4);
-            const float w2 = d_e2m1_2x_reg(pk >> 8);
-            const float w3 = d_e2m1_2x_reg(pk >> 12);
-            const float w4 = d_e2m1_2x_reg(pk >> 16);
-            const float w5 = d_e2m1_2x_reg(pk >> 20);
-            const float w6 = d_e2m1_2x_reg(pk >> 24);
-            const float w7 = d_e2m1_2x_reg(pk >> 28);
+            const float2 w01 = d_e2m1x2_to_2xf32x2((uint8_t)(pk));
+            const float2 w23 = d_e2m1x2_to_2xf32x2((uint8_t)(pk >> 8));
+            const float2 w45 = d_e2m1x2_to_2xf32x2((uint8_t)(pk >> 16));
+            const float2 w67 = d_e2m1x2_to_2xf32x2((uint8_t)(pk >> 24));
             #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
                 if (m >= M) break;
@@ -6081,10 +6129,10 @@ __global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_head_gemv_vec(
                 const float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
                 const float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
                 float s = bsum[m];
-                s = fmaf(w0, x0.x, fmaf(w1, x0.y, s));
-                s = fmaf(w2, x1.x, fmaf(w3, x1.y, s));
-                s = fmaf(w4, x2.x, fmaf(w5, x2.y, s));
-                s = fmaf(w6, x3.x, fmaf(w7, x3.y, s));
+                s = fmaf(w01.x, x0.x, fmaf(w01.y, x0.y, s));
+                s = fmaf(w23.x, x1.x, fmaf(w23.y, x1.y, s));
+                s = fmaf(w45.x, x2.x, fmaf(w45.y, x2.y, s));
+                s = fmaf(w67.x, x3.x, fmaf(w67.y, x3.y, s));
                 bsum[m] = s;
             }
         }
@@ -6098,7 +6146,101 @@ __global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_head_gemv_vec(
     for (int m = 0; m < MAX_M; ++m) {
         if (m >= M) break;
         float s = warp_reduce_sum(acc[m]);
-        if (lane == 0) C[(int64_t)m * N + row] = s;
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                C[(int64_t)m * N + row] = nc_f32_to_bf16_dev(s);
+            else
+                C[(int64_t)m * N + row] = s;
+        }
+    }
+}
+
+// 2-row-per-warp fast path for M <= 4: loads & converts activation BF16->F32 ONCE for 2 weight rows
+// (halves L1/ALU pressure on sm_86/sm_120 while keeping 0 shared memory and 0 barriers).
+template <typename OutT, int MAX_M, int MIN_BLKS = 6>
+__global__ void __launch_bounds__(128, MIN_BLKS) k_mxfp4_b32_gemv_vec_2r(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W_packed,
+    const uint8_t* __restrict__ W_scale,
+    OutT* __restrict__ C,
+    int M, int N, int K) {
+
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane        = threadIdx.x & 31;
+    const int row0        = (blockIdx.x * 4 + warp_in_blk) * 2;
+    if (row0 >= N) return;
+    const bool has_r1 = (row0 + 1 < N);
+
+    const int n_blocks = K >> 5;
+    const int pk_stride = K >> 1;
+    const uint4* w_r0 = reinterpret_cast<const uint4*>(W_packed + (int64_t)row0 * pk_stride);
+    const uint4* w_r1 = reinterpret_cast<const uint4*>(W_packed + (int64_t)(row0 + (has_r1 ? 1 : 0)) * pk_stride);
+    const uint8_t* s_r0 = W_scale + (int64_t)row0 * n_blocks;
+    const uint8_t* s_r1 = W_scale + (int64_t)(row0 + (has_r1 ? 1 : 0)) * n_blocks;
+
+    float acc0[MAX_M], acc1[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        const uint4 wv0 = __ldg(w_r0 + blk);
+        const uint4 wv1 = __ldg(w_r1 + blk);
+        const float sc0 = 0.5f * d_e8m0_to_f32(__ldg(s_r0 + blk));
+        const float sc1 = 0.5f * d_e8m0_to_f32(__ldg(s_r1 + blk));
+        const int x_off = blk << 2;
+        float b0[MAX_M], b1[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) { b0[m] = 0.0f; b1[m] = 0.0f; }
+
+        const uint32_t wp0[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
+        const uint32_t wp1[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t p0 = wp0[q];
+            const uint32_t p1 = wp1[q];
+            const float2 u01 = d_e2m1x2_to_2xf32x2((uint8_t)(p0));
+            const float2 u23 = d_e2m1x2_to_2xf32x2((uint8_t)(p0 >> 8));
+            const float2 u45 = d_e2m1x2_to_2xf32x2((uint8_t)(p0 >> 16));
+            const float2 u67 = d_e2m1x2_to_2xf32x2((uint8_t)(p0 >> 24));
+            const float2 v01 = d_e2m1x2_to_2xf32x2((uint8_t)(p1));
+            const float2 v23 = d_e2m1x2_to_2xf32x2((uint8_t)(p1 >> 8));
+            const float2 v45 = d_e2m1x2_to_2xf32x2((uint8_t)(p1 >> 16));
+            const float2 v67 = d_e2m1x2_to_2xf32x2((uint8_t)(p1 >> 24));
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= M) break;
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + x_off + q);
+                const float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
+                const float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
+                const float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
+                const float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
+                b0[m] = fmaf(u01.x, x0.x, fmaf(u01.y, x0.y, fmaf(u23.x, x1.x, fmaf(u23.y, x1.y,
+                        fmaf(u45.x, x2.x, fmaf(u45.y, x2.y, fmaf(u67.x, x3.x, fmaf(u67.y, x3.y, b0[m]))))))));
+                b1[m] = fmaf(v01.x, x0.x, fmaf(v01.y, x0.y, fmaf(v23.x, x1.x, fmaf(v23.y, x1.y,
+                        fmaf(v45.x, x2.x, fmaf(v45.y, x2.y, fmaf(v67.x, x3.x, fmaf(v67.y, x3.y, b1[m]))))))));
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m >= M) break;
+            acc0[m] = fmaf(b0[m], sc0, acc0[m]);
+            acc1[m] = fmaf(b1[m], sc1, acc1[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m >= M) break;
+        float s0 = warp_reduce_sum(acc0[m]);
+        float s1 = warp_reduce_sum(acc1[m]);
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+                C[(int64_t)m * N + row0] = nc_f32_to_bf16_dev(s0);
+                if (has_r1) C[(int64_t)m * N + row0 + 1] = nc_f32_to_bf16_dev(s1);
+            } else {
+                C[(int64_t)m * N + row0] = s0;
+                if (has_r1) C[(int64_t)m * N + row0 + 1] = s1;
+            }
+        }
     }
 }
 
@@ -6108,14 +6250,39 @@ void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
     if (!A || !W_packed || !W_scale || !C || M <= 0 || N <= 0 || (K & 31) != 0) return;
     if (M == 1) {
         k_mxfp4_head_gemv_m1_4r<<<(N + 15) / 16, 128, 0, stream>>>(A, W_packed, W_scale, C, N, K);
-    } else if (M <= 4) {
-        k_mxfp4_head_gemv_vec<4, 6><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
-    } else if (M <= 8) {
-        k_mxfp4_head_gemv_vec<8, 4><<<(N + 3) / 4, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M <= 3) {
+        k_mxfp4_b32_gemv_vec_2r<float, 3, 6><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M == 4) {
+        k_mxfp4_b32_gemv_vec_2r<float, 4, 6><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M <= 6) {
+        k_mxfp4_b32_gemv_vec_2r<float, 6, 4><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M <= 9) {
+        k_mxfp4_b32_gemv_vec_2r<float, 9, 2><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
     } else {
         for (int m0 = 0; m0 < M; m0 += 16) {
             const int mc = (M - m0 < 16) ? (M - m0) : 16;
-            k_mxfp4_head_gemv_vec<16, 2><<<(N + 3) / 4, 128, 0, stream>>>(
+            k_mxfp4_b32_gemv_vec<float, 16, 2><<<(N + 3) / 4, 128, 0, stream>>>(
+                A + (int64_t)m0 * K, W_packed, W_scale, C + (int64_t)m0 * N, mc, N, K);
+        }
+    }
+}
+
+void nc_mxfp4_linear_bf16(const __nv_bfloat16* A,
+                          const uint8_t* W_packed, const uint8_t* W_scale,
+                          __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream) {
+    if (!A || !W_packed || !W_scale || !C || M <= 0 || N <= 0 || (K & 31) != 0) return;
+    if (M <= 3) {
+        k_mxfp4_b32_gemv_vec_2r<__nv_bfloat16, 3, 6><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M == 4) {
+        k_mxfp4_b32_gemv_vec_2r<__nv_bfloat16, 4, 6><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M <= 6) {
+        k_mxfp4_b32_gemv_vec_2r<__nv_bfloat16, 6, 4><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else if (M <= 9) {
+        k_mxfp4_b32_gemv_vec_2r<__nv_bfloat16, 9, 2><<<(N + 7) / 8, 128, 0, stream>>>(A, W_packed, W_scale, C, M, N, K);
+    } else {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = (M - m0 < 16) ? (M - m0) : 16;
+            k_mxfp4_b32_gemv_vec<__nv_bfloat16, 16, 2><<<(N + 3) / 4, 128, 0, stream>>>(
                 A + (int64_t)m0 * K, W_packed, W_scale, C + (int64_t)m0 * N, mc, N, K);
         }
     }

@@ -1170,6 +1170,16 @@ struct NcEngine::Impl {
     int  df2_pending_pos = -1;
     int  df2_pending_rows = 0;
     std::vector<uint16_t> df2_block_emb;
+    struct Bdf2AdaptState {
+        double ema_plain_ms = 0.0;
+        double ema_spec_ms = 0.0;
+        double ema_spec_toks = 0.0;
+        int    spec_samples = 0;
+        int    plain_samples = 0;
+        int    skip_remaining = 0;
+        int    probe_left = 0;
+    };
+    Bdf2AdaptState bdf2_adapt[9];
     std::atomic<int> decode_promos_this_step{0};
     bool borrow_enabled = false;
     const std::atomic<bool>* stop_flag = nullptr;
@@ -5553,6 +5563,7 @@ void NcEngine::unload() {
     impl_->df2_pending_slot = -1;
     impl_->df2_pending_pos = -1;
     impl_->df2_pending_rows = 0;
+    for (auto& a : impl_->bdf2_adapt) a = NcEngine::Impl::Bdf2AdaptState{};
     impl_->engram.reset();
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
@@ -5807,6 +5818,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const bool mtp_plan_active = opts.load_mtp && (cfg_.has_mtp || !opts.mtp_dir.empty());
     const bool df2_fp8_plan = df2_plan_active && ((opts.dflash2_fp8 < 0) ? opts.dense_fp8 : (opts.dflash2_fp8 != 0));
     const bool df2_cb_q4_plan = df2_plan_active && ((opts.dflash2_cb_q4 < 0) ? df2_fp8_plan : (opts.dflash2_cb_q4 != 0));
+    static const bool df2_w_q4_env = []() {
+        const char* e = std::getenv("STRATA_NC_DF2_W_Q4");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const bool df2_w_q4_plan = df2_plan_active && df2_w_q4_env;
     const int df2_l4_plan = df2_plan_active
         ? std::min(opts.max_ctx, (opts.dflash2_l4_ctx > 0) ? std::max(df2_plan_cfg.sliding_window, opts.dflash2_l4_ctx)
                                                            : std::min(opts.max_ctx, 65536))
@@ -5816,10 +5832,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         : 0;
     const double df2_fixed_res = df2_plan_active
         ? (double)nc_df2_estimate_vram_bytes(df2_plan_cfg, df2_fp8_plan, df2_cb_q4_plan, df2_l4_plan,
-                                             df2_kv_slots_plan, batch_df2_l4_opt)
+                                             df2_kv_slots_plan, batch_df2_l4_opt, df2_w_q4_plan)
         : 0.0;
+    const int df2_shortlist_plan = [&]() {
+        if (!df2_plan_active) return cfg_.vocab_size;
+        const char* e = std::getenv("STRATA_NC_DF2_SHORTLIST_K");
+        int k = (e != nullptr && *e != '\0') ? std::atoi(e) : 65536;
+        if (k <= 0 || k >= cfg_.vocab_size) return cfg_.vocab_size;
+        return std::min(cfg_.vocab_size, ((std::max(1024, k) + 255) / 256) * 256);
+    }();
+    const int draft_head_rows_plan = (!mtp_plan_active && df2_plan_active) ? df2_shortlist_plan : cfg_.vocab_size;
     const double draft_head_res = ((mtp_plan_active || df2_plan_active) && draft_head_q4_opt && !impl_->is_gguf && (cfg_.dim & 31) == 0)
-        ? ((double)cfg_.vocab_size * (double)cfg_.dim * 0.53125)
+        ? ((double)draft_head_rows_plan * (double)cfg_.dim * 0.53125)
         : 0.0;
     const double mtp_fixed_res = (mtp_plan_active
         ? (180e6 + (double)kv_pool_toks * (impl_->kv_fp8_active ? 680.0 : 1280.0))
@@ -6393,18 +6417,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if ((impl_->mtp.loaded || impl_->dflash2.loaded()) && draft_head_q4_opt && (H & 31) == 0 &&
             ((gl.output_w.is_fp8 && gl.output_w.fp8 && gl.output_w.e8m0) ||
              (!gl.output_w.is_fp8 && gl.output_w.qtype == NcQuantType::BF16 && gl.output_w.bf16))) {
-            const size_t pk_bytes = (size_t)cfg_.vocab_size * (size_t)(H >> 1);
-            const size_t sc_bytes = (size_t)cfg_.vocab_size * (size_t)(H >> 5);
+            const int q_rows = (!impl_->mtp.loaded && impl_->dflash2.loaded() &&
+                                impl_->dflash2.shortlist_k() > 0 && impl_->dflash2.shortlist_k() < cfg_.vocab_size)
+                ? impl_->dflash2.shortlist_k()
+                : cfg_.vocab_size;
+            const size_t pk_bytes = (size_t)q_rows * (size_t)(H >> 1);
+            const size_t sc_bytes = (size_t)q_rows * (size_t)(H >> 5);
             gl.d_draft_head_packed = gl.dev_alloc<uint8_t>(pk_bytes, err);
             gl.d_draft_head_scale  = gl.dev_alloc<uint8_t>(sc_bytes, err);
             if (!gl.d_draft_head_packed || !gl.d_draft_head_scale) return false;
-            nc_quant_to_mxfp4_blk32(gl.output_w, gl.d_draft_head_packed, gl.d_draft_head_scale, gl.stream);
+            NcLinearWeight w_sub = gl.output_w;
+            w_sub.N = q_rows;
+            nc_quant_to_mxfp4_blk32(w_sub, gl.d_draft_head_packed, gl.d_draft_head_scale, gl.stream);
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            gl.draft_head_n = cfg_.vocab_size;
+            gl.draft_head_n = q_rows;
             gl.draft_head_k = H;
             if (!opts.quiet) {
-                std::fprintf(stderr, "[nc] Draft-only head quantized to MXFP4-B32 on GPU %d (%.1f MiB; trunk verify stays exact %s)\n",
-                             gl.dev_id, (double)(pk_bytes + sc_bytes) / (1024.0 * 1024.0),
+                std::fprintf(stderr, "[nc] Draft-only head quantized to MXFP4-B32 on GPU %d (rows=%d, %.1f MiB; trunk verify stays exact %s)\n",
+                             gl.dev_id, q_rows, (double)(pk_bytes + sc_bytes) / (1024.0 * 1024.0),
                              gl.output_w.is_fp8 ? "FP8" : "BF16");
             }
         }
@@ -8151,9 +8181,41 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
         int v = e ? std::atoi(e) : 3;
         return (v <= 0) ? 16 : v;
     }();
+    static const bool bdf2_adapt_on = []() {
+        const char* e = std::getenv("STRATA_NC_BATCH_DF2_ADAPT");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    static const int bdf2_probe_interval = []() {
+        const char* e = std::getenv("STRATA_NC_BATCH_DF2_PROBE");
+        int v = e ? std::atoi(e) : 64;
+        return std::max(8, v);
+    }();
+    static const int bdf2_min_warmup = []() {
+        const char* e = std::getenv("STRATA_NC_BATCH_DF2_MIN_WARMUP");
+        int v = e ? std::atoi(e) : 6;
+        return std::max(2, v);
+    }();
     const bool use_bdf2 = impl_ && impl_->dflash2.loaded() && bdf2_enabled;
     if (!use_bdf2 && (!bm_enabled || N > bm_max_n)) return fallback_plain();
     if (use_bdf2 && N > bdf2_max_n) return fallback_plain();
+    if (use_bdf2 && bdf2_adapt_on && N >= 2 && N <= 8) {
+        auto& ast = impl_->bdf2_adapt[N];
+        if (ast.skip_remaining > 0) {
+            --ast.skip_remaining;
+            if (ast.skip_remaining == 0) {
+                ast.probe_left = 4;
+                ast.ema_spec_ms = 0.0;
+                ast.ema_spec_toks = 0.0;
+                ast.spec_samples = 0;
+            }
+            const auto tp0 = std::chrono::steady_clock::now();
+            if (!fallback_plain()) return false;
+            const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            ast.ema_plain_ms = (ast.plain_samples == 0) ? pms : (0.8 * ast.ema_plain_ms + 0.2 * pms);
+            ++ast.plain_samples;
+            return true;
+        }
+    }
     const auto bm_t0 = std::chrono::steady_clock::now();
     // Concurrent-slot speculation (DFlash2 preferred when loaded, else MTP): greedy and lossless Leviathan
     // stochastic sampling, batched draft + k-major batched trunk verify with per-slot GDP rollback.
@@ -8225,28 +8287,38 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     if (use_bdf2) {
         const int Blk = 1 + depth;
         std::vector<int> blk_toks((size_t)Blk, impl_->dflash2.cfg().mask_token_id);
-        impl_->df2_block_emb.resize((size_t)Blk * (size_t)H);
-        const size_t deq_avail = gl.ws_on_tail ? gl.prefill_deq_elems : gl.perm_deq_elems;
-        std::mt19937_64 dummy_rng(0);
+        impl_->df2_block_emb.resize((size_t)N * (size_t)Blk * (size_t)H);
+        std::vector<float> b_temps((size_t)N), b_top_ps((size_t)N), b_min_ps((size_t)N);
+        std::vector<int> b_top_ks((size_t)N);
+        std::vector<std::mt19937_64*> b_rngs((size_t)N, nullptr);
         for (int i = 0; i < N; ++i) {
             const auto& it = items[(size_t)i];
             blk_toks[0] = last_toks[(size_t)i];
-            impl_->stage_token_embeddings(blk_toks.data(), Blk, H, cfg.vocab_size, impl_->df2_block_emb.data(), nullptr);
-            std::vector<int> dids;
-            std::vector<NcProbDist> dd;
-            std::mt19937_64& rng = it.rng ? *it.rng : dummy_rng;
-            if (!impl_->dflash2.draft(gl.cublas, gl.stream, gl.d_fp8_deq, deq_avail, gl.d_act_q8,
-                                      gl.output_w, gl.d_draft_head_packed, gl.d_draft_head_scale,
-                                      gl.draft_head_n, gl.draft_head_k,
-                                      impl_->df2_block_emb.data(), last_toks[(size_t)i], depth,
-                                      it.temp, it.top_p, it.min_p, it.top_k, rng, dids, dd, err, sids[(size_t)i])) {
-                return false;
-            }
-            if ((int)dids.size() < depth) return fallback_plain();
+            impl_->stage_token_embeddings(blk_toks.data(), Blk, H, cfg.vocab_size,
+                                          impl_->df2_block_emb.data() + (size_t)i * Blk * H, nullptr);
+            b_temps[(size_t)i] = it.temp;
+            b_top_ps[(size_t)i] = it.top_p;
+            b_min_ps[(size_t)i] = it.min_p;
+            b_top_ks[(size_t)i] = it.top_k;
+            b_rngs[(size_t)i] = it.rng;
+        }
+        const size_t deq_avail = gl.ws_on_tail ? gl.prefill_deq_elems : gl.perm_deq_elems;
+        std::vector<std::vector<int>> batch_dids;
+        std::vector<std::vector<NcProbDist>> batch_dd;
+        if (!impl_->dflash2.draft_batch(gl.cublas, gl.stream, gl.d_fp8_deq, deq_avail, gl.d_act_q8,
+                                        gl.output_w, gl.d_draft_head_packed, gl.d_draft_head_scale,
+                                        gl.draft_head_n, gl.draft_head_k,
+                                        sids, last_toks, impl_->df2_block_emb.data(), depth,
+                                        b_temps, b_top_ps, b_min_ps, b_top_ks, b_rngs,
+                                        batch_dids, batch_dd, err)) {
+            return false;
+        }
+        for (int i = 0; i < N; ++i) {
+            if ((int)batch_dids[(size_t)i].size() < depth) return fallback_plain();
             for (int d = 0; d < depth; ++d) {
-                drafts[(size_t)d][(size_t)i] = dids[(size_t)d];
-                if (!all_greedy && it.temp > 0.0f && d < (int)dd.size()) {
-                    draft_dists[(size_t)d][(size_t)i] = std::move(dd[(size_t)d]);
+                drafts[(size_t)d][(size_t)i] = batch_dids[(size_t)i][(size_t)d];
+                if (!all_greedy && items[(size_t)i].temp > 0.0f && d < (int)batch_dd[(size_t)i].size()) {
+                    draft_dists[(size_t)d][(size_t)i] = std::move(batch_dd[(size_t)i][(size_t)d]);
                 }
             }
         }
@@ -8666,6 +8738,37 @@ bool NcEngine::step_batch_slots_mtp(const std::vector<NcBatchStepItem>& items, i
     stats_.mtp_steps += (uint64_t)N;
     stats_.mtp_draft_ms += bm_draft_ms;
     stats_.mtp_verify_ms += bm_verify_ms;
+
+    if (use_bdf2 && bdf2_adapt_on && N >= 2 && N <= 8) {
+        auto& ast = impl_->bdf2_adapt[N];
+        const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bm_t0).count();
+        const double emitted = (double)(N + total_acc);
+        ast.ema_spec_ms = (ast.spec_samples == 0) ? step_ms : (0.8 * ast.ema_spec_ms + 0.2 * step_ms);
+        ast.ema_spec_toks = (ast.spec_samples == 0) ? emitted : (0.8 * ast.ema_spec_toks + 0.2 * emitted);
+        ++ast.spec_samples;
+        bool should_eval = false;
+        bool was_probe = false;
+        if (ast.probe_left > 0) {
+            --ast.probe_left;
+            if (ast.probe_left == 0) { should_eval = true; was_probe = true; }
+        } else if (ast.spec_samples >= bdf2_min_warmup) {
+            should_eval = true;
+        }
+        if (should_eval) {
+            const double plain_ms = (ast.plain_samples > 0) ? ast.ema_plain_ms : (19.0 + 6.5 * (double)(N - 1));
+            const double spec_tps = ast.ema_spec_toks / std::max(ast.ema_spec_ms, 1e-3);
+            const double plain_tps = (double)N / std::max(plain_ms, 1e-3);
+            const double thresh = was_probe ? 0.99 : 0.95;
+            if (spec_tps < thresh * plain_tps) {
+                const int skip_n = (spec_tps < 0.85 * plain_tps)
+                    ? std::min(128, bdf2_probe_interval * 3 / 2)
+                    : bdf2_probe_interval;
+                ast.skip_remaining = skip_n;
+                std::fprintf(stderr, "[nc] batch-df2 adapt N=%d: spec=%.1f tok/s < %.0f%% of plain=%.1f tok/s (%.2f tok/%.1fms) -> plain for %d steps\n",
+                             N, spec_tps * 1000.0, thresh * 100.0, plain_tps * 1000.0, ast.ema_spec_toks, ast.ema_spec_ms, skip_n);
+            }
+        }
+    }
 
     // --- 4. For slots accepting all drafts, advance MTP cache one token (keeps mtp_pos==pos-1) ---
     if (!acc_all_idx.empty()) {
@@ -9355,7 +9458,13 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
            sl.kv_hashes[(size_t)live_lcp] == hash_at(live_lcp)) {
         ++live_lcp;
     }
-    const bool live_exact = (sl.kv_variant == kv_variant && live_lcp == sl.pos && sl.pos > 0);
+    static const int df2_no_prefix_max = []() {
+        const char* e = std::getenv("STRATA_NC_DF2_NO_PREFIX_MAX");
+        return e ? std::max(0, std::atoi(e)) : 1024;
+    }();
+    const bool live_exact = (sl.kv_variant == kv_variant && live_lcp == sl.pos && sl.pos > 0) &&
+                            (!impl_->dflash2.loaded() || sl.pos > df2_no_prefix_max ||
+                             impl_->dflash2.slot_ready(s, sl.pos));
     int best_len = live_exact ? sl.pos : 0;
     int mode = live_exact ? 1 : 0; // 1=live, 2=per-slot host checkpoint, 3=detached prefix checkpoint
 
@@ -9367,6 +9476,8 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
         if (cp.slot_id != s || cp.kv_variant != kv_variant || cp.pos <= 0 ||
             cp.pos > max_keep || cp.pos <= best_len) continue;
         if (!sl.resident || cp.pos > sl.pos || cp.pos > (int)sl.dsa_resident_hashes.size()) continue;
+        if (impl_->dflash2.loaded() && cp.pos <= df2_no_prefix_max &&
+            !impl_->dflash2.slot_ready(s, cp.pos) && cp.pos > impl_->dflash2.slot_pos(s)) continue;
         bool ok = true;
         for (int p = 0; p < cp.pos; ++p) {
             if (cp.hashes[(size_t)p] != hash_at(p) ||
@@ -9379,11 +9490,14 @@ int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* t
     }
 
     // 3. Detached aligned prefix checkpoint (cross-slot: pages are refcounted and immutable).
+    // When DFlash2 is active, skip restoring very short detached checkpoints that lack a DFlash2
+    // KV ring snapshot (re-prefilling <= 1024 tokens is cheaper than decoding without DFlash2).
     int best_prefix_idx = -1;
     for (int i = 0; i < (int)impl_->prefix_ckpts.size(); ++i) {
         const auto& cp = impl_->prefix_ckpts[(size_t)i];
         if (cp.kv_variant != kv_variant || cp.pos <= 0 ||
             cp.pos > max_keep || cp.pos <= best_len) continue;
+        if (impl_->dflash2.loaded() && cp.pos <= df2_no_prefix_max) continue;
         if ((int)cp.hashes.size() != cp.pos) continue;
         const int npg = (cp.pos + Impl::KV_PAGE_SIZE - 1) / Impl::KV_PAGE_SIZE;
         if ((int)cp.pages.size() != npg) continue;

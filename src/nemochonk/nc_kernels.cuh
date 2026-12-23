@@ -418,6 +418,10 @@ void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
                             const uint8_t* W_packed, const uint8_t* W_scale,
                             float* C, int M, int N, int K, cudaStream_t stream);
 
+void nc_mxfp4_linear_bf16(const __nv_bfloat16* A,
+                          const uint8_t* W_packed, const uint8_t* W_scale,
+                          __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
+
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
                              cudaStream_t stream);

@@ -77,7 +77,8 @@ size_t nc_df2_estimate_vram_bytes(const NcDflash2Config& cfg,
                                   bool cb_q4,
                                   int l4_ctx_cap,
                                   int max_kv_slots = 1,
-                                  int l4_batch_ctx_cap = 8192);
+                                  int l4_batch_ctx_cap = 8192,
+                                  bool w_q4 = false);
 
 struct NcDflash2LoadOpts {
     std::string model_dir;
@@ -88,8 +89,10 @@ struct NcDflash2LoadOpts {
     int l4_batch_ctx_cap = 8192;  // full-attention layer 4 KV cap for extra concurrent KV slots 1..K-1
     int max_kv_slots = 1;         // number of resident per-slot DFlash2 KV rings (1 for CLI, up to 3 for batch)
     int sink_tokens = 128;
+    int shortlist_k = -1;         // -1 = env STRATA_NC_DF2_SHORTLIST_K (default 65536), 0 = full vocab
     int fp8_mode = -1;            // -1 = follow target_dense_fp8, 0 = BF16, 1 = FP8_B32
     int cb_q4_mode = -1;          // -1 = auto (1 when fp8, 0 when BF16), 0 = BF16, 1 = MXFP4_B32
+    int w_q4_mode = -1;           // -1 = env STRATA_NC_DF2_W_Q4 (default 0), 0 = FP8/BF16, 1 = MXFP4_B32 layers
     bool target_dense_fp8 = true;
     bool quiet = false;
 };
@@ -123,7 +126,9 @@ public:
     size_t vram_bytes() const { return vram_bytes_; }
     bool fp8_active() const { return fp8_active_; }
     bool cb_q4_active() const { return cb_q4_active_; }
+    bool w_q4_active() const { return w_q4_active_; }
     int l4_ctx_cap() const { return l4_ctx_cap_; }
+    int shortlist_k() const { return shortlist_k_; }
     NcDf2TapMode tap_mode() const { return tap_mode_; }
 
     // Ensure ring ownership for `slot_id` at `expected_pos`. Resets ring cleanly if slot changed or pos==0.
@@ -188,6 +193,33 @@ public:
                std::string& err,
                int slot_id = -1);
 
+    // Batched N-slot DFlash2 draft: runs all N concurrent slots through the 5 draft layers,
+    // shortlisted LM head, top-32, and selector in a single weight pass (reads draft+head weights ONCE).
+    // `h_block_embs_bf16` must hold `[N * (1 + depth), H]` BF16 rows on host.
+    // Falls back internally to per-slot draft() when N == 1 or N*(1+depth) > 16 or N*depth > 15.
+    bool draft_batch(cublasHandle_t cublas,
+                     cudaStream_t stream,
+                     __nv_bfloat16* shared_deq,
+                     size_t shared_deq_elems,
+                     uint8_t* act_q8,
+                     const NcLinearWeight& output_w,
+                     const uint8_t* draft_head_packed,
+                     const uint8_t* draft_head_scale,
+                     int draft_head_n,
+                     int draft_head_k,
+                     const std::vector<int>& slot_ids,
+                     const std::vector<int>& last_tokens,
+                     const uint16_t* h_block_embs_bf16,
+                     int depth,
+                     const std::vector<float>& temps,
+                     const std::vector<float>& top_ps,
+                     const std::vector<float>& min_ps,
+                     const std::vector<int>& top_ks,
+                     const std::vector<std::mt19937_64*>& rngs,
+                     std::vector<std::vector<int>>& out_draft_ids,
+                     std::vector<std::vector<NcProbDist>>& out_draft_dists,
+                     std::string& err);
+
     // Pure CPU self-test of config parsing, 4-tap conv, selector bilinear scoring, and FP64 dist normalization.
     static bool self_test_cpu(std::string& err);
 
@@ -198,8 +230,10 @@ private:
     bool loaded_ = false;
     bool fp8_active_ = false;
     bool cb_q4_active_ = false;
+    bool w_q4_active_ = false;
     int l4_ctx_cap_ = 32768;
     int max_kv_slots_ = 1;
+    int shortlist_k_ = 0;
     int tap_ring_depth_ = 1;
     int cur_slot_ = -1;
     int cur_pos_ = 0;

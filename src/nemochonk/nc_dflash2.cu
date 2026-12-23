@@ -340,23 +340,59 @@ __global__ void k_df2_tap_readout(const float* __restrict__ streams,
     out[(int64_t)t * H + h] = __float2bfloat16_rn(mix);
 }
 
+// ---------- DFlash2 Dynamic Params & Graph Helpers ----------
+
+static constexpr int DF2_MAX_BATCH_N = 8;
+
+struct Df2Dyn {
+    int32_t ctx_pos;
+    int32_t anchor_tok;
+};
+
+struct Df2BatchMeta {
+    int32_t ks[DF2_MAX_BATCH_N];
+    int32_t ctx_pos[DF2_MAX_BATCH_N];
+    int32_t anchor[DF2_MAX_BATCH_N];
+};
+
+static inline int df2_attn_splits_bucket(int scan_lim) {
+    if (scan_lim <= 64)   return 1;
+    if (scan_lim <= 2048) return 4;
+    if (scan_lim <= 8192) return 8;
+    return 16;
+}
+
+static inline int df2_resolve_shortlist_k(int V, int opt_k) {
+    int k = opt_k;
+    if (k < 0) {
+        const char* e = std::getenv("STRATA_NC_DF2_SHORTLIST_K");
+        k = (e != nullptr && *e != '\0') ? std::atoi(e) : 65536;
+    }
+    if (k <= 0 || k >= V) return V;
+    k = std::max(1024, std::min(V, k));
+    k = ((k + 255) / 256) * 256;
+    return std::min(k, V);
+}
+
 // ---------- DFlash2 Block & Context Kernels ----------
 
 // Pre-attn / pre-mlp dynamic grouped causal depthwise conv (side = 0, no residual).
+// Uses `b_loc = b % B_per_slot` so batched N-slot rows never mix across slot boundaries.
 __global__ void k_df2_conv_bf16(const __nv_bfloat16* __restrict__ x,
                                 const __nv_bfloat16* __restrict__ dyn,
                                 const __nv_bfloat16* __restrict__ base,
                                 __nv_bfloat16* __restrict__ out,
-                                int B, int H, int K, int G, int group_sz) {
+                                int B_tot, int B_per_slot, int H, int K, int G, int group_sz) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
-    if (c >= H || b >= B) return;
+    if (c >= H || b >= B_tot) return;
+    const int b_loc = b % B_per_slot;
     const int g = c / group_sz;
     const int dyn_stride = 2 * K * G;
     const __nv_bfloat16* drow = dyn + (int64_t)b * dyn_stride;  // side = 0
     float acc = 0.0f;
     for (int o = 0; o < K; ++o) {
-        if (b - o < 0) break;
+        if (b_loc - o < 0) break;
         float w = __bfloat162float(base[(int64_t)o * H + c]) + __bfloat162float(drow[o * G + g]);
         float xv = __bfloat162float(x[(int64_t)(b - o) * H + c]);
         acc = fmaf(w, xv, acc);
@@ -371,8 +407,9 @@ __global__ void k_df2_conv_res_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
                                             float* __restrict__ h_f32,
                                             const __nv_bfloat16* __restrict__ gamma,
                                             __nv_bfloat16* __restrict__ out,
-                                            int H, int K, int G, int group_sz, float eps) {
+                                            int B_per_slot, int H, int K, int G, int group_sz, float eps) {
     const int b = blockIdx.x;
+    const int b_loc = b % B_per_slot;
     const int tid = threadIdx.x;
     const int dyn_stride = 2 * K * G;
     const __nv_bfloat16* drow = dyn + (int64_t)b * dyn_stride + K * G;  // side = 1
@@ -384,7 +421,7 @@ __global__ void k_df2_conv_res_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
         const int g = c / group_sz;
         float acc = 0.0f;
         for (int o = 0; o < K; ++o) {
-            if (b - o < 0) break;
+            if (b_loc - o < 0) break;
             float w = __bfloat162float(brow[(int64_t)o * H + c]) + __bfloat162float(drow[o * G + g]);
             float xv = __bfloat162float(x[(int64_t)(b - o) * H + c]);
             acc = fmaf(w, xv, acc);
@@ -409,6 +446,20 @@ __global__ void k_df2_conv_res_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// Compact mask/draft rows [N, D+1, H] (skipping row 0 anchor of each slot) -> contiguous [N*D, H].
+__global__ void k_df2_compact_draft_rows(const __nv_bfloat16* __restrict__ src,
+                                         __nv_bfloat16* __restrict__ dst,
+                                         int D, int H) {
+    const int idx = blockIdx.x;  // 0 .. N*D - 1
+    const int slot = idx / D;
+    const int d = idx - slot * D;
+    const int src_row = slot * (D + 1) + (d + 1);
+    const uint4* sp = reinterpret_cast<const uint4*>(src + (int64_t)src_row * H);
+    uint4* dp = reinterpret_cast<uint4*>(dst + (int64_t)idx * H);
+    const int H8 = H >> 3;
+    for (int c = threadIdx.x; c < H8; c += blockDim.x) dp[c] = sp[c];
+}
+
 __global__ void k_df2_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __bfloat162float(in[i]);
@@ -431,6 +482,7 @@ __global__ void k_df2_swiglu_bf16(const __nv_bfloat16* __restrict__ gate,
 }
 
 // Per-(row, head) RMSNorm + optional NeoX split-half RoPE for block Q and K.
+// Supports dynamic single-slot (`dyn`) and multi-slot batched (`bmeta`) CUDA graph launches.
 __global__ void k_df2_qk_norm_rope_bf16(const __nv_bfloat16* __restrict__ q,
                                         const __nv_bfloat16* __restrict__ k,
                                         const __nv_bfloat16* __restrict__ gq,
@@ -438,11 +490,17 @@ __global__ void k_df2_qk_norm_rope_bf16(const __nv_bfloat16* __restrict__ q,
                                         __nv_bfloat16* __restrict__ qo,
                                         __nv_bfloat16* __restrict__ ko,
                                         int q_heads, int k_heads, int HD,
-                                        int pos0, float eps, float rope_theta, bool use_rope) {
+                                        int pos0, int B_per_slot,
+                                        const Df2Dyn* __restrict__ dyn,
+                                        const Df2BatchMeta* __restrict__ bmeta,
+                                        float eps, float rope_theta, bool use_rope) {
     const int r = blockIdx.x;
     const int hh = blockIdx.y;
     const int d = threadIdx.x;
     if (d >= HD) return;
+    const int slot = r / B_per_slot;
+    const int r_loc = r - slot * B_per_slot;
+    const int base_pos = bmeta ? bmeta->ctx_pos[slot] : (dyn ? dyn->ctx_pos : pos0);
     const bool isq = (hh < q_heads);
     const int h = isq ? hh : (hh - q_heads);
     const int heads = isq ? q_heads : k_heads;
@@ -469,7 +527,7 @@ __global__ void k_df2_qk_norm_rope_bf16(const __nv_bfloat16* __restrict__ q,
     const int half = HD >> 1;
     const int i = (d < half) ? d : (d - half);
     const float inv_f = powf(rope_theta, -2.0f * (float)i / (float)HD);
-    const float ang = (float)(pos0 + r) * inv_f;
+    const float ang = (float)(base_pos + r_loc) * inv_f;
     float sn, cs;
     __sincosf(ang, &sn, &cs);
     const float res = (d < half) ? (v * cs - y[d + half] * sn) : (v * cs + y[d - half] * sn);
@@ -540,23 +598,21 @@ __device__ __forceinline__ float4 df2_unpack_bf16x4(uint2 u) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
-__global__ void __launch_bounds__(256)
-k_df2_noncausal_attn_split_bf16(const __nv_bfloat16* __restrict__ q,
-                                const __nv_bfloat16* __restrict__ kring,
-                                const __nv_bfloat16* __restrict__ vring,
-                                const int32_t* __restrict__ tag,
-                                const __nv_bfloat16* __restrict__ kblk,
-                                const __nv_bfloat16* __restrict__ vblk,
-                                __nv_bfloat16* __restrict__ out,
-                                float* __restrict__ part_m,
-                                float* __restrict__ part_l,
-                                float* __restrict__ part_o,
-                                int B, int NH, int NKV, int HD,
-                                int cap, int ctx_end, int pos0,
-                                int sliding_window, bool is_sliding,
-                                int splits) {
-    const int kvh = blockIdx.x;
-    const int sp  = blockIdx.y;
+__device__ __forceinline__ void df2_attn_split_core(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ kring,
+    const __nv_bfloat16* __restrict__ vring,
+    const int32_t* __restrict__ tag,
+    const __nv_bfloat16* __restrict__ kblk,
+    const __nv_bfloat16* __restrict__ vblk,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int B, int NH, int NKV, int HD,
+    int cap, int ctx_end, int pos0,
+    int sliding_window, bool is_sliding,
+    int splits, int kvh, int sp, int part_row_off) {
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -619,7 +675,6 @@ k_df2_noncausal_attn_split_bf16(const __nv_bfloat16* __restrict__ q,
                 s_tag[tid] = (tp >= 0 && tp < ctx_end && tp >= min_pos_global) ? tp : -1;
             }
             __syncthreads();
-            // 256 threads load nt * 128 bf16 = nt * 32 uint2s (2 vecs/thread when nt==16).
             const int total_u2 = nt << 5;
             for (int idx = tid; idx < total_u2; idx += 256) {
                 const int t = idx >> 5;
@@ -722,7 +777,7 @@ k_df2_noncausal_attn_split_bf16(const __nv_bfloat16* __restrict__ q,
                 op[2] = __float2bfloat16_rn(az * inv_l);
                 op[3] = __float2bfloat16_rn(aw * inv_l);
             } else {
-                const int64_t pidx = ((int64_t)b * NH + qh) * splits + sp;
+                const int64_t pidx = ((int64_t)(part_row_off + b) * NH + qh) * splits + sp;
                 if (lane == 0) {
                     part_m[pidx] = (l > 0.0f) ? m : -INFINITY;
                     part_l[pidx] = l;
@@ -734,6 +789,61 @@ k_df2_noncausal_attn_split_bf16(const __nv_bfloat16* __restrict__ q,
         store_pair(v0, b0, qh0, m0, l0, a0x, a0y, a0z, a0w);
         store_pair(v1, b1, qh1, m1, l1, a1x, a1y, a1z, a1w);
     }
+}
+
+__global__ void __launch_bounds__(256)
+k_df2_noncausal_attn_split_bf16(const __nv_bfloat16* __restrict__ q,
+                                const __nv_bfloat16* __restrict__ kring,
+                                const __nv_bfloat16* __restrict__ vring,
+                                const int32_t* __restrict__ tag,
+                                const __nv_bfloat16* __restrict__ kblk,
+                                const __nv_bfloat16* __restrict__ vblk,
+                                __nv_bfloat16* __restrict__ out,
+                                float* __restrict__ part_m,
+                                float* __restrict__ part_l,
+                                float* __restrict__ part_o,
+                                int B, int NH, int NKV, int HD,
+                                int cap, int ctx_end, int pos0,
+                                const Df2Dyn* __restrict__ dyn,
+                                int sliding_window, bool is_sliding,
+                                int splits) {
+    const int eff_ctx = (dyn != nullptr) ? dyn->ctx_pos : ctx_end;
+    const int eff_pos0 = (dyn != nullptr) ? dyn->ctx_pos : pos0;
+    df2_attn_split_core(q, kring, vring, tag, kblk, vblk, out, part_m, part_l, part_o,
+                        B, NH, NKV, HD, cap, eff_ctx, eff_pos0, sliding_window, is_sliding,
+                        splits, blockIdx.x, blockIdx.y, 0);
+}
+
+// Batched N-slot attention: grid = (NKV, splits, N). Each blockIdx.z isolates one slot's KV ring & block rows.
+__global__ void __launch_bounds__(256)
+k_df2_noncausal_attn_split_batched_bf16(const __nv_bfloat16* __restrict__ q,
+                                        const __nv_bfloat16* const* __restrict__ k_rings,
+                                        const __nv_bfloat16* const* __restrict__ v_rings,
+                                        const int32_t* const* __restrict__ tags,
+                                        const int32_t* __restrict__ caps,
+                                        const __nv_bfloat16* __restrict__ kblk,
+                                        const __nv_bfloat16* __restrict__ vblk,
+                                        __nv_bfloat16* __restrict__ out,
+                                        float* __restrict__ part_m,
+                                        float* __restrict__ part_l,
+                                        float* __restrict__ part_o,
+                                        const Df2BatchMeta* __restrict__ bmeta,
+                                        int B_per_slot, int NH, int NKV, int HD,
+                                        int sliding_window, bool is_sliding,
+                                        int splits) {
+    const int slot = blockIdx.z;
+    const int ks = bmeta->ks[slot];
+    const int ctx_pos = bmeta->ctx_pos[slot];
+    const int row_off = slot * B_per_slot;
+    df2_attn_split_core(
+        q + (int64_t)row_off * NH * 128,
+        k_rings[ks], v_rings[ks], tags[ks],
+        kblk + (int64_t)row_off * NKV * 128,
+        vblk + (int64_t)row_off * NKV * 128,
+        out + (int64_t)row_off * NH * 128,
+        part_m, part_l, part_o,
+        B_per_slot, NH, NKV, HD, caps[ks], ctx_pos, ctx_pos,
+        sliding_window, is_sliding, splits, blockIdx.x, blockIdx.y, row_off);
 }
 
 __global__ void k_df2_attn_combine_bf16(const float* __restrict__ part_m,
@@ -782,13 +892,14 @@ __device__ __forceinline__ void df2_topk_red(float& v, int& ix, int& p) {
     if (df2_better(ov, oix, v, ix)) { v = ov; ix = oix; p = op; }
 }
 
+template <int R_MAX>
 __global__ void __launch_bounds__(256)
 k_df2_topk_part(const float* __restrict__ logits, int V,
                 float* __restrict__ cval, int32_t* __restrict__ cidx) {
     const int row = blockIdx.x;
     const int blk = blockIdx.y;
     const int tid = threadIdx.x;
-    const int chunk = (V + DF2_TOP_BLOCKS - 1) / DF2_TOP_BLOCKS;  // <= 2048 for V <= 262144
+    const int chunk = (V + DF2_TOP_BLOCKS - 1) / DF2_TOP_BLOCKS;  // <= 256 * R_MAX
     const int i0 = blk * chunk;
     const int i1 = min(V, i0 + chunk);
     const float* lrow = logits + (int64_t)row * V;
@@ -796,11 +907,11 @@ k_df2_topk_part(const float* __restrict__ logits, int V,
     __shared__ int wi[8], wt[8];
     __shared__ int s_win_tid;
 
-    // Single coalesced global read into 8 registers/thread (zero repeated global reads!).
-    float rv[8];
-    int ri[8];
+    // Single coalesced global read into R_MAX registers/thread (2 for 64K shortlist, 8 for 262K).
+    float rv[R_MAX];
+    int ri[R_MAX];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
+    for (int r = 0; r < R_MAX; ++r) {
         const int i = i0 + r * 256 + tid;
         if (i < i1) {
             rv[r] = lrow[i];
@@ -816,7 +927,7 @@ k_df2_topk_part(const float* __restrict__ logits, int V,
         int bi = ri[0];
         int br = 0;
         #pragma unroll
-        for (int r = 1; r < 8; ++r) {
+        for (int r = 1; r < R_MAX; ++r) {
             if (df2_better(rv[r], ri[r], bv, bi)) { bv = rv[r]; bi = ri[r]; br = r; }
         }
         int w_tid = tid;
@@ -846,6 +957,15 @@ k_df2_topk_part(const float* __restrict__ logits, int V,
             ri[br] = 0x7fffffff;
         }
     }
+}
+
+static inline void launch_df2_topk_part(const float* logits, int V_eff, int n_rows,
+                                        float* cval, int32_t* cidx, cudaStream_t stream) {
+    dim3 tkg((unsigned)n_rows, (unsigned)DF2_TOP_BLOCKS);
+    const int chunk = (V_eff + DF2_TOP_BLOCKS - 1) / DF2_TOP_BLOCKS;
+    if (chunk <= 512)       k_df2_topk_part<2><<<tkg, 256, 0, stream>>>(logits, V_eff, cval, cidx);
+    else if (chunk <= 1024) k_df2_topk_part<4><<<tkg, 256, 0, stream>>>(logits, V_eff, cval, cidx);
+    else                    k_df2_topk_part<8><<<tkg, 256, 0, stream>>>(logits, V_eff, cval, cidx);
 }
 
 __global__ void k_df2_topk_merge(const float* __restrict__ cval, const int32_t* __restrict__ cidx,
@@ -935,7 +1055,43 @@ __global__ void k_df2_select_step(const __nv_bfloat16* __restrict__ hsel_row,
     }
 }
 
+// Batched stochastic step: one block per concurrent slot (`grid = N`).
+template <bool Q4>
+__global__ void k_df2_select_step_batched(const __nv_bfloat16* __restrict__ hsel,
+                                          const float* __restrict__ unary,
+                                          const int32_t* __restrict__ tok,
+                                          const uint16_t* __restrict__ pred_bf,
+                                          const uint8_t* __restrict__ pred_pk,
+                                          const uint8_t* __restrict__ pred_sc,
+                                          const uint16_t* __restrict__ succ_bf,
+                                          const uint8_t* __restrict__ succ_pk,
+                                          const uint8_t* __restrict__ succ_sc,
+                                          int rank, int rows, int step_i,
+                                          const int32_t* __restrict__ prev_toks,
+                                          float* __restrict__ out_scores) {
+    __shared__ float vp[256];
+    const int slot = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int row_idx = slot * rows + step_i;
+    const int prev_tok = prev_toks[slot];
+    vp[tid] = df2_cb_read<Q4>(pred_bf, pred_pk, pred_sc, prev_tok, tid, rank) *
+              __bfloat162float(hsel[(int64_t)row_idx * rank + tid]);
+    __syncthreads();
+    for (int j = w; j < DF2_TOPK; j += 8) {
+        const int t = tok[row_idx * DF2_TOPK + j];
+        float acc = 0.0f;
+        for (int c = lane; c < rank; c += 32) {
+            acc = fmaf(df2_cb_read<Q4>(succ_bf, succ_pk, succ_sc, t, c, rank), vp[c], acc);
+        }
+        acc = df2_warp_sum(acc);
+        if (lane == 0) out_scores[slot * DF2_TOPK + j] = unary[row_idx * DF2_TOPK + j] + acc;
+    }
+}
+
 // Full greedy sequential selector walk in a single launch (zero host round-trips).
+// Supports dynamic single-slot (`dyn`) and multi-slot batched (`grid = N`, `bmeta`) graph launches.
 template <bool Q4>
 __global__ void k_df2_select_greedy(const __nv_bfloat16* __restrict__ hsel,
                                     const float* __restrict__ unary,
@@ -947,26 +1103,33 @@ __global__ void k_df2_select_greedy(const __nv_bfloat16* __restrict__ hsel,
                                     const uint8_t* __restrict__ succ_pk,
                                     const uint8_t* __restrict__ succ_sc,
                                     int rank, int rows, int anchor_tok,
+                                    const Df2Dyn* __restrict__ dyn,
+                                    const Df2BatchMeta* __restrict__ bmeta,
                                     int32_t* __restrict__ out_tok) {
     __shared__ float vp[256];
     __shared__ float sc[DF2_TOPK];
     __shared__ int prev;
+    const int slot = blockIdx.x;
     const int tid = threadIdx.x;
     const int w = tid >> 5;
     const int lane = tid & 31;
-    if (tid == 0) prev = anchor_tok;
+    const int base_row = slot * rows;
+    if (tid == 0) prev = bmeta ? bmeta->anchor[slot] : (dyn ? dyn->anchor_tok : anchor_tok);
     __syncthreads();
     for (int i = 0; i < rows; ++i) {
-        vp[tid] = df2_cb_read<Q4>(pred_bf, pred_pk, pred_sc, prev, tid, rank) * __bfloat162float(hsel[(int64_t)i * rank + tid]);
+        const int row_idx = base_row + i;
+        vp[tid] = df2_cb_read<Q4>(pred_bf, pred_pk, pred_sc, prev, tid, rank) *
+                  __bfloat162float(hsel[(int64_t)row_idx * rank + tid]);
         __syncthreads();
         for (int j = w; j < DF2_TOPK; j += 8) {
-            const int t = tok[i * DF2_TOPK + j];
+            const int t = tok[row_idx * DF2_TOPK + j];
+            if (t < 0) { if (lane == 0) sc[j] = -INFINITY; continue; }
             float acc = 0.0f;
             for (int c = lane; c < rank; c += 32) {
                 acc = fmaf(df2_cb_read<Q4>(succ_bf, succ_pk, succ_sc, t, c, rank), vp[c], acc);
             }
             acc = df2_warp_sum(acc);
-            if (lane == 0) sc[j] = unary[i * DF2_TOPK + j] + acc;
+            if (lane == 0) sc[j] = unary[row_idx * DF2_TOPK + j] + acc;
         }
         __syncthreads();
         if (tid == 0) {
@@ -975,8 +1138,9 @@ __global__ void k_df2_select_greedy(const __nv_bfloat16* __restrict__ hsel,
             for (int j = 1; j < DF2_TOPK; ++j) {
                 if (sc[j] > bv) { bv = sc[j]; bj = j; }
             }
-            out_tok[i] = tok[i * DF2_TOPK + bj];
-            prev = out_tok[i];
+            const int chosen = tok[row_idx * DF2_TOPK + bj];
+            out_tok[row_idx] = (chosen >= 0) ? chosen : 0;
+            prev = out_tok[row_idx];
         }
         __syncthreads();
     }
@@ -990,6 +1154,15 @@ static void df2_free_linear(NcLinearWeight& w) {
         if (w.e8m0) cudaFree(w.e8m0);
     }
     w = NcLinearWeight{};
+}
+
+static inline void df2_linear(cublasHandle_t cublas, const __nv_bfloat16* A, const NcLinearWeight& W,
+                              __nv_bfloat16* C, int M, __nv_bfloat16* deq, cudaStream_t stream) {
+    if (W.qtype == NcQuantType::MXFP4_OCP) {
+        nc_mxfp4_linear_bf16(A, W.raw, W.e8m0, C, M, W.N, W.K, stream);
+        return;
+    }
+    nc_linear(cublas, A, W, C, M, deq, stream, nullptr, nullptr);
 }
 
 // Build exact normalized NcProbDist over the 32 selector candidates using target's sampling filters.
@@ -1205,7 +1378,8 @@ size_t nc_df2_estimate_vram_bytes(const NcDflash2Config& cfg,
                                   bool cb_q4,
                                   int l4_ctx_cap,
                                   int max_kv_slots,
-                                  int l4_batch_ctx_cap) {
+                                  int l4_batch_ctx_cap,
+                                  bool w_q4) {
     const double H = (double)cfg.hidden_size;
     const double I = (double)cfg.intermediate_size;
     const double Q = (double)(cfg.num_q_heads * cfg.head_dim);
@@ -1215,12 +1389,13 @@ size_t nc_df2_estimate_vram_bytes(const NcDflash2Config& cfg,
     const double R = (double)cfg.selector_rank;
     const double V = (double)cfg.vocab_size;
     const double wb = fp8_weights ? 1.03125 : 2.0;
+    const double lwb = w_q4 ? 0.53125 : wb;
 
     double w_bytes = 0.0;
     // fc split per tap
     w_bytes += (double)cfg.target_layer_ids.size() * H * H * wb;
-    // 5 transformer layers
-    const double per_layer = (2.0 * Q * H + 2.0 * KV * H + 3.0 * I * H + 2.0 * KP * H) * wb;
+    // 5 transformer layers (wq,wo,wgate,wup,wdown optionally MXFP4_B32; wk,wv,conv_kp stay FP8/BF16)
+    const double per_layer = (2.0 * Q * H + 3.0 * I * H) * lwb + (2.0 * KV * H + 2.0 * KP * H) * wb;
     w_bytes += (double)cfg.num_layers * per_layer;
     // selector hidden_proj
     w_bytes += R * H * wb;
@@ -1266,8 +1441,26 @@ struct Df2Layer {
     std::vector<int32_t*> tags;
     std::vector<int> caps;
     std::vector<int> sinks;
+    const __nv_bfloat16** d_k_rings = nullptr;
+    const __nv_bfloat16** d_v_rings = nullptr;
+    const int32_t** d_tags = nullptr;
+    int32_t* d_caps = nullptr;
     bool is_sliding = true;
     bool no_rope = false;
+};
+
+struct Df2GraphEntry {
+    int mode = 0;        // 0 = single-slot, 1 = batched N-slot
+    int ks_or_n = 0;     // ks for single-slot, N for batched
+    int B = 0;           // rows per slot (1 + depth)
+    int V_eff = 0;       // shortlist vocab size
+    int splits = 1;      // bucketed attn splits
+    const void* head_ptr = nullptr;
+    bool head_q4 = false;
+    bool cb_q4 = false;
+    cudaStream_t stream = nullptr;
+    cudaGraphExec_t exec_fwd = nullptr;
+    cudaGraphExec_t exec_greedy = nullptr;
 };
 
 struct NcDflash2Drafter::Impl {
@@ -1331,13 +1524,25 @@ struct NcDflash2Drafter::Impl {
     float*         d_attn_part_m = nullptr; // [B, NH, DF2_ATTN_MAX_SPLITS]
     float*         d_attn_part_l = nullptr; // [B, NH, DF2_ATTN_MAX_SPLITS]
     float*         d_attn_part_o = nullptr; // [B, NH, DF2_ATTN_MAX_SPLITS, 128]
+    __nv_bfloat16* d_fn_draft = nullptr;    // [D, H] compacted mask rows for batched N-slot head
+    float*         d_sel_scores_b = nullptr;// [DF2_MAX_BATCH_N * 32]
+    int32_t*       d_prev_toks = nullptr;   // [DF2_MAX_BATCH_N]
+    Df2Dyn*        d_graph_dyn = nullptr;   // single-slot dynamic scalars for CUDA graphs
+    Df2BatchMeta*  d_bmeta = nullptr;       // batched N-slot dynamic meta for CUDA graphs
 
     // Pinned host staging
-    uint16_t*      h_emb = nullptr;        // [B, H]
-    float*         h_topval = nullptr;     // [D, 32]
-    int32_t*       h_toptok = nullptr;     // [D, 32]
-    int32_t*       h_out_tok = nullptr;    // [D]
-    float*         h_sel_scores = nullptr; // [32]
+    uint16_t*      h_emb = nullptr;         // [B, H]
+    float*         h_topval = nullptr;      // [D, 32]
+    int32_t*       h_toptok = nullptr;      // [D, 32]
+    int32_t*       h_out_tok = nullptr;     // [D]
+    float*         h_sel_scores = nullptr;  // [32]
+    float*         h_sel_scores_b = nullptr;// [DF2_MAX_BATCH_N * 32]
+    int32_t*       h_prev_toks = nullptr;   // [DF2_MAX_BATCH_N]
+    Df2Dyn*        h_graph_dyn = nullptr;
+    Df2BatchMeta*  h_bmeta = nullptr;
+
+    std::vector<Df2GraphEntry> graphs;
+    bool graph_disabled = false;
 
     // Optional fallback deq buffer if shared_deq is too small
     __nv_bfloat16* d_local_deq = nullptr;
@@ -1378,11 +1583,24 @@ struct NcDflash2Drafter::Impl {
     }
 
     bool upload_linear_slice(const uint16_t* raw, int N, int K, bool use_fp8,
-                             NcLinearWeight& out, std::string& err, size_t& tracker) {
+                             NcLinearWeight& out, std::string& err, size_t& tracker,
+                             bool use_q4 = false) {
         out = NcLinearWeight{};
         out.N = N;
         out.K = K;
         const size_t elems = (size_t)N * (size_t)K;
+        if (use_q4 && (K & 31) == 0 && elems >= 65536u) {
+            std::vector<uint8_t> pk, e8;
+            df2_encode_bf16_to_mxfp4_b32(raw, N, K, pk, e8);
+            out.qtype = NcQuantType::MXFP4_OCP;
+            out.is_fp8 = false;
+            out.raw = dev_alloc<uint8_t>(pk.size(), err, tracker);
+            out.e8m0 = dev_alloc<uint8_t>(e8.size(), err, tracker);
+            if (!out.raw || !out.e8m0) return false;
+            DF2_CUDA_CHECK(cudaMemcpy(out.raw, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+            DF2_CUDA_CHECK(cudaMemcpy(out.e8m0, e8.data(), e8.size(), cudaMemcpyHostToDevice));
+            return true;
+        }
         if (use_fp8 && (K & 31) == 0 && elems >= 65536u) {
             std::vector<uint8_t> fp8, e8;
             df2_encode_bf16_to_fp8_b32(raw, N, K, fp8, e8);
@@ -1404,13 +1622,13 @@ struct NcDflash2Drafter::Impl {
     }
 
     bool upload_linear(SafetensorsDir& st, const std::string& name, int N, int K, bool use_fp8,
-                       NcLinearWeight& out, std::string& err, size_t& tracker) {
+                       NcLinearWeight& out, std::string& err, size_t& tracker, bool use_q4 = false) {
         const TensorLoc* loc = st.find(name);
         if (!loc) { err = "DF2 missing linear weight: " + name; return false; }
         const size_t elems = (size_t)N * (size_t)K;
         std::vector<uint16_t> raw(elems);
         if (!st.read_bf16(name, raw.data(), elems, err)) return false;
-        return upload_linear_slice(raw.data(), N, K, use_fp8, out, err, tracker);
+        return upload_linear_slice(raw.data(), N, K, use_fp8, out, err, tracker, use_q4);
     }
 
     bool upload_codebook(SafetensorsDir& st, const std::string& name, int V, int R, bool use_q4,
@@ -1487,6 +1705,12 @@ struct NcDflash2Drafter::Impl {
 
     void free_all() {
         cudaSetDevice(dev_id);
+        for (auto& ge : graphs) {
+            if (ge.exec_fwd) { cudaGraphExecDestroy(ge.exec_fwd); ge.exec_fwd = nullptr; }
+            if (ge.exec_greedy) { cudaGraphExecDestroy(ge.exec_greedy); ge.exec_greedy = nullptr; }
+        }
+        graphs.clear();
+        graph_disabled = false;
         for (auto& w : fc_taps) df2_free_linear(w);
         fc_taps.clear();
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -1501,6 +1725,7 @@ struct NcDflash2Drafter::Impl {
             for (auto*& p : ly.k_rings) fr(p);
             for (auto*& p : ly.v_rings) fr(p);
             for (auto*& p : ly.tags) fr(p);
+            fr(ly.d_k_rings); fr(ly.d_v_rings); fr(ly.d_tags); fr(ly.d_caps);
             ly.k_rings.clear(); ly.v_rings.clear(); ly.tags.clear();
         }
         layers.clear();
@@ -1512,11 +1737,14 @@ struct NcDflash2Drafter::Impl {
         fr(d_q); fr(d_k); fr(d_v); fr(d_qn); fr(d_kn); fr(d_ao); fr(d_o);
         fr(d_gate); fr(d_up); fr(d_mlp); fr(d_fn); fr(d_hsel);
         fr(d_logits); fr(d_topk_cval); fr(d_topk_cidx); fr(d_topval); fr(d_toptok);
-        fr(d_out_tok); fr(d_sel_scores); fr(d_attn_part_m); fr(d_attn_part_l); fr(d_attn_part_o); fr(d_local_deq);
+        fr(d_out_tok); fr(d_sel_scores); fr(d_attn_part_m); fr(d_attn_part_l); fr(d_attn_part_o);
+        fr(d_fn_draft); fr(d_sel_scores_b); fr(d_prev_toks); fr(d_graph_dyn); fr(d_bmeta);
+        fr(d_local_deq);
         local_deq_elems = 0;
 
         auto frh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         frh(h_emb); frh(h_topval); frh(h_toptok); frh(h_out_tok); frh(h_sel_scores);
+        frh(h_sel_scores_b); frh(h_prev_toks); frh(h_graph_dyn); frh(h_bmeta);
         for (auto& vec : h_taps) for (auto*& p : vec) frh(p);
         h_taps.clear();
         for (size_t ti = 0; ti < ev_taps.size(); ++ti) {
@@ -1564,6 +1792,12 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
 
     fp8_active_ = (opts.fp8_mode < 0) ? opts.target_dense_fp8 : (opts.fp8_mode != 0);
     cb_q4_active_ = (opts.cb_q4_mode < 0) ? fp8_active_ : (opts.cb_q4_mode != 0);
+    if (opts.w_q4_mode >= 0) {
+        w_q4_active_ = (opts.w_q4_mode != 0);
+    } else {
+        const char* e = std::getenv("STRATA_NC_DF2_W_Q4");
+        w_q4_active_ = (e != nullptr && std::atoi(e) != 0);
+    }
     tap_mode_ = nc_df2_tap_mode_from_env();
     l4_ctx_cap_ = (opts.l4_ctx_cap > 0)
         ? std::max(cfg_.sliding_window, opts.l4_ctx_cap)
@@ -1642,13 +1876,14 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
         if (!impl_->upload_bf16(st, p + "mlp_conv.base_kernel", (size_t)(2 * Kconv * H), ly.mlp_conv_base, err, vram_bytes_)) return false;
         if (!impl_->upload_linear(st, p + "attention_conv.kernel_projection.weight", KP, H, fp8_active_, ly.attn_conv_kp, err, vram_bytes_)) return false;
         if (!impl_->upload_linear(st, p + "mlp_conv.kernel_projection.weight", KP, H, fp8_active_, ly.mlp_conv_kp, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "self_attn.q_proj.weight", Q, H, fp8_active_, ly.wq, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "self_attn.k_proj.weight", KV, H, fp8_active_, ly.wk, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "self_attn.v_proj.weight", KV, H, fp8_active_, ly.wv, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "self_attn.o_proj.weight", H, Q, fp8_active_, ly.wo, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "mlp.gate_proj.weight", I, H, fp8_active_, ly.wgate, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "mlp.up_proj.weight", I, H, fp8_active_, ly.wup, err, vram_bytes_)) return false;
-        if (!impl_->upload_linear(st, p + "mlp.down_proj.weight", H, I, fp8_active_, ly.wdown, err, vram_bytes_)) return false;
+        if (!impl_->upload_linear(st, p + "self_attn.q_proj.weight", Q, H, fp8_active_, ly.wq, err, vram_bytes_, w_q4_active_)) return false;
+        // Keep wk/wv in FP8/BF16 so prefill commit_taps uses fast Tensor Core cuBLAS (only ~15 MiB delta).
+        if (!impl_->upload_linear(st, p + "self_attn.k_proj.weight", KV, H, fp8_active_, ly.wk, err, vram_bytes_, false)) return false;
+        if (!impl_->upload_linear(st, p + "self_attn.v_proj.weight", KV, H, fp8_active_, ly.wv, err, vram_bytes_, false)) return false;
+        if (!impl_->upload_linear(st, p + "self_attn.o_proj.weight", H, Q, fp8_active_, ly.wo, err, vram_bytes_, w_q4_active_)) return false;
+        if (!impl_->upload_linear(st, p + "mlp.gate_proj.weight", I, H, fp8_active_, ly.wgate, err, vram_bytes_, w_q4_active_)) return false;
+        if (!impl_->upload_linear(st, p + "mlp.up_proj.weight", I, H, fp8_active_, ly.wup, err, vram_bytes_, w_q4_active_)) return false;
+        if (!impl_->upload_linear(st, p + "mlp.down_proj.weight", H, I, fp8_active_, ly.wdown, err, vram_bytes_, w_q4_active_)) return false;
 
         for (int ks = 0; ks < max_kv_slots_; ++ks) {
             const int l4c = (ks == 0) ? l4_ctx_cap_ : l4_batch_cap;
@@ -1659,6 +1894,26 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
             if (!(ly.k_rings[(size_t)ks] = impl_->dev_alloc<__nv_bfloat16>((size_t)cap * (size_t)KV, err, vram_bytes_))) return false;
             if (!(ly.v_rings[(size_t)ks] = impl_->dev_alloc<__nv_bfloat16>((size_t)cap * (size_t)KV, err, vram_bytes_))) return false;
             if (!(ly.tags[(size_t)ks]    = impl_->dev_alloc<int32_t>((size_t)cap, err, vram_bytes_))) return false;
+        }
+        // Upload per-slot ring pointer/cap tables for single-pass batched N-slot DFlash2 drafting.
+        {
+            std::vector<const __nv_bfloat16*> hk((size_t)max_kv_slots_), hv((size_t)max_kv_slots_);
+            std::vector<const int32_t*> ht((size_t)max_kv_slots_);
+            std::vector<int32_t> hc((size_t)max_kv_slots_);
+            for (int ks = 0; ks < max_kv_slots_; ++ks) {
+                hk[(size_t)ks] = ly.k_rings[(size_t)ks];
+                hv[(size_t)ks] = ly.v_rings[(size_t)ks];
+                ht[(size_t)ks] = ly.tags[(size_t)ks];
+                hc[(size_t)ks] = (int32_t)ly.caps[(size_t)ks];
+            }
+            if (!(ly.d_k_rings = impl_->dev_alloc<const __nv_bfloat16*>((size_t)max_kv_slots_, err, vram_bytes_))) return false;
+            if (!(ly.d_v_rings = impl_->dev_alloc<const __nv_bfloat16*>((size_t)max_kv_slots_, err, vram_bytes_))) return false;
+            if (!(ly.d_tags    = impl_->dev_alloc<const int32_t*>((size_t)max_kv_slots_, err, vram_bytes_))) return false;
+            if (!(ly.d_caps    = impl_->dev_alloc<int32_t>((size_t)max_kv_slots_, err, vram_bytes_))) return false;
+            DF2_CUDA_CHECK(cudaMemcpy(ly.d_k_rings, hk.data(), (size_t)max_kv_slots_ * sizeof(void*), cudaMemcpyHostToDevice));
+            DF2_CUDA_CHECK(cudaMemcpy(ly.d_v_rings, hv.data(), (size_t)max_kv_slots_ * sizeof(void*), cudaMemcpyHostToDevice));
+            DF2_CUDA_CHECK(cudaMemcpy(ly.d_tags,    ht.data(), (size_t)max_kv_slots_ * sizeof(void*), cudaMemcpyHostToDevice));
+            DF2_CUDA_CHECK(cudaMemcpy(ly.d_caps,    hc.data(), (size_t)max_kv_slots_ * sizeof(int32_t), cudaMemcpyHostToDevice));
         }
     }
 
@@ -1694,7 +1949,8 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
     if (!(impl_->d_fn     = impl_->dev_alloc<__nv_bfloat16>((size_t)B * H, err, vram_bytes_))) return false;
     if (!(impl_->d_hsel   = impl_->dev_alloc<__nv_bfloat16>((size_t)B * R, err, vram_bytes_))) return false;
 
-    if (!(impl_->d_logits     = impl_->dev_alloc<float>((size_t)D * (size_t)V, err, vram_bytes_))) return false;
+    shortlist_k_ = df2_resolve_shortlist_k(V, opts.shortlist_k);
+    if (!(impl_->d_logits     = impl_->dev_alloc<float>((size_t)D * (size_t)shortlist_k_, err, vram_bytes_))) return false;
     if (!(impl_->d_topk_cval  = impl_->dev_alloc<float>((size_t)D * DF2_TOP_BLOCKS * DF2_TOPK, err, vram_bytes_))) return false;
     if (!(impl_->d_topk_cidx  = impl_->dev_alloc<int32_t>((size_t)D * DF2_TOP_BLOCKS * DF2_TOPK, err, vram_bytes_))) return false;
     if (!(impl_->d_topval     = impl_->dev_alloc<float>((size_t)D * DF2_TOPK, err, vram_bytes_))) return false;
@@ -1705,12 +1961,21 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
     if (!(impl_->d_attn_part_m = impl_->dev_alloc<float>(attn_bn, err, vram_bytes_))) return false;
     if (!(impl_->d_attn_part_l = impl_->dev_alloc<float>(attn_bn, err, vram_bytes_))) return false;
     if (!(impl_->d_attn_part_o = impl_->dev_alloc<float>(attn_bn * (size_t)cfg_.head_dim, err, vram_bytes_))) return false;
+    if (!(impl_->d_fn_draft    = impl_->dev_alloc<__nv_bfloat16>((size_t)D * (size_t)H, err, vram_bytes_))) return false;
+    if (!(impl_->d_sel_scores_b = impl_->dev_alloc<float>((size_t)DF2_MAX_BATCH_N * DF2_TOPK, err, vram_bytes_))) return false;
+    if (!(impl_->d_prev_toks    = impl_->dev_alloc<int32_t>(DF2_MAX_BATCH_N, err, vram_bytes_))) return false;
+    if (!(impl_->d_graph_dyn    = impl_->dev_alloc<Df2Dyn>(1, err, vram_bytes_))) return false;
+    if (!(impl_->d_bmeta        = impl_->dev_alloc<Df2BatchMeta>(1, err, vram_bytes_))) return false;
 
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_emb, (size_t)B * H * sizeof(uint16_t)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_topval, (size_t)D * DF2_TOPK * sizeof(float)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_toptok, (size_t)D * DF2_TOPK * sizeof(int32_t)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_out_tok, (size_t)D * sizeof(int32_t)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_sel_scores, DF2_TOPK * sizeof(float)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_sel_scores_b, (size_t)DF2_MAX_BATCH_N * DF2_TOPK * sizeof(float)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_prev_toks, DF2_MAX_BATCH_N * sizeof(int32_t)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_graph_dyn, sizeof(Df2Dyn)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_bmeta, sizeof(Df2BatchMeta)));
 
     impl_->h_taps.resize((size_t)n_taps);
     impl_->ev_taps.resize((size_t)n_taps);
@@ -1739,11 +2004,11 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
         for (size_t i = 0; i < cfg_.target_layer_ids.size(); ++i) {
             std::fprintf(stderr, "%s%d", i ? "," : "", cfg_.target_layer_ids[i]);
         }
-        std::fprintf(stderr, "], tap_mode=%s, w=%s, cb=%s, kv_slots=%d (l4_b=%d), VRAM=%.1f MiB\n",
+        std::fprintf(stderr, "], tap_mode=%s, w=%s, cb=%s, shortlist=%d, kv_slots=%d (l4_b=%d), VRAM=%.1f MiB\n",
                      nc_df2_tap_mode_name(tap_mode_),
-                     fp8_active_ ? "FP8_B32" : "BF16",
+                     w_q4_active_ ? "MXFP4_B32" : (fp8_active_ ? "FP8_B32" : "BF16"),
                      cb_q4_active_ ? "MXFP4_B32" : "BF16",
-                     max_kv_slots_, l4_batch_cap,
+                     shortlist_k_, max_kv_slots_, l4_batch_cap,
                      (double)vram_bytes_ / (1024.0 * 1024.0));
     }
     return true;
@@ -1918,8 +2183,8 @@ bool NcDflash2Drafter::commit_taps_strided(cublasHandle_t cublas,
         const size_t smem_b = (8 + (size_t)HD) * sizeof(float);
         for (int l = 0; l < cfg_.num_layers; ++l) {
             auto& ly = impl_->layers[(size_t)l];
-            nc_linear(cublas, impl_->d_hctx, ly.wk, impl_->d_kc, mc, deq, stream, nullptr, nullptr);
-            nc_linear(cublas, impl_->d_hctx, ly.wv, impl_->d_vc, mc, deq, stream, nullptr, nullptr);
+            df2_linear(cublas, impl_->d_hctx, ly.wk, impl_->d_kc, mc, deq, stream);
+            df2_linear(cublas, impl_->d_hctx, ly.wv, impl_->d_vc, mc, deq, stream);
             dim3 grid((unsigned)mc, (unsigned)cfg_.num_kv_heads);
             k_df2_kv_write_ring_bf16<<<grid, HD, smem_b, stream>>>(
                 impl_->d_kc, impl_->d_vc, ly.k_norm, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks],
@@ -1977,132 +2242,278 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
     __nv_bfloat16* deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
     if (!deq) return false;
 
-    std::memcpy(impl_->h_emb, h_block_emb_bf16, (size_t)B * H * sizeof(uint16_t));
-    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)B * H * 2u, cudaMemcpyHostToDevice, stream));
-    const int64_t bh = (int64_t)B * H;
-    k_df2_bf16_to_f32<<<(unsigned)((bh + 255) / 256), 256, 0, stream>>>(impl_->d_emb, impl_->d_h_f32, bh);
-    nc_rmsnorm_bf16(impl_->d_emb, impl_->layers[0].input_norm, impl_->d_xn, B, H, cfg_.rms_norm_eps, stream);
+    const int V_eff = (shortlist_k_ > 0 && shortlist_k_ < V) ? shortlist_k_ : V;
+    const bool head_q4 = (draft_head_packed && draft_head_scale && draft_head_n >= V_eff && draft_head_k == H);
+    const void* head_ptr = head_q4
+        ? (const void*)draft_head_packed
+        : (const void*)(output_w.is_fp8 ? (const void*)output_w.fp8 : (const void*)output_w.bf16);
+    NcLinearWeight head_view = output_w;
+    head_view.N = V_eff;
 
+    static const bool graphs_on = []() {
+        const char* e = std::getenv("STRATA_NC_DF2_GRAPHS");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
     static const bool df2_prof = []() {
         const char* e = std::getenv("STRATA_NC_DF2_PROF");
         return e != nullptr && std::atoi(e) != 0;
     }();
     const bool do_prof = df2_prof && (temp <= 0.0f);
-    cudaEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr, pe4 = nullptr;
-    if (do_prof) {
-        cudaEventCreate(&pe0); cudaEventCreate(&pe1); cudaEventCreate(&pe2);
-        cudaEventCreate(&pe3); cudaEventCreate(&pe4);
-        cudaEventRecord(pe0, stream);
-    }
-    const size_t smem_qk = (8 + (size_t)HD) * sizeof(float);
+
+    int max_scan = 0;
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        auto& ly = impl_->layers[(size_t)l];
-        // Pre-attention conv (side = 0)
-        nc_linear(cublas, impl_->d_xn, ly.attn_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
+        max_scan = std::max(max_scan, std::min(ctx_pos, impl_->layers[(size_t)l].caps[(size_t)ks]));
+    }
+    const int attn_splits = df2_attn_splits_bucket(max_scan);
+    const size_t smem_qk = (8 + (size_t)HD) * sizeof(float);
+
+    auto emit_fwd = [&](const Df2Dyn* dyn_ptr) {
+        const int64_t bh = (int64_t)B * H;
+        k_df2_bf16_to_f32<<<(unsigned)((bh + 255) / 256), 256, 0, stream>>>(impl_->d_emb, impl_->d_h_f32, bh);
+        nc_rmsnorm_bf16(impl_->d_emb, impl_->layers[0].input_norm, impl_->d_xn, B, H, cfg_.rms_norm_eps, stream);
         dim3 cg((unsigned)((H + 255) / 256), (unsigned)B);
-        k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.attn_conv_base, impl_->d_xc,
-                                                B, H, Kconv, Gconv, cfg_.conv_group_size);
-        // Q/K/V
-        nc_linear(cublas, impl_->d_xc, ly.wq, impl_->d_q, B, deq, stream, nullptr, nullptr);
-        nc_linear(cublas, impl_->d_xc, ly.wk, impl_->d_k, B, deq, stream, nullptr, nullptr);
-        nc_linear(cublas, impl_->d_xc, ly.wv, impl_->d_v, B, deq, stream, nullptr, nullptr);
         dim3 qkg((unsigned)B, (unsigned)(cfg_.num_q_heads + cfg_.num_kv_heads));
-        k_df2_qk_norm_rope_bf16<<<qkg, HD, smem_qk, stream>>>(
-            impl_->d_q, impl_->d_k, ly.q_norm, ly.k_norm, impl_->d_qn, impl_->d_kn,
-            cfg_.num_q_heads, cfg_.num_kv_heads, HD, ctx_pos, cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope);
-        // Non-causal GQA split-K tiled attention over [context ring | block keys]
-        const int scan_lim = std::min(ctx_pos, ly.caps[(size_t)ks]);
-        const int attn_splits = (scan_lim <= 64)
-            ? 1
-            : std::min(DF2_ATTN_MAX_SPLITS, std::max(4, (scan_lim + 511) / 512));
         dim3 ag((unsigned)cfg_.num_kv_heads, (unsigned)attn_splits);
-        k_df2_noncausal_attn_split_bf16<<<ag, 256, 0, stream>>>(
-            impl_->d_qn, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks], impl_->d_kn, impl_->d_v,
-            impl_->d_ao, impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
-            B, cfg_.num_q_heads, cfg_.num_kv_heads, HD, ly.caps[(size_t)ks], ctx_pos, ctx_pos,
-            cfg_.sliding_window, ly.is_sliding, attn_splits);
-        if (attn_splits > 1) {
-            dim3 cg_a((unsigned)B, (unsigned)cfg_.num_q_heads);
-            k_df2_attn_combine_bf16<<<cg_a, 128, 0, stream>>>(
-                impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
-                impl_->d_ao, cfg_.num_q_heads, attn_splits);
+        dim3 cg_a((unsigned)B, (unsigned)cfg_.num_q_heads);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& ly = impl_->layers[(size_t)l];
+            nc_linear(cublas, impl_->d_xn, ly.attn_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.attn_conv_base, impl_->d_xc,
+                                                    B, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wq, impl_->d_q, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wk, impl_->d_k, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wv, impl_->d_v, B, deq, stream);
+            k_df2_qk_norm_rope_bf16<<<qkg, HD, smem_qk, stream>>>(
+                impl_->d_q, impl_->d_k, ly.q_norm, ly.k_norm, impl_->d_qn, impl_->d_kn,
+                cfg_.num_q_heads, cfg_.num_kv_heads, HD, ctx_pos, B, dyn_ptr, nullptr,
+                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope);
+            k_df2_noncausal_attn_split_bf16<<<ag, 256, 0, stream>>>(
+                impl_->d_qn, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks], impl_->d_kn, impl_->d_v,
+                impl_->d_ao, impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                B, cfg_.num_q_heads, cfg_.num_kv_heads, HD, ly.caps[(size_t)ks], ctx_pos, ctx_pos, dyn_ptr,
+                cfg_.sliding_window, ly.is_sliding, attn_splits);
+            if (attn_splits > 1) {
+                k_df2_attn_combine_bf16<<<cg_a, 128, 0, stream>>>(
+                    impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                    impl_->d_ao, cfg_.num_q_heads, attn_splits);
+            }
+            df2_linear(cublas, impl_->d_ao, ly.wo, impl_->d_o, B, deq, stream);
+            k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
+                impl_->d_o, impl_->d_dyn, ly.attn_conv_base, impl_->d_h_f32,
+                ly.post_attn_norm, impl_->d_xn, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
+
+            nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
+                                                    B, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
+            const int64_t bi = (int64_t)B * I;
+            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, B, deq, stream);
+            const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
+                ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
+            __nv_bfloat16* next_out = (l + 1 < cfg_.num_layers) ? impl_->d_xn : impl_->d_fn;
+            k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
+                impl_->d_mlp, impl_->d_dyn, ly.mlp_conv_base, impl_->d_h_f32,
+                next_gamma, next_out, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
         }
-        // O proj + post-attn conv (side = 1) + residual + post_attention_layernorm
-        nc_linear(cublas, impl_->d_ao, ly.wo, impl_->d_o, B, deq, stream, nullptr, nullptr);
-        k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
-            impl_->d_o, impl_->d_dyn, ly.attn_conv_base, impl_->d_h_f32,
-            ly.post_attn_norm, impl_->d_xn, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
-
-        // Pre-MLP conv (side = 0)
-        nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
-        k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
-                                                B, H, Kconv, Gconv, cfg_.conv_group_size);
-        // Gate/Up + SwiGLU + Down
-        nc_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream, nullptr, nullptr);
-        nc_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream, nullptr, nullptr);
-        const int64_t bi = (int64_t)B * I;
-        k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
-        nc_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, B, deq, stream, nullptr, nullptr);
-        // Post-MLP conv (side = 1) + residual + next norm (or final norm)
-        const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
-            ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
-        __nv_bfloat16* next_out = (l + 1 < cfg_.num_layers) ? impl_->d_xn : impl_->d_fn;
-        k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
-            impl_->d_mlp, impl_->d_dyn, ly.mlp_conv_base, impl_->d_h_f32,
-            next_gamma, next_out, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
-    }
-
-    if (do_prof) cudaEventRecord(pe1, stream);
-    // Reuse target LM head on draft rows 1..D (skip anchor row 0).
-    const __nv_bfloat16* d_rows = impl_->d_fn + H;
-    if (draft_head_packed && draft_head_scale && draft_head_n == V && draft_head_k == H) {
-        nc_mxfp4_head_gemv_f32(d_rows, draft_head_packed, draft_head_scale, impl_->d_logits, D, V, H, stream);
-    } else {
-        nc_linear_f32(cublas, d_rows, output_w, impl_->d_logits, D, deq, stream, nullptr, nullptr);
-    }
-    if (do_prof) cudaEventRecord(pe2, stream);
-
-    // Top-32 per draft row + candidate selector hidden projection.
-    dim3 tkg((unsigned)D, (unsigned)DF2_TOP_BLOCKS);
-    k_df2_topk_part<<<tkg, 256, 0, stream>>>(impl_->d_logits, V, impl_->d_topk_cval, impl_->d_topk_cidx);
-    k_df2_topk_merge<<<(unsigned)D, 256, 0, stream>>>(impl_->d_topk_cval, impl_->d_topk_cidx, impl_->d_topval, impl_->d_toptok);
-    nc_linear(cublas, d_rows, impl_->sel_hidden_proj, impl_->d_hsel, D, deq, stream, nullptr, nullptr);
-    if (do_prof) cudaEventRecord(pe3, stream);
-
-    if (temp <= 0.0f) {
+        const __nv_bfloat16* d_rows = impl_->d_fn + H;
+        if (head_q4) {
+            nc_mxfp4_head_gemv_f32(d_rows, draft_head_packed, draft_head_scale, impl_->d_logits, D, V_eff, H, stream);
+        } else {
+            nc_linear_f32(cublas, d_rows, head_view, impl_->d_logits, D, deq, stream, nullptr, nullptr);
+        }
+        launch_df2_topk_part(impl_->d_logits, V_eff, D, impl_->d_topk_cval, impl_->d_topk_cidx, stream);
+        k_df2_topk_merge<<<(unsigned)D, 256, 0, stream>>>(impl_->d_topk_cval, impl_->d_topk_cidx, impl_->d_topval, impl_->d_toptok);
+        nc_linear(cublas, d_rows, impl_->sel_hidden_proj, impl_->d_hsel, D, deq, stream, nullptr, nullptr);
+    };
+    auto emit_greedy = [&](const Df2Dyn* dyn_ptr) {
         if (cb_q4_active_) {
             k_df2_select_greedy<true><<<1, 256, 0, stream>>>(
                 impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
                 nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
                 nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
-                R, D, last_token, impl_->d_out_tok);
+                R, D, last_token, dyn_ptr, nullptr, impl_->d_out_tok);
         } else {
             k_df2_select_greedy<false><<<1, 256, 0, stream>>>(
                 impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
                 impl_->pred_cb_bf, nullptr, nullptr,
                 impl_->succ_cb_bf, nullptr, nullptr,
-                R, D, last_token, impl_->d_out_tok);
+                R, D, last_token, dyn_ptr, nullptr, impl_->d_out_tok);
         }
-        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_out_tok, impl_->d_out_tok, (size_t)D * sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, stream));
-        if (do_prof) cudaEventRecord(pe4, stream);
-        DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (do_prof) {
-            float m1 = 0, m2 = 0, m3 = 0, m4 = 0;
-            cudaEventElapsedTime(&m1, pe0, pe1);
-            cudaEventElapsedTime(&m2, pe1, pe2);
-            cudaEventElapsedTime(&m3, pe2, pe3);
-            cudaEventElapsedTime(&m4, pe3, pe4);
-            cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pe2);
-            cudaEventDestroy(pe3); cudaEventDestroy(pe4);
-            static int pc = 0;
-            if (pc++ < 6 || (pc % 25) == 0) {
-                std::fprintf(stderr, "[df2 prof] call=%d ctx=%d D=%d layers=%.2fms head=%.2fms topk+hsel=%.2fms sel=%.2fms total=%.2fms\n",
-                             pc, ctx_pos, D, m1, m2, m3, m4, m1 + m2 + m3 + m4);
+    };
+
+    std::memcpy(impl_->h_emb, h_block_emb_bf16, (size_t)B * H * sizeof(uint16_t));
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)B * H * 2u, cudaMemcpyHostToDevice, stream));
+
+    bool ran_body_graph = false;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    const bool try_graph = graphs_on && !do_prof && !impl_->graph_disabled &&
+                           cudaStreamIsCapturing(stream, &cs) == cudaSuccess &&
+                           cs == cudaStreamCaptureStatusNone;
+    if (try_graph) {
+        *impl_->h_graph_dyn = Df2Dyn{ctx_pos, last_token};
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_graph_dyn, impl_->h_graph_dyn, sizeof(Df2Dyn), cudaMemcpyHostToDevice, stream));
+        Df2GraphEntry* ge = nullptr;
+        for (auto& e : impl_->graphs) {
+            if (e.mode == 0 && e.ks_or_n == ks && e.B == B && e.V_eff == V_eff && e.splits == attn_splits &&
+                e.head_ptr == head_ptr && e.head_q4 == head_q4 && e.cb_q4 == cb_q4_active_ && e.stream == stream) {
+                ge = &e;
+                break;
             }
         }
-        out_draft_ids.assign(impl_->h_out_tok, impl_->h_out_tok + D);
-        return true;
+        if (!ge && impl_->graphs.size() < 24) {
+            auto capture_one = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                fn();
+                cudaGraph_t g = nullptr;
+                cudaError_t ee = cudaStreamEndCapture(stream, &g);
+                if (ee != cudaSuccess || !g) {
+                    std::fprintf(stderr, "[df2] graph end-capture failed (mode=0): %s -> eager fallback\n",
+                                 cudaGetErrorString(ee));
+                    if (g) cudaGraphDestroy(g);
+                    cudaGetLastError();
+                    return false;
+                }
+                cudaError_t ie = cudaGraphInstantiate(&out_exec, g, 0);
+                cudaGraphDestroy(g);
+                if (ie != cudaSuccess || !out_exec) {
+                    std::fprintf(stderr, "[df2] graph instantiate failed (mode=0): %s -> eager fallback\n",
+                                 cudaGetErrorString(ie));
+                    out_exec = nullptr;
+                    cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            Df2GraphEntry cand{};
+            cand.mode = 0; cand.ks_or_n = ks; cand.B = B; cand.V_eff = V_eff; cand.splits = attn_splits;
+            cand.head_ptr = head_ptr; cand.head_q4 = head_q4; cand.cb_q4 = cb_q4_active_; cand.stream = stream;
+            if (capture_one([&]() { emit_fwd(impl_->d_graph_dyn); }, cand.exec_fwd) &&
+                capture_one([&]() { emit_greedy(impl_->d_graph_dyn); }, cand.exec_greedy)) {
+                static int cap_log0 = 0;
+                if (cap_log0++ < 2) {
+                    std::fprintf(stderr, "[df2] graph captured (mode=0 ks=%d B=%d V=%d splits=%d)\n",
+                                 ks, B, V_eff, attn_splits);
+                }
+                impl_->graphs.push_back(cand);
+                ge = &impl_->graphs.back();
+            } else {
+                if (cand.exec_fwd) cudaGraphExecDestroy(cand.exec_fwd);
+                if (cand.exec_greedy) cudaGraphExecDestroy(cand.exec_greedy);
+                impl_->graph_disabled = true;
+            }
+        }
+        if (ge && ge->exec_fwd && ge->exec_greedy) {
+            DF2_CUDA_CHECK(cudaGraphLaunch(ge->exec_fwd, stream));
+            ran_body_graph = true;
+            if (temp <= 0.0f) {
+                DF2_CUDA_CHECK(cudaGraphLaunch(ge->exec_greedy, stream));
+                DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_out_tok, impl_->d_out_tok, (size_t)D * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream));
+                DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+                out_draft_ids.assign(impl_->h_out_tok, impl_->h_out_tok + D);
+                return true;
+            }
+        }
+    }
+
+    // Eager path (profiling or graph fallback)
+    if (!ran_body_graph) {
+        cudaEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr, pe4 = nullptr;
+        if (do_prof) {
+            cudaEventCreate(&pe0); cudaEventCreate(&pe1); cudaEventCreate(&pe2);
+            cudaEventCreate(&pe3); cudaEventCreate(&pe4);
+            cudaEventRecord(pe0, stream);
+        }
+        const int64_t bh = (int64_t)B * H;
+        k_df2_bf16_to_f32<<<(unsigned)((bh + 255) / 256), 256, 0, stream>>>(impl_->d_emb, impl_->d_h_f32, bh);
+        nc_rmsnorm_bf16(impl_->d_emb, impl_->layers[0].input_norm, impl_->d_xn, B, H, cfg_.rms_norm_eps, stream);
+        dim3 cg((unsigned)((H + 255) / 256), (unsigned)B);
+        dim3 qkg((unsigned)B, (unsigned)(cfg_.num_q_heads + cfg_.num_kv_heads));
+        dim3 ag((unsigned)cfg_.num_kv_heads, (unsigned)attn_splits);
+        dim3 cg_a((unsigned)B, (unsigned)cfg_.num_q_heads);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& ly = impl_->layers[(size_t)l];
+            nc_linear(cublas, impl_->d_xn, ly.attn_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.attn_conv_base, impl_->d_xc,
+                                                    B, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wq, impl_->d_q, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wk, impl_->d_k, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wv, impl_->d_v, B, deq, stream);
+            k_df2_qk_norm_rope_bf16<<<qkg, HD, smem_qk, stream>>>(
+                impl_->d_q, impl_->d_k, ly.q_norm, ly.k_norm, impl_->d_qn, impl_->d_kn,
+                cfg_.num_q_heads, cfg_.num_kv_heads, HD, ctx_pos, B, nullptr, nullptr,
+                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope);
+            k_df2_noncausal_attn_split_bf16<<<ag, 256, 0, stream>>>(
+                impl_->d_qn, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks], impl_->d_kn, impl_->d_v,
+                impl_->d_ao, impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                B, cfg_.num_q_heads, cfg_.num_kv_heads, HD, ly.caps[(size_t)ks], ctx_pos, ctx_pos, nullptr,
+                cfg_.sliding_window, ly.is_sliding, attn_splits);
+            if (attn_splits > 1) {
+                k_df2_attn_combine_bf16<<<cg_a, 128, 0, stream>>>(
+                    impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                    impl_->d_ao, cfg_.num_q_heads, attn_splits);
+            }
+            df2_linear(cublas, impl_->d_ao, ly.wo, impl_->d_o, B, deq, stream);
+            k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
+                impl_->d_o, impl_->d_dyn, ly.attn_conv_base, impl_->d_h_f32,
+                ly.post_attn_norm, impl_->d_xn, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
+
+            nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
+                                                    B, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
+            const int64_t bi = (int64_t)B * I;
+            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, B, deq, stream);
+            const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
+                ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
+            __nv_bfloat16* next_out = (l + 1 < cfg_.num_layers) ? impl_->d_xn : impl_->d_fn;
+            k_df2_conv_res_rmsnorm_bf16<<<B, 256, 0, stream>>>(
+                impl_->d_mlp, impl_->d_dyn, ly.mlp_conv_base, impl_->d_h_f32,
+                next_gamma, next_out, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
+        }
+        if (do_prof) cudaEventRecord(pe1, stream);
+        const __nv_bfloat16* d_rows = impl_->d_fn + H;
+        if (head_q4) {
+            nc_mxfp4_head_gemv_f32(d_rows, draft_head_packed, draft_head_scale, impl_->d_logits, D, V_eff, H, stream);
+        } else {
+            nc_linear_f32(cublas, d_rows, head_view, impl_->d_logits, D, deq, stream, nullptr, nullptr);
+        }
+        if (do_prof) cudaEventRecord(pe2, stream);
+        launch_df2_topk_part(impl_->d_logits, V_eff, D, impl_->d_topk_cval, impl_->d_topk_cidx, stream);
+        k_df2_topk_merge<<<(unsigned)D, 256, 0, stream>>>(impl_->d_topk_cval, impl_->d_topk_cidx, impl_->d_topval, impl_->d_toptok);
+        nc_linear(cublas, d_rows, impl_->sel_hidden_proj, impl_->d_hsel, D, deq, stream, nullptr, nullptr);
+        if (do_prof) cudaEventRecord(pe3, stream);
+
+        if (temp <= 0.0f) {
+            emit_greedy(nullptr);
+            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_out_tok, impl_->d_out_tok, (size_t)D * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+            if (do_prof) cudaEventRecord(pe4, stream);
+            DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (do_prof) {
+                float m1 = 0, m2 = 0, m3 = 0, m4 = 0;
+                cudaEventElapsedTime(&m1, pe0, pe1);
+                cudaEventElapsedTime(&m2, pe1, pe2);
+                cudaEventElapsedTime(&m3, pe2, pe3);
+                cudaEventElapsedTime(&m4, pe3, pe4);
+                cudaEventDestroy(pe0); cudaEventDestroy(pe1); cudaEventDestroy(pe2);
+                cudaEventDestroy(pe3); cudaEventDestroy(pe4);
+                static int pc = 0;
+                if (pc++ < 6 || (pc % 25) == 0) {
+                    std::fprintf(stderr, "[df2 prof] call=%d ctx=%d D=%d V=%d layers=%.2fms head=%.2fms topk+hsel=%.2fms sel=%.2fms total=%.2fms\n",
+                                 pc, ctx_pos, D, V_eff, m1, m2, m3, m4, m1 + m2 + m3 + m4);
+                }
+            }
+            out_draft_ids.assign(impl_->h_out_tok, impl_->h_out_tok + D);
+            return true;
+        }
     }
 
     // Stochastic Leviathan mode: compute exact bilinear scores per step and sample normalized NcProbDist on host.
@@ -2150,6 +2561,317 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
     return true;
 }
 
+bool NcDflash2Drafter::draft_batch(cublasHandle_t cublas,
+                                   cudaStream_t stream,
+                                   __nv_bfloat16* shared_deq,
+                                   size_t shared_deq_elems,
+                                   uint8_t* act_q8,
+                                   const NcLinearWeight& output_w,
+                                   const uint8_t* draft_head_packed,
+                                   const uint8_t* draft_head_scale,
+                                   int draft_head_n,
+                                   int draft_head_k,
+                                   const std::vector<int>& slot_ids,
+                                   const std::vector<int>& last_tokens,
+                                   const uint16_t* h_block_embs_bf16,
+                                   int depth,
+                                   const std::vector<float>& temps,
+                                   const std::vector<float>& top_ps,
+                                   const std::vector<float>& min_ps,
+                                   const std::vector<int>& top_ks,
+                                   const std::vector<std::mt19937_64*>& rngs,
+                                   std::vector<std::vector<int>>& out_draft_ids,
+                                   std::vector<std::vector<NcProbDist>>& out_draft_dists,
+                                   std::string& err) {
+    const int N = (int)slot_ids.size();
+    out_draft_ids.assign((size_t)std::max(0, N), {});
+    out_draft_dists.assign((size_t)std::max(0, N), {});
+    if (!loaded_ || N <= 0 || depth <= 0) return true;
+    depth = std::min(depth, cfg_.block_size - 1);
+    const int B = 1 + depth;
+    const int NB = N * B;
+    const int ND = N * depth;
+    const int H = cfg_.hidden_size;
+
+    // Fallback to sequential draft() when N==1 or exceeding scratch capacity (B_alloc=16, D_alloc=15).
+    auto fallback_seq = [&]() -> bool {
+        std::mt19937_64 dummy_rng(0);
+        for (int i = 0; i < N; ++i) {
+            std::mt19937_64& rng = (i < (int)rngs.size() && rngs[(size_t)i]) ? *rngs[(size_t)i] : dummy_rng;
+            if (!draft(cublas, stream, shared_deq, shared_deq_elems, act_q8,
+                       output_w, draft_head_packed, draft_head_scale, draft_head_n, draft_head_k,
+                       h_block_embs_bf16 + (size_t)i * B * H, last_tokens[(size_t)i], depth,
+                       temps[(size_t)i], top_ps[(size_t)i], min_ps[(size_t)i], top_ks[(size_t)i],
+                       rng, out_draft_ids[(size_t)i], out_draft_dists[(size_t)i], err, slot_ids[(size_t)i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (N == 1 || N > DF2_MAX_BATCH_N || NB > cfg_.block_size || ND > (cfg_.block_size - 1)) {
+        return fallback_seq();
+    }
+
+    int max_scan = 0;
+    bool all_greedy = true;
+    Df2BatchMeta meta{};
+    for (int i = 0; i < N; ++i) {
+        const int ks = impl_->find_kv_slot(slot_ids[(size_t)i]);
+        if (ks < 0 || impl_->owner_pos[(size_t)ks] < 0) return fallback_seq();
+        impl_->owner_lru[(size_t)ks] = ++impl_->lru_clock;
+        meta.ks[i] = ks;
+        meta.ctx_pos[i] = impl_->owner_pos[(size_t)ks];
+        meta.anchor[i] = last_tokens[(size_t)i];
+        if (temps[(size_t)i] > 0.0f) all_greedy = false;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            max_scan = std::max(max_scan, std::min(meta.ctx_pos[i], impl_->layers[(size_t)l].caps[(size_t)ks]));
+        }
+    }
+
+    const int I = cfg_.intermediate_size;
+    const int Q = cfg_.num_q_heads * cfg_.head_dim;
+    const int HD = cfg_.head_dim;
+    const int Kconv = cfg_.conv_kernel_size;
+    const int Gconv = H / cfg_.conv_group_size;
+    const int R = cfg_.selector_rank;
+    const int V = cfg_.vocab_size;
+    const int V_eff = (shortlist_k_ > 0 && shortlist_k_ < V) ? shortlist_k_ : V;
+    const bool head_q4 = (draft_head_packed && draft_head_scale && draft_head_n >= V_eff && draft_head_k == H);
+    const void* head_ptr = head_q4
+        ? (const void*)draft_head_packed
+        : (const void*)(output_w.is_fp8 ? (const void*)output_w.fp8 : (const void*)output_w.bf16);
+    NcLinearWeight head_view = output_w;
+    head_view.N = V_eff;
+    const int attn_splits = df2_attn_splits_bucket(max_scan);
+    const size_t smem_qk = (8 + (size_t)HD) * sizeof(float);
+
+    DF2_CUDA_CHECK(cudaSetDevice(impl_->dev_id));
+    const size_t deq_need = std::max({(size_t)I * (size_t)H, (size_t)Q * (size_t)H, (size_t)H * (size_t)H});
+    __nv_bfloat16* deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
+    if (!deq) return false;
+
+    std::memcpy(impl_->h_emb, h_block_embs_bf16, (size_t)NB * H * sizeof(uint16_t));
+    *impl_->h_bmeta = meta;
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)NB * H * 2u, cudaMemcpyHostToDevice, stream));
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_bmeta, impl_->h_bmeta, sizeof(Df2BatchMeta), cudaMemcpyHostToDevice, stream));
+
+    auto emit_batch_fwd = [&]() {
+        const int64_t bh = (int64_t)NB * H;
+        k_df2_bf16_to_f32<<<(unsigned)((bh + 255) / 256), 256, 0, stream>>>(impl_->d_emb, impl_->d_h_f32, bh);
+        nc_rmsnorm_bf16(impl_->d_emb, impl_->layers[0].input_norm, impl_->d_xn, NB, H, cfg_.rms_norm_eps, stream);
+        dim3 cg((unsigned)((H + 255) / 256), (unsigned)NB);
+        dim3 qkg((unsigned)NB, (unsigned)(cfg_.num_q_heads + cfg_.num_kv_heads));
+        dim3 ag((unsigned)cfg_.num_kv_heads, (unsigned)attn_splits, (unsigned)N);
+        dim3 cg_a((unsigned)NB, (unsigned)cfg_.num_q_heads);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& ly = impl_->layers[(size_t)l];
+            nc_linear(cublas, impl_->d_xn, ly.attn_conv_kp, impl_->d_dyn, NB, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.attn_conv_base, impl_->d_xc,
+                                                    NB, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wq, impl_->d_q, NB, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wk, impl_->d_k, NB, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wv, impl_->d_v, NB, deq, stream);
+            k_df2_qk_norm_rope_bf16<<<qkg, HD, smem_qk, stream>>>(
+                impl_->d_q, impl_->d_k, ly.q_norm, ly.k_norm, impl_->d_qn, impl_->d_kn,
+                cfg_.num_q_heads, cfg_.num_kv_heads, HD, 0, B, nullptr, impl_->d_bmeta,
+                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope);
+            k_df2_noncausal_attn_split_batched_bf16<<<ag, 256, 0, stream>>>(
+                impl_->d_qn, ly.d_k_rings, ly.d_v_rings, ly.d_tags, ly.d_caps, impl_->d_kn, impl_->d_v,
+                impl_->d_ao, impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                impl_->d_bmeta, B, cfg_.num_q_heads, cfg_.num_kv_heads, HD,
+                cfg_.sliding_window, ly.is_sliding, attn_splits);
+            if (attn_splits > 1) {
+                k_df2_attn_combine_bf16<<<cg_a, 128, 0, stream>>>(
+                    impl_->d_attn_part_m, impl_->d_attn_part_l, impl_->d_attn_part_o,
+                    impl_->d_ao, cfg_.num_q_heads, attn_splits);
+            }
+            df2_linear(cublas, impl_->d_ao, ly.wo, impl_->d_o, NB, deq, stream);
+            k_df2_conv_res_rmsnorm_bf16<<<NB, 256, 0, stream>>>(
+                impl_->d_o, impl_->d_dyn, ly.attn_conv_base, impl_->d_h_f32,
+                ly.post_attn_norm, impl_->d_xn, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
+
+            nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, NB, deq, stream, nullptr, nullptr);
+            k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
+                                                    NB, B, H, Kconv, Gconv, cfg_.conv_group_size);
+            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, NB, deq, stream);
+            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, NB, deq, stream);
+            const int64_t bi = (int64_t)NB * I;
+            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, NB, deq, stream);
+            const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
+                ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
+            __nv_bfloat16* next_out = (l + 1 < cfg_.num_layers) ? impl_->d_xn : impl_->d_fn;
+            k_df2_conv_res_rmsnorm_bf16<<<NB, 256, 0, stream>>>(
+                impl_->d_mlp, impl_->d_dyn, ly.mlp_conv_base, impl_->d_h_f32,
+                next_gamma, next_out, B, H, Kconv, Gconv, cfg_.conv_group_size, cfg_.rms_norm_eps);
+        }
+        k_df2_compact_draft_rows<<<(unsigned)ND, 256, 0, stream>>>(impl_->d_fn, impl_->d_fn_draft, depth, H);
+        if (head_q4) {
+            nc_mxfp4_head_gemv_f32(impl_->d_fn_draft, draft_head_packed, draft_head_scale, impl_->d_logits, ND, V_eff, H, stream);
+        } else {
+            nc_linear_f32(cublas, impl_->d_fn_draft, head_view, impl_->d_logits, ND, deq, stream, nullptr, nullptr);
+        }
+        launch_df2_topk_part(impl_->d_logits, V_eff, ND, impl_->d_topk_cval, impl_->d_topk_cidx, stream);
+        k_df2_topk_merge<<<(unsigned)ND, 256, 0, stream>>>(impl_->d_topk_cval, impl_->d_topk_cidx, impl_->d_topval, impl_->d_toptok);
+        nc_linear(cublas, impl_->d_fn_draft, impl_->sel_hidden_proj, impl_->d_hsel, ND, deq, stream, nullptr, nullptr);
+    };
+    auto emit_batch_greedy = [&]() {
+        if (cb_q4_active_) {
+            k_df2_select_greedy<true><<<(unsigned)N, 256, 0, stream>>>(
+                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+                nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+                R, depth, 0, nullptr, impl_->d_bmeta, impl_->d_out_tok);
+        } else {
+            k_df2_select_greedy<false><<<(unsigned)N, 256, 0, stream>>>(
+                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                impl_->pred_cb_bf, nullptr, nullptr,
+                impl_->succ_cb_bf, nullptr, nullptr,
+                R, depth, 0, nullptr, impl_->d_bmeta, impl_->d_out_tok);
+        }
+    };
+
+    static const bool graphs_on = []() {
+        const char* e = std::getenv("STRATA_NC_DF2_GRAPHS");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    bool launched_fwd = false;
+    bool launched_greedy = false;
+    if (graphs_on && !impl_->graph_disabled &&
+        cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+        Df2GraphEntry* ge = nullptr;
+        for (auto& e : impl_->graphs) {
+            if (e.mode == 1 && e.ks_or_n == N && e.B == B && e.V_eff == V_eff && e.splits == attn_splits &&
+                e.head_ptr == head_ptr && e.head_q4 == head_q4 && e.cb_q4 == cb_q4_active_ && e.stream == stream) {
+                ge = &e;
+                break;
+            }
+        }
+        if (!ge && impl_->graphs.size() < 24) {
+            auto capture_one = [&](auto&& fn, cudaGraphExec_t& out_exec) -> bool {
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    cudaGetLastError();
+                    return false;
+                }
+                fn();
+                cudaGraph_t g = nullptr;
+                cudaError_t ee = cudaStreamEndCapture(stream, &g);
+                if (ee != cudaSuccess || !g) {
+                    std::fprintf(stderr, "[df2] graph end-capture failed (mode=1): %s -> eager fallback\n",
+                                 cudaGetErrorString(ee));
+                    if (g) cudaGraphDestroy(g);
+                    cudaGetLastError();
+                    return false;
+                }
+                cudaError_t ie = cudaGraphInstantiate(&out_exec, g, 0);
+                cudaGraphDestroy(g);
+                if (ie != cudaSuccess || !out_exec) {
+                    std::fprintf(stderr, "[df2] graph instantiate failed (mode=1): %s -> eager fallback\n",
+                                 cudaGetErrorString(ie));
+                    out_exec = nullptr;
+                    cudaGetLastError();
+                    return false;
+                }
+                return true;
+            };
+            Df2GraphEntry cand{};
+            cand.mode = 1; cand.ks_or_n = N; cand.B = B; cand.V_eff = V_eff; cand.splits = attn_splits;
+            cand.head_ptr = head_ptr; cand.head_q4 = head_q4; cand.cb_q4 = cb_q4_active_; cand.stream = stream;
+            if (capture_one(emit_batch_fwd, cand.exec_fwd) && capture_one(emit_batch_greedy, cand.exec_greedy)) {
+                static int cap_log1 = 0;
+                if (cap_log1++ < 2) {
+                    std::fprintf(stderr, "[df2] graph captured (mode=1 N=%d B=%d V=%d splits=%d)\n",
+                                 N, B, V_eff, attn_splits);
+                }
+                impl_->graphs.push_back(cand);
+                ge = &impl_->graphs.back();
+            } else {
+                if (cand.exec_fwd) cudaGraphExecDestroy(cand.exec_fwd);
+                if (cand.exec_greedy) cudaGraphExecDestroy(cand.exec_greedy);
+                impl_->graph_disabled = true;
+            }
+        }
+        if (ge && ge->exec_fwd && ge->exec_greedy) {
+            DF2_CUDA_CHECK(cudaGraphLaunch(ge->exec_fwd, stream));
+            launched_fwd = true;
+            if (all_greedy) {
+                DF2_CUDA_CHECK(cudaGraphLaunch(ge->exec_greedy, stream));
+                launched_greedy = true;
+            }
+        }
+    }
+    if (!launched_fwd) emit_batch_fwd();
+
+    if (all_greedy) {
+        if (!launched_greedy) emit_batch_greedy();
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_out_tok, impl_->d_out_tok, (size_t)ND * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+        DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < N; ++i) {
+            out_draft_ids[(size_t)i].assign(impl_->h_out_tok + i * depth, impl_->h_out_tok + (i + 1) * depth);
+        }
+        return true;
+    }
+
+    // Mixed / stochastic Leviathan batched walk: D tiny syncs total (vs N * D sequentially).
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_toptok, impl_->d_toptok, (size_t)ND * DF2_TOPK * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+    DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<int> prev(N);
+    for (int i = 0; i < N; ++i) {
+        prev[(size_t)i] = last_tokens[(size_t)i];
+        out_draft_ids[(size_t)i].reserve((size_t)depth);
+        out_draft_dists[(size_t)i].reserve((size_t)depth);
+    }
+    std::mt19937_64 dummy_rng(0);
+    for (int step_i = 0; step_i < depth; ++step_i) {
+        for (int i = 0; i < N; ++i) impl_->h_prev_toks[i] = prev[(size_t)i];
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_prev_toks, impl_->h_prev_toks, (size_t)N * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream));
+        if (cb_q4_active_) {
+            k_df2_select_step_batched<true><<<(unsigned)N, 256, 0, stream>>>(
+                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+                nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+                R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
+        } else {
+            k_df2_select_step_batched<false><<<(unsigned)N, 256, 0, stream>>>(
+                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                impl_->pred_cb_bf, nullptr, nullptr,
+                impl_->succ_cb_bf, nullptr, nullptr,
+                R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
+        }
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores_b, impl_->d_sel_scores_b,
+                                       (size_t)N * DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int i = 0; i < N; ++i) {
+            const int row_idx = i * depth + step_i;
+            const int32_t* ids_p = impl_->h_toptok + row_idx * DF2_TOPK;
+            const float* sc_p = impl_->h_sel_scores_b + i * DF2_TOPK;
+            if (temps[(size_t)i] <= 0.0f) {
+                int bj = 0;
+                float bv = sc_p[0];
+                for (int j = 1; j < DF2_TOPK; ++j) {
+                    if (sc_p[j] > bv) { bv = sc_p[j]; bj = j; }
+                }
+                int pred = ids_p[bj];
+                out_draft_ids[(size_t)i].push_back(pred);
+                prev[(size_t)i] = pred;
+            } else {
+                NcProbDist qd = df2_build_cand_dist(ids_p, sc_p, DF2_TOPK,
+                                                    temps[(size_t)i], top_ps[(size_t)i], min_ps[(size_t)i], top_ks[(size_t)i]);
+                std::mt19937_64& rng = (i < (int)rngs.size() && rngs[(size_t)i]) ? *rngs[(size_t)i] : dummy_rng;
+                int pred = nc_sample_from_dist(qd, rng);
+                out_draft_ids[(size_t)i].push_back(pred);
+                out_draft_dists[(size_t)i].push_back(std::move(qd));
+                prev[(size_t)i] = pred;
+            }
+        }
+    }
+    return true;
+}
+
 bool NcDflash2Drafter::self_test_cpu(std::string& err) {
     // 1. Validate FP8 and MXFP4 host encoders round-trip accurately.
     std::vector<uint16_t> bf(64, 0);
@@ -2177,9 +2899,20 @@ bool NcDflash2Drafter::self_test_cpu(std::string& err) {
         err = "DF2 CPU self-test: candidate probability distribution failed normalization";
         return false;
     }
-    // 3. Validate tap mode parsing default.
+    // 3. Validate tap mode parsing, split bucketing, and shortlist clamping.
     if (nc_df2_tap_mode_name(NcDf2TapMode::READOUT)[0] != 'r') {
         err = "DF2 CPU self-test: tap mode name mismatch";
+        return false;
+    }
+    if (df2_attn_splits_bucket(32) != 1 || df2_attn_splits_bucket(512) != 4 ||
+        df2_attn_splits_bucket(4096) != 8 || df2_attn_splits_bucket(32768) != 16) {
+        err = "DF2 CPU self-test: attn split bucketing mismatch";
+        return false;
+    }
+    if (df2_resolve_shortlist_k(262144, 0) != 262144 ||
+        df2_resolve_shortlist_k(262144, 65536) != 65536 ||
+        df2_resolve_shortlist_k(262144, 500) != 1024) {
+        err = "DF2 CPU self-test: shortlist clamping mismatch";
         return false;
     }
     return true;
