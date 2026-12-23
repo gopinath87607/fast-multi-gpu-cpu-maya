@@ -447,3 +447,8 @@ option(MAYA_BUILD_NEMOCHONK "Build strata-nemochonk (Mistral 5 NemoChonk engine)
 if(MAYA_BUILD_NEMOCHONK AND MAYA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/nemochonk/CMakeLists.txt")
   add_subdirectory(src/nemochonk)
 endif()
+
+option(MAYA_BUILD_GLIMMER "Build strata-glimmer (Meta Muse-Glimmer 1.5 30B engine)" OFF)
+if(MAYA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/glimmer/CMakeLists.txt")
+  add_subdirectory(src/glimmer)
+endif()
