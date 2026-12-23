@@ -348,3 +348,10 @@ comes from its 128-row tail chunk + cheaper CPU share where eligible.
   buffer/stream state and was not resolved within this pass.  Prototype removed; server/config locked
   back to `c1aa1b19e` (`DS4_PREFILL_CPU_CHEAP=1`, `DS4_PREFILL_CPU_SORT=1`, `DS4_YOCO_CUT_ROWS=1`,
   `DS4_YOCO_MIN=1`).
+
+- **`MAYA_DS4_SETTLE_MS=300` cache-settle experiment (rejected):** after each chunked prompt the
+  session moved 72–93 experts into VRAM in ~300 ms (204–221 rounds), but 128-token decode was
+  15.77 / 17.72 tok/s (hit 67.3 / 68.9%) vs SETTLE_MS=0 baseline 18.88 / 18.39 tok/s, and the
+  1024-token prompt took 6.32 s prefill / 12.95 tok/s decode.  The 300 ms settle cost and cache churn
+  outweighed any hit-rate gain; `VmSwap` also reached 125 MB during the run.  Reverted to
+  `MAYA_DS4_SETTLE_MS=0`; server left stopped for manual restart.
