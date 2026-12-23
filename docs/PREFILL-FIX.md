@@ -298,3 +298,33 @@ Clean-config validation after reverting `DS4_PREFILL_CPU_MAX_T` (chunk 8,384, de
   tested prompt under the same load: 516 5.94→6.54 s, 1028 8.47→9.38 s, 1540 9.18→10.64 s,
   2052 10.00→11.10 s, 3004 12.33→12.81 s (some runs also had higher disk reads).  128-token decode
   was 19.05 tok/s, not enough to offset the prefill loss.  Keep the default 28-thread `cores` lane.
+
+
+### Exact cheapest-row CPU expert selection (Dec 23, 2026)
+
+`DS4_PREFILL_CPU_CHEAP=1` (kept): on non-flow EXL3 `S.skips` chunks (all short/cut prompts and
+their tail chunks), rank the layer's picked host experts by the CPU lane's estimated cost
+(a call + rows), take the cheapest set while the lane's time stays under the remaining stream time,
+move those experts to the end of `host_list` / virtual slots, re-sort the chunk and run the existing
+contiguous CPU-lane + combine path.  This replaces the index/profile-ordered suffix with the actual
+lowest-row experts and offloads more expert weight bytes for the same CPU time budget.
+
+Measured (same H-seed repo-code prompts; CPU stats showed e.g. 1028 tok: 5,483 CPU experts and
+21.5K CPU rows vs profile-sort's 4,692 experts / 58.6K rows):
+
+| Prompt tokens | Profile-sort hybrid | Cheapest-row CPU | Gain |
+|---:|---:|---:|---:|
+| 132 | 3.28 s | **2.07 s** | **−37%** |
+| 260 | 5.02 s | **3.53 s** | **−30%** |
+| 516 | 5.94 s | **4.63 s** | **−22%** |
+| 1028 | 8.47 s | **6.24 s** | **−26%** |
+| 1540 | 9.18 s | **7.44 s** | **−19%** |
+| 2052 | 10.00 s | **7.37 s** | **−26%** |
+| 3004 | 12.33 s | **9.17 s** | **−26%** |
+| 10K cold / warm | 21.77 / 19.58 s | **20.23 / 19.17 s** | −7% / −2% |
+| 100K cold / warm | 75.45 / 74.20 s | **75.74 / 73.22 s** (1,365 tok/s warm) | ~same / −1.3% |
+
+Reference-answer checks on 1024 and 3K code prompts stayed semantically correct/coherent; routing
+and picks are unchanged, only the CPU-selected expert subset/order moves floating-point sums as in
+the existing CPU-share path.  Long-prompt prefix chunks >4096 tokens remain GPU-only; the 10K gain
+comes from its 128-row tail chunk + cheaper CPU share where eligible.

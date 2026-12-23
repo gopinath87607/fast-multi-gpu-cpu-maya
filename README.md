@@ -235,12 +235,15 @@ tools/ds4/start-ds4-1m-fast.sh
   21.87 s cold (vs 22.06 / 24.69 s), 100K 74.60 s = **1,340.2 tok/s** (vs 80.78 s / 1,237.5).
 - **Short prompts:** `DS4_CHUNK_MIN=64` routes 64–511 token prompts through the chunked CPU+GPU
   path instead of windows; 132-token code prompts improved **4.18–4.74 s → ~3.3–3.5 s**.
-  `DS4_PREFILL_CPU_SORT=1` orders the CPU-share host list by the read-only profile so the suffix takes
-  cheapest experts (1028 tok 13.50→12.55 s).  `DS4_YOCO_MIN=1` + `DS4_YOCO_CUT_ROWS=1` enables an
-  intra-chunk YOCO cut only below the old 1152-token skip cliff: **516 tok 8.63→6.56 s,
-  1028 tok 12.55→8.71 s** (26–31% faster); >=1152-token prompts keep the faster split-chunk pipeline.
-  `DS4_PREFILL_CPU_MAX_T=8192` was tested and rejected (10K warm 19.63 → 23.82 s: four GPUs contend
-  for the single CPU lane); default 4096 stays.
+  `DS4_PREFILL_CPU_SORT=1` orders the CPU-share host list by the read-only profile, and
+  `DS4_PREFILL_CPU_CHEAP=1` selects the actual lowest-row experts per layer (re-sorting the chunk so
+  the GPU still streams one contiguous prefix): **132 tok 3.28→2.07 s, 516 tok 5.94→4.63 s,
+  1028 tok 8.47→6.24 s, 1540 tok 9.18→7.44 s, 2052 tok 10.00→7.37 s, 3004 tok 12.33→9.17 s**
+  (~19–37% faster); 10K warm 19.17 s, 100K warm 73.22 s / 1,365 tok/s.
+  `DS4_YOCO_MIN=1` + `DS4_YOCO_CUT_ROWS=1` enables an intra-chunk YOCO cut below the old 1152-token
+  skip cliff; >=1152-token prompts keep the split-chunk pipeline.  `DS4_PREFILL_CPU_MAX_T=8192` was
+  tested and rejected (10K warm 19.63 → 23.82 s: four GPUs contend for the single CPU lane); default
+  4096 stays.
 - **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**
   - Cold **62,055-token** prompt: **55.2 s = 1,124.6 tok/s** prefill, 8.34 GB disk read; **21.22 tok/s**
     decode at 62K context.

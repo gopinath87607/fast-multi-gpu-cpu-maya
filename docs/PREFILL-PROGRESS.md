@@ -63,3 +63,18 @@ hybrid gains were reproduced across both runs, and the long-prompt paths are ide
 | 3004 | **12.33 s** |
 
 `MAYA_DS4_CPU_LANE=smt` was tested and rejected: it was 4–16% slower on prefill across these prompts.
+
+
+## Cheapest-row CPU selection (`DS4_PREFILL_CPU_CHEAP=1`, H-seed prompts)
+
+| Prompt tokens | Profile-sort hybrid | + cheapest-row CPU | Gain |
+|---:|---:|---:|---:|
+| 132 | 3.28 s | **2.07 s** | −37% |
+| 260 | 5.02 s | **3.53 s** | −30% |
+| 516 | 5.94 s | **4.63 s** | −22% |
+| 1028 | 8.47 s | **6.24 s** | −26% |
+| 1540 | 9.18 s | **7.44 s** | −19% |
+| 2052 | 10.00 s | **7.37 s** | −26% |
+| 3004 | 12.33 s | **9.17 s** | −26% |
+| 10K cold/warm | 21.77 / 19.58 s | **20.23 / 19.17 s** | −7% / −2% |
+| 100K cold/warm | 75.45 / 74.20 s | **75.74 / 73.22 s** | ~same / −1.3% |
