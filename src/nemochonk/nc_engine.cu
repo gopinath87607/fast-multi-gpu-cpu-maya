@@ -5277,12 +5277,21 @@ struct NcEngine::Impl {
 
         MoeDispatchPlan plan;
         const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
-        if (has_sc) {
+        // Prefill / suffix-verify KV catch-up passes out_h=nullptr: only the MTP DSA KV cache is
+        // needed, so skip the MTP router/MoE/shared FFN + residual/norm work entirely (saves ~6.8 GiB
+        // cold-expert streaming per prefill chunk and all MTP FFN compute).
+        const bool kv_only = (out_h == nullptr);
+        if (has_sc && !kv_only) {
             nc_rmsnorm_bf16(gl.d_mtp_res, m.moe.shortcut_pre_norm, gl.d_shortcut, T, H, cfg.norm_eps, gl.stream);
             queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
         }
 
         run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, gl.d_mixer_out, mpos, T, nullptr, d_bt);
+        if (kv_only) {
+            mpos += T;
+            m.pos = mpos;
+            return;
+        }
         // MTP shortcut MoE queues its router before the DSA mixer, so ev_router can complete
         // while DSA kernels are still pending. Record ev_mixer_done here so finish_moe_routed's
         // copy_stream expert staging (which aliases the mixer phase arena) waits for DSA to finish.
