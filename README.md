@@ -234,7 +234,11 @@ tools/ds4/start-ds4-1m-fast.sh
   14.14 s (vs 16.86 s), 3K 13.68 s warm / 14.34 s cold (vs 15.47 / 17.41 s), 10K 19.63 s warm /
   21.87 s cold (vs 22.06 / 24.69 s), 100K 74.60 s = **1,340.2 tok/s** (vs 80.78 s / 1,237.5).
 - **Short prompts:** `DS4_CHUNK_MIN=64` routes 64–511 token prompts through the chunked CPU+GPU
-  path instead of windows; 132-token code prompts improved **4.18–4.74 s → 3.27–3.53 s** (~25–30%).
+  path instead of windows; 132-token code prompts improved **4.18–4.74 s → ~3.3–3.5 s**.
+  `DS4_PREFILL_CPU_SORT=1` orders the CPU-share host list by the read-only profile so the suffix takes
+  cheapest experts (1028 tok 13.50→12.55 s).  `DS4_YOCO_MIN=1` + `DS4_YOCO_CUT_ROWS=1` enables an
+  intra-chunk YOCO cut only below the old 1152-token skip cliff: **516 tok 8.63→6.56 s,
+  1028 tok 12.55→8.71 s** (26–31% faster); >=1152-token prompts keep the faster split-chunk pipeline.
   `DS4_PREFILL_CPU_MAX_T=8192` was tested and rejected (10K warm 19.63 → 23.82 s: four GPUs contend
   for the single CPU lane); default 4096 stays.
 - **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**

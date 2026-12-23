@@ -99,7 +99,10 @@
     "DS4_RECENT_FIT": "2",
     "MAYA_DS4_RESTORE_TAIL": "0",
     "DS4_ENGRAM_PREFETCH": "1",
-    "DS4_CHUNK_MIN": "64"
+    "DS4_CHUNK_MIN": "64",
+    "DS4_PREFILL_CPU_SORT": "1",
+    "DS4_YOCO_CUT_ROWS": "1",
+    "DS4_YOCO_MIN": "1"
   },
   "sampling": {
     "temperature": 1.0,
@@ -185,7 +188,10 @@
         "DS4_RECENT_FIT": "2",
         "MAYA_DS4_RESTORE_TAIL": "0",
         "DS4_ENGRAM_PREFETCH": "1",
-        "DS4_CHUNK_MIN": "64"
+        "DS4_CHUNK_MIN": "64",
+        "DS4_PREFILL_CPU_SORT": "1",
+        "DS4_YOCO_CUT_ROWS": "1",
+        "DS4_YOCO_MIN": "1"
       },
       "images": true,
       "reserve_mib": 450,

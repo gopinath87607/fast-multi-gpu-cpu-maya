@@ -18,8 +18,8 @@ seconds
     |        ○ 1028 hybrid 9.23   <-- skip+intra-chunk cut win
   9 |     ● 516 sort 8.63
     |     ○ 516 hybrid 6.67       <-- ~23% faster
-  6 |   ● 451 sort 6.49 / ○ hybrid 6.18
-  3 | ● 132 sort 3.38
+  6 |   ● 451 sort 6.49 / ○ hybrid 5.57–6.18
+  3 | ● 132 sort 3.38 / ○ hybrid 3.28
     +------------------------------------------------------------> prompt tokens (log)
       128  256  512  1K   1.5K 2K   3K       10K             100K
 ```
@@ -32,7 +32,7 @@ seconds
 | `47c584712` EXL3 CPU+GPU share | — | 9.29 | 14.14 | — | 13.68 | 19.63 | 74.60 s / 1340 tok/s |
 | `04a3e86b2` + `CHUNK_MIN=64` | 3.53 | 8.95 | 13.50 | — | 14.39 (cold) | 19.6 (warm) | 75.45 s / 1325 tok/s (cold) |
 | + profile-sorted CPU share | 3.38 | 8.63 | 12.55 | 9.18 | 14.11 | 19.52 | 74.20 s / 1347 tok/s (warm) |
-| + hybrid YOCO cut (`<1152` tok) | pending | **6.67** | **9.23** | 9.18 (baseline kept) | 14.11 (baseline kept) | 19.52 (baseline kept) | 74.20 (baseline kept) |
+| + hybrid YOCO cut (`<1152` tok) | **3.28** | **6.56–6.72** | **8.71–9.18** | 9.18 (baseline kept) | 14.11 (baseline kept) | 19.52 (baseline kept) | 74.20 (baseline kept) |
 
 ## Key structural notes
 
@@ -44,3 +44,10 @@ seconds
   keeps the original path there.
 - 1–3K single-chunk prompts are PCIe-bandwidth/pipeline limited: only one GPU streams experts at a
   time during sequential layer stages; multi-chunk prompts reach ~9–10 GB/s aggregate vs ~6 GB/s.
+
+## Note on measurement noise
+
+The 10:43–10:48 clean-config validation overlapped concurrent external `ptxas`/`cc1plus` builds and regular
+UI/CPU work (~2+ cores busy), which inflated short-prompt times ~2–12% (e.g. 1028 tok 9.18 s vs 8.71 s
+clean-ish; 132 tok 3.68 s vs 3.28 s).  Keep external builds idle when recording final numbers; the relative
+hybrid gains were reproduced across both runs, and the long-prompt paths are identical to profile-sort.

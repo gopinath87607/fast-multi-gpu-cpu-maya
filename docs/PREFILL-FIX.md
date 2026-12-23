@@ -261,3 +261,29 @@ Clean-config validation after reverting `DS4_PREFILL_CPU_MAX_T` (chunk 8,384, de
 4,096, `DS4_CHUNK_MIN=64`, engine `VmSwap: 0 kB`, `MemAvailable` 37.4 GB): 132 tok 3.52 s;
 512 tok 8.95 s; 1,024 tok 13.50 s; 3K 14.39 s cold; 10K 21.88 s cold (1.11 GB disk);
 100K 75.45 s / 1,325.0 tok/s cold (9.15 GB disk).
+
+
+### Profile-ordered CPU share + short-prompt intra-chunk YOCO cut (Dec 23, 2026)
+
+- **`DS4_PREFILL_CPU_SORT=1` (kept):** `plan_streams()` sorts each layer's `host_list` by the shipped
+  seed profile's pick count (hottest first, `prof_load`, deterministic) and assigns virtual slots in that
+  order, so the non-flow CPU-share suffix takes the least-picked / cheapest experts instead of arbitrary
+  indices.  Short prompts: 132 tok 3.53→3.38 s; 516 tok 8.95→8.63 s; 1028 tok 13.50→12.55 s;
+  3K 14.39→14.11 s.  10K warm 19.52 s, 100K warm 74.20 s / 1,347 tok/s (no long-prompt gain/loss).
+- **1K skip cliff:** prompt skip turns on only when `skip = n - 128 >= kYocoMin (1024)`, i.e. `n >= 1152`.
+  A 1028-token prompt had no skip (12.55 s), while 1540 tokens took 9.18 s.
+- **`DS4_YOCO_MIN=1` + `DS4_YOCO_CUT_ROWS=1` (hybrid, kept):** for whole prompts below the old threshold
+  (`skip < kYocoMin`, `after == 0`), enable the cut inside one chunk: encoder layers 0–20 run over all rows,
+  layer 20 does KV-only on the prefix + full work on the last 128 rows, decoder layers 20–39 run only on
+  the last 128 rows.  This avoids re-streaming encoder experts in a separate tail chunk.  Measured same-rig:
+  132 tok 3.28 s; 260 tok 5.02 s; 388 tok 5.98 s; 451 tok 5.57–6.18 s; 516 tok 6.56–6.72 s;
+  1028 tok **8.71–9.18 s** (from 12.55 s baseline, ~26–31% faster).  Reference-answer check stayed coherent.
+- **Rejected for >=1152 tok:** intra-chunk cut on prompts whose split-chunk skip was already active
+  (1540 tok 9.18→10.37 s, 2052 10.81→11.89 s; 3K/10K slightly slower) because the single chunk loses the
+  two-chunk pipeline overlap.  The hybrid keeps the original split-chunk path for `skip >= kYocoMin`.
+- **Rejected CPU-share penalty:** `DS4_PREFILL_CPU_MAX_T=8192` + CPU-cost penalty=2 removed most of the
+  10K CPU-lane queueing (lane_busy 39–78→12–28) and returned 10K warm to 19.76 s, but streamed bytes saved
+  only ~7% and there was no speedup (baseline 19.63 s); code removed.
+- **Validation note:** final 10:43–10:48 window had concurrent external `ptxas`/`cc1plus` builds and UI/CPU
+  load (2+ cores busy), inflating short-prompt timings ~2–12%; the hybrid A/B was also repeated clean-ish
+  before the external build started.  Long-prompt code path is identical to profile-sort baseline.

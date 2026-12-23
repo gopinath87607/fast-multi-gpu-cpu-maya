@@ -2,7 +2,7 @@
 <rect width="100%" height="100%" fill="#0f172a"/>
 <style>text{font-family:DejaVu Sans,Arial,sans-serif;fill:#e2e8f0}.t{font-size:13px}.h{font-size:16px;font-weight:700}.s{font-size:11px;fill:#94a3b8}.l{font-size:11px;fill:#64748b}</style>
 <text x="30" y="30" class="h">DeepSeek-V4.1-Flash 2.9bpw 1M: prefill progress map</text>
-<text x="30" y="50" class="s">Repo-code prompts; lower is better. Baseline = 04a3e86b2 (CHUNK_MIN=64 + CPU share). Sort = + profile-ordered CPU host_list. Hybrid = + intra-chunk YOCO cut below 1024 skip threshold (pending full validation).</text>
+<text x="30" y="50" class="s">Repo-code prompts; lower is better. Baseline = 04a3e86b2 (CHUNK_MIN=64 + CPU share). Sort = + profile-ordered CPU host_list. Hybrid = + intra-chunk YOCO cut below 1024 skip threshold (hybrid validated; some later runs had side CPU load).</text>
 <rect x="30" y="70" width="545" height="330" rx="10" fill="#111827" stroke="#334155"/>
 <text x="46" y="94" class="h">Full range: 100 – 100,000 tokens</text>
 <line x1="85" y1="364.0" x2="557" y2="364.0" stroke="#1f2937"/>
@@ -52,10 +52,18 @@
 <circle cx="296.3" cy="326.5" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="371.0" cy="302.3" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="514.0" cy="141.3" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<polyline points="178.5,350.9 186.9,349.4 229.7,341.6" fill="none" stroke="#34d399" stroke-width="2.2" />
-<circle cx="178.5" cy="350.9" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="186.9" cy="349.4" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="229.7" cy="341.6" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<polyline points="102.2,359.9 144.3,354.5 169.2,351.6 178.5,352.8 186.9,349.8 229.7,343.1 254.8,341.7 272.6,336.7 296.3,326.5 371.0,302.3 514.0,141.3" fill="none" stroke="#34d399" stroke-width="2.2" />
+<circle cx="102.2" cy="359.9" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="144.3" cy="354.5" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="169.2" cy="351.6" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="178.5" cy="352.8" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="186.9" cy="349.8" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="229.7" cy="343.1" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="254.8" cy="341.7" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="272.6" cy="336.7" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="296.3" cy="326.5" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="371.0" cy="302.3" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="514.0" cy="141.3" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
 <rect x="605" y="70" width="545" height="330" rx="10" fill="#111827" stroke="#334155"/>
 <text x="621" y="94" class="h">Zoom: 100 – 3,000 tokens (run/tool-call sizes)</text>
 <line x1="660" y1="364.0" x2="1132" y2="364.0" stroke="#1f2937"/>
@@ -115,13 +123,25 @@
 <circle cx="871.3" cy="152.6" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="946.0" cy="108.0" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="1089.0" cy="108.0" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<polyline points="753.5,274.7 761.9,267.2 804.7,227.8" fill="none" stroke="#34d399" stroke-width="2.2" />
-<circle cx="753.5" cy="274.7" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<text x="760.5" y="267.7" class="s" fill="#34d399">6.2s</text>
-<circle cx="761.9" cy="267.2" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<text x="768.9" y="260.2" class="s" fill="#34d399">6.7s</text>
-<circle cx="804.7" cy="227.8" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<text x="811.7" y="220.8" class="s" fill="#34d399">9.2s</text>
+<polyline points="677.2,319.5 719.3,292.7 744.2,277.9 753.5,284.1 761.9,268.9 804.7,235.7 829.8,228.6 847.6,203.5 871.3,152.6 946.0,108.0 1089.0,108.0" fill="none" stroke="#34d399" stroke-width="2.2" />
+<circle cx="677.2" cy="319.5" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="684.2" y="312.5" class="s" fill="#34d399">3.3s</text>
+<circle cx="719.3" cy="292.7" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="726.3" y="285.7" class="s" fill="#34d399">5.0s</text>
+<circle cx="744.2" cy="277.9" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="751.2" y="270.9" class="s" fill="#34d399">6.0s</text>
+<circle cx="753.5" cy="284.1" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="760.5" y="277.1" class="s" fill="#34d399">5.6s</text>
+<circle cx="761.9" cy="268.9" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="768.9" y="261.9" class="s" fill="#34d399">6.6s</text>
+<circle cx="804.7" cy="235.7" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="811.7" y="228.7" class="s" fill="#34d399">8.7s</text>
+<circle cx="829.8" cy="228.6" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="836.8" y="221.6" class="s" fill="#34d399">9.2s</text>
+<circle cx="847.6" cy="203.5" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="871.3" cy="152.6" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="946.0" cy="108.0" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="1089.0" cy="108.0" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
 <circle cx="50" cy="425" r="4" fill="#94a3b8"/><text x="62" y="429" class="t">Baseline 04a3 (CPU+GPU share, CHUNK_MIN=64)</text>
 <circle cx="50" cy="447" r="4" fill="#38bdf8"/><text x="62" y="451" class="t">+ profile-sorted CPU share (short wins: 132/516/1028/3K)</text>
 <circle cx="50" cy="469" r="4" fill="#34d399"/><text x="62" y="473" class="t">+ hybrid intra-chunk YOCO cut below 1152 tokens (pending 1.5K/2K hybrid confirmation)</text>
@@ -163,9 +183,9 @@
 <text x="690" y="668" class="s" fill="#cbd5e1">19.52</text>
 <text x="880" y="668" class="s" fill="#cbd5e1">74.20s / 1347 warm</text>
 <text x="48" y="698" class="s" fill="#cbd5e1">+ hybrid YOCO cut (<1152 tok)</text>
-<text x="330" y="698" class="s" fill="#cbd5e1">pending</text>
-<text x="415" y="698" class="s" fill="#cbd5e1">6.67</text>
-<text x="500" y="698" class="s" fill="#cbd5e1">9.23</text>
+<text x="330" y="698" class="s" fill="#cbd5e1">3.28</text>
+<text x="415" y="698" class="s" fill="#cbd5e1">6.56–6.72</text>
+<text x="500" y="698" class="s" fill="#cbd5e1">8.71–9.18</text>
 <text x="585" y="698" class="s" fill="#cbd5e1">baseline kept</text>
 <text x="690" y="698" class="s" fill="#cbd5e1">baseline kept</text>
 <text x="880" y="698" class="s" fill="#cbd5e1">baseline kept</text>

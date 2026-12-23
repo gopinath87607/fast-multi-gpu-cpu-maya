@@ -1417,6 +1417,13 @@ struct Model::Impl {
     size_t eg_cap = kWin;             // tokens h_eg holds
     int tap_cap = kWin;               // rows h_taps holds (a chunk seeds the drafter with its last 128)
     static constexpr int kYocoMin = 1024;   // a long prompt's skip (forward_chunks): the fewest rows worth skipping
+    static int yoco_min_rows() {            // (DS4_YOCO_MIN: opt-in lower threshold for tests)
+        static const int m = [] {
+            const char* v = std::getenv("DS4_YOCO_MIN");
+            return v != nullptr ? std::max(1, std::atoi(v)) : kYocoMin;
+        }();
+        return m;
+    }
     bool logits_all = false;          // the last feed was a chunk with logits for every row (chunk_logits)
     std::vector<float> chunk_logits;
     std::function<void(int64_t)> progress;   // a run of chunks: the tokens done so far (the main thread, while it waits)
@@ -25263,18 +25270,34 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         return true;
     }
 
-    // the CPU lane's experts of every layer, in index order, and each expert's virtual slot (before a chunk)
+    // the CPU lane's experts of every layer and each expert's virtual slot (before a chunk; DS4_PREFILL_CPU_SORT:
+    // hottest profile counts first, index order otherwise)
     void plan_streams() {
+        // DS4_PREFILL_CPU_SORT=1: order host_list by the shipped profile's pick count, hottest first, so the
+        // non-flow CPU-share suffix (the last slots) takes the least-picked, cheapest-to-compute experts instead of
+        // arbitrary indices.  Deterministic from prof_load (same seed profile every start).
+        static const bool by_prof = [] {
+            const char* v = ds4_env("DS4_PREFILL_CPU_SORT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
             l.host_list.clear();
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= pve(l)) l.host_list.push_back(e);
+            if (by_prof && (size_t) l.il * g.n_exp + g.n_exp <= prof_load.size()) {
+                const uint32_t* pr = prof_load.data() + (size_t) l.il * g.n_exp;
+                std::stable_sort(l.host_list.begin(), l.host_list.end(), [pr](int a, int b) {
+                    if (pr[a] != pr[b]) return pr[a] > pr[b];
+                    return a < b;
+                });
+            }
             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
                 Layer& x = member(l, m);
-                int j = 0;
                 for (int e = 0; e < l.n_exp; ++e)
-                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < pve(l) ? l.slot[(size_t) e] : pve(l) + j++;
+                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < pve(l) ? l.slot[(size_t) e] : -1;
+                int j = 0;
+                for (int e : l.host_list) x.vs_pin[e] = pve(l) + j++;
             }
         }
     }
@@ -27410,7 +27433,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int cost = 0;
         for (size_t j = 0; j < rel.size(); ++j) {
             const int len = (int) ((j + 1 < rel.size() ? rel[j + 1] : n) - rel[j]), skip = len - keep;
-            if (skip >= kYocoMin) cost += skip;
+            if (skip >= yoco_min_rows()) cost += skip;
         }
         return cost;
     }
@@ -27435,8 +27458,15 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (cone[0] < g.win) cone[0] = 0;
             if (cone.back() <= 0) cone.clear();
         }
-        const int a = !cone.empty() ? cone[0] : yl > 0 && skip >= kYocoMin ? skip : 0;
-        const bool cut_rows = a > 0 && (yoco_one_gpu() || yoco_suffix_gpu(yl) || yoco_tp_group());
+        const int a = !cone.empty() ? cone[0] : yl > 0 && skip >= yoco_min_rows() ? skip : 0;
+        static const bool cut_env = [] {
+            const char* v = std::getenv("DS4_YOCO_CUT_ROWS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        // (DS4_YOCO_CUT_ROWS: cut inside one chunk only for prompts below kYocoMin - previously no skip at all;
+        //  longer prompts keep the split chunks whose pipeline overlap measured faster)
+        const bool cut_rows = a > 0 && (yoco_one_gpu() || yoco_suffix_gpu(yl) || yoco_tp_group() ||
+                                        (cut_env && after == 0 && skip < kYocoMin));
         if (a > 0 && yoco_tp_group()) {   // (DS4_YOCO_TP: once)
             static bool said = false;
             if (!said)

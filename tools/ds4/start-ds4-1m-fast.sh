@@ -2,7 +2,9 @@
 # Fast 1M DS4 launch: RAM-pinned experts (--mmap-experts off), 20 GiB Engram row cache,
 # 6 GB Engram scale tables pinned + mapped for direct reads, multi-GPU Engram prefetch,
 # and adaptive CPU+GPU prompt expert prefill (DS4_PREFILL_CPU=1 / DS4_ENGRAM_PREFETCH=1
-# in the RAM-pin config; DS4_CHUNK_MIN=64 routes 64-511 token prompts through the chunked path).
+# in the RAM-pin config; DS4_CHUNK_MIN=64 routes 64-511 token prompts through the chunked path,
+# DS4_PREFILL_CPU_SORT=1 orders CPU-share experts by profile, and DS4_YOCO_MIN=1 +
+# DS4_YOCO_CUT_ROWS=1 cuts inside one chunk below the 1152-token skip cliff).
 # Usage: tools/ds4/start-ds4-1m-fast.sh
 set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
