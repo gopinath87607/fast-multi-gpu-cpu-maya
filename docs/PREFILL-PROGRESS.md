@@ -78,3 +78,11 @@ hybrid gains were reproduced across both runs, and the long-prompt paths are ide
 | 3004 | 12.33 s | **9.17 s** | −26% |
 | 10K cold/warm | 21.77 / 19.58 s | **20.23 / 19.17 s** | −7% / −2% |
 | 100K cold/warm | 75.45 / 74.20 s | **75.74 / 73.22 s** | ~same / −1.3% |
+
+
+## Final research pass (Dec 23, 2026)
+
+No further wins beyond `c1aa1b19e`; all experimental code/config was reverted and the server restored
+to the locked cheap-CPU configuration.  Rejected: decode draft-VRAM=40 (main expert slots lost),
+Engram zone sorting=4096 (no cold gain), peer-GPU prompt sharing prototype (hung on first peer H2D
+copy; documented in `docs/PREFILL-FIX.md`).

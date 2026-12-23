@@ -328,3 +328,23 @@ Reference-answer checks on 1024 and 3K code prompts stayed semantically correct/
 and picks are unchanged, only the CPU-selected expert subset/order moves floating-point sums as in
 the existing CPU-share path.  Long-prompt prefix chunks >4096 tokens remain GPU-only; the 10K gain
 comes from its 128-row tail chunk + cheaper CPU share where eligible.
+
+
+### Final decode/cold-NVMe and peer-GPU prompt-sharing pass (Dec 23, 2026)
+
+- **Decode / cold-NVMe knobs tested together (rejected):** `MAYA_DS4_DRAFT_VRAM=40` raised DSpark
+  VRAM experts 32→40 per block: drafter CPU misses fell (18.5%→14.6% and 13.3%→8.5%) but CUDA0 main
+  expert slots fell 281→270. 128-token decode was 16.67 / 18.76 tok/s vs baseline 18.88 / 18.39 (no
+  reliable gain).  `DS4_EXL3_STREAM_PEER_MAX=2` was neutral; `DS4_EG_ZONE_KB=4096` did not improve a
+  fresh cold 10K prompt (22.93 s, 0.993 GB disk vs 20.23 s, 1.095 GB baseline).  Reverted to `c1aa1b19e`.
+- **Peer-GPU single-chunk prompt sharing (prototype, abandoned/reverted):** implemented behind
+  `DS4_PREFILL_PEER=1`: partition a single-chunk prompt layer's GPU-streamed experts across owner +
+  3 peers weighted by measured PCIe link (`owner=50, peers=34/34/54` on layer 0 of 516 tokens), reuse
+  peer idle prompt chunk buffers and x3s peer weight slot, run EXL3 gate/up/down on separate peer
+  streams, combine peer y rows in `pcpu_finish`.  Compiled cleanly but the first runtime test hung at
+  the first H2D copy into the peer chunk buffer (`devset peer=1` printed, `xcopy start` never finished;
+  both `cudaMemcpyAsync` and synchronous `cudaMemcpy` stalled).  Standalone CUDA tests (pinned host,
+  cross-thread device sync, blocked peer streams) worked, so the hang is specific to the engine's peer
+  buffer/stream state and was not resolved within this pass.  Prototype removed; server/config locked
+  back to `c1aa1b19e` (`DS4_PREFILL_CPU_CHEAP=1`, `DS4_PREFILL_CPU_SORT=1`, `DS4_YOCO_CUT_ROWS=1`,
+  `DS4_YOCO_MIN=1`).
