@@ -336,6 +336,27 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   --port 8080 --open
 ```
 
+### Run TernaryNet T-NemoChonk-Flash-422B-A24B-Preview-GGUF (`mistral-large5`, 105 GB)
+
+Native GGUF loading for [`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
+(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only): raw wide-residual logits/retention,
+head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (activation-side FWHT), native
+`U27_1` dense linears, and tiered `T3_2`/`U9_2` routed experts (465 + 47 per MoE layer with row-scale tensors) in
+the CPU expert arena. The checkpoint is by **TernaryNet**, derived from **Mistral AI**'s
+`NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem Open-Weight License; native support in this
+repo was added by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
+[`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See
+[docs/NEMOCHONK.md](docs/NEMOCHONK.md#ternarynet-t-nemochonk-flash-422b-a24b-preview-gguf-mistral-large5-105-gb) for details and `nemochonk-ternary-flash-422b-1m.json`:
+
+```bash
+cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
+  "/path/to/project-maya/.venv/bin/python" \
+  "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
+  --engine nemochonk \
+  --config "/path/to/fast-multi-gpu-cpu-maya/nemochonk-ternary-flash-422b-1m.json" \
+  --port 8080 --open
+```
+
 > [!NOTE]
 > - **Decode Pipeline + Project-Maya `v1.2.24` Speedups (`33.47 -> 49.86 tok/s` Base, `55.13 tok/s` Spec):** On `2x RTX 5060 (PCIe 3.0 x8) + 2x RTX 3060 (x16)`, decode throughput previously suffered from `1,232–1,345` eager unthrottled promotions saturating PCIe 3.0 x8, synchronous 4.8 MB `memcpy` staging despite `host_arena.cuda_pinned`, kernel-launch gaps across 40 blocks, futex thundering-herd wakeups, and scalar `std::tanh` calls. Combining `T=1` CUDA Graphs, pinned direct-DMA promo with Aged-LFU + `T<32` budget (`STRATA_NC_PROMO_BUDGET`, default `2/step`), `cur_direct_t1_` static-partitioned AVX2 MoE + `spin_us_=800`, and `project-maya v1.2.24` ports — vectorized AVX2+FMA `nc_clamped_relu2_vec_avx2_impl` (`max_rel=0.00e+00`) and Project-Maya-compatible `NCEPROF1` `.nc_eprof` hot-expert preloading (`--eprof 1`) — boosts pure Base decode (`--promote 4 --spec none --vision 1 --ctx 1048576`) from `33.47` to **`49.86 tok/s` (`92.0%` VRAM hit)** (`869.25 tok/s` @ `4K` prefill), and **`55.13 tok/s`** (`58.0%` accept, `2.95 tok/step`) on realistic code generation with `--spec auto --lookup-max-t 12` while holding **`0.0%` idle CPU**.
 > - **Why `--kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --spec auto` for `1M` context?** Mistral released `NemoChonk-Nano-95B-A7B-Preview` with `12.57 GiB` BF16 dense/embedding weights and `46.22 GiB` MXFP4 MoE experts. `--kv-fp8 1` cuts `1M` DSA KV nearly in half (`cos=0.997578` vs BF16 KV), `--dense-fp8 1` (paired with `--head-fp8 -1` auto-follow) compresses dense linears + `output.weight` to `FP8_B32` (cutting LM head time `4.80 -> 2.50 ms` and freeing `+0.72 GiB` on GPU 3 while routers/norms stay BF16/F32), **`--borrow 1`** lends `0.97–1.00 GiB/GPU` of expert-pool tail only during multi-token prefill chunks (with hot-slot restore afterward), holding **`8,451/14,336` (`58.9%`)** MXFP4 experts resident in VRAM during decode (`42.05 tok/s` across `10K + 3K`, `43.76 tok/s` across `300K + 10K` at `98.7%` VRAM hit rate), while **`--spec auto --lookup-max-t 12 --mtp 0`** runs zero-VRAM `SuffixDrafter` + `DraftPolicy` with up to 16-token zero-scratch TensorCore verification (`temp >= 0`, including `1.0`). Adding `--mtp 1` takes `+0.72 GiB` on GPU 3 (`40.76 tok/s` cold 80-tok warmup, `80.0%` accept, `0`-diff vs baseline). For **`NemoChonk-Flash-422B-A24B-Preview` / `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300`**, `nc_config.hpp`, `nc_engine.cu`, `nc_kernels.cu`, and `nc_safetensors.hpp` add `idx_heads=8` DSA Indexer (`T=4,16` verified), 12 `FfnKind::NONE` blocks, `ml5_mxfp4_pruned_v1` per-layer pruned MXFP4 expert widths, borrow-aware DP splitting (with idle Gen1 link-speed floor), `POSIX_FADV_DONTNEED` streaming page-cache release, fused wide-residual read2/write+read kernels, and last-GPU workspace-aware cost splitting. Baseline Flash-422B @ `1M` (`nemochonk-flash-422b-1m.json` old auto split `11/18/15/8`, `1,189/18,432` VRAM experts, `VmRSS=181.7 GB`, `VmSwap=0 kB`): `11.77 tok/s` plain decode, `14.35–16.39 tok/s` verbatim Suffix copy (`85–99%` accept), `406.1` (`9K`) / `560.4 tok/s` (`18K`) prefill. The tuned Flash config (`order 2,1,0,3`, split `11,10,14,17`, `mix MIX_T=4096`, `PIPE_CHUNK=4096`, `NUMA_INTERLEAVE=2`, fused wide ops + global wavefront prefill subpools, suffix token-EMA windowing) reaches **1,450/18,432 (7.9%) VRAM experts**, **14.69 tok/s** warm512 decode (14.53 cold512, 13.71 fresh1K; copy/repeat ~22 t/s), **92.1/117.7 tok/s** cold512/fresh1K prefill, **318.7 tok/s** at 10K (baseline 319.2), and cuts mix2/mix3 walls **−34%/−37%** (`19.47 s` / `22.82 s` vs `29.54` / `36.10 s`), with 6-slot aggregate **27.52 tok/s**; MTP depths 1–3 swept (depth-1 best model draft but only +1–6% warm decode for +6.6 GiB host RAM and fewer VRAM slots; depth-3 4-row verify ≈193–205 ms/step slower than plain); full tables, layer map, Mistral vLLM research and rejected experiments in [`docs/NEMOCHONK-FLASH-PROGRESS.md`](docs/NEMOCHONK-FLASH-PROGRESS.md).

@@ -69,8 +69,31 @@ struct NcConfig {
     int gdp_num_householder = 3;
     bool has_gdp_decay_lower_bound = false;
     float gdp_decay_lower_bound = -1e30f;
-    bool gdp_hh_outer = false;  // false: Safetensors [H, n_hh, dim]; true: GGUF [n_hh, H, dim]
+    bool gdp_hh_outer = false;  // false: Safetensors/ML5 [H, n_hh, dim]; true: upstream nemochonk GGUF [n_hh, H, dim]
     bool is_gguf = false;
+    bool wide_residual_prebaked = false;  // true only for upstream "nemochonk" GGUF (sigmoid gains + retention matrix baked); raw logits for safetensors & mistral-large5 GGUF
+    bool is_mistral_large5_gguf = false;  // TernaryNet / lab-style "mistral-large5" GGUF tensor naming & raw wide-residual semantics
+    bool tiered_experts_cpu_only = false; // TernaryNet tiered T3_2/U9_2 expert stacks live in host arena (no GPU expert pool)
+
+    // Prism Hadamard-folded weights (TernaryNet mistral-large5 GGUF). Each listed weight is stored as
+    // W_f = W * diag(signs_width) * H_block; matmul inputs are transformed by H_block(signs_width * x).
+    bool hadamard_present = false;
+    int  hadamard_version = 0;
+    int  hadamard_default_block = 512;
+    int  hadamard_max_k = 0;
+    std::unordered_map<std::string, int> hadamard_weight_block;
+    std::unordered_map<int, std::vector<float>> hadamard_signs;
+
+    int hadamard_block_for_weight(const std::string& name) const {
+        if (!hadamard_present) return 0;
+        auto it = hadamard_weight_block.find(name);
+        return (it == hadamard_weight_block.end()) ? 0 : it->second;
+    }
+    const float* hadamard_signs_for(int width) const {
+        if (!hadamard_present) return nullptr;
+        auto it = hadamard_signs.find(width);
+        return (it == hadamard_signs.end() || it->second.empty()) ? nullptr : it->second.data();
+    }
 
     // Wide residual
     int num_residuals = 3;
@@ -511,78 +534,103 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
 inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std::string& err) {
     cfg = NcConfig();
     cfg.is_gguf = true;
-    cfg.gdp_hh_outer = true;
     cfg.has_mtp = false;
+    cfg.has_vision = false;
 
     const auto* arch = gguf.get_meta("general.architecture");
-    if (!arch || arch->str != "nemochonk") {
-        err = "GGUF general.architecture is not nemochonk (got: " + (arch ? arch->str : "<missing>") + ")";
+    const std::string arch_s = arch ? arch->str : "";
+    if (arch_s != "nemochonk" && arch_s != "mistral-large5") {
+        err = "GGUF general.architecture is not nemochonk or mistral-large5 (got: " +
+              (arch ? arch->str : "<missing>") + ")";
         return false;
     }
+    const bool ml5 = (arch_s == "mistral-large5");
+    const std::string pfx = ml5 ? "mistral-large5." : "nemochonk.";
+    cfg.is_mistral_large5_gguf = ml5;
+    // Upstream "nemochonk" GGUF bakes sigmoid gains and the retention diagonal, and lays GDP
+    // updates out before heads. Lab/TernaryNet "mistral-large5" GGUF keeps raw logits and a
+    // retention vector, and uses the safetensors head-before-updates layout.
+    cfg.wide_residual_prebaked = !ml5;
+    cfg.gdp_hh_outer = !ml5;
 
-    auto get_i = [&](const char* k, int def) -> int {
+    auto get_i = [&](const std::string& k, int def) -> int {
         const auto* v = gguf.get_meta(k);
         return v ? (int)v->as_i64(def) : def;
     };
-    auto get_f = [&](const char* k, float def) -> float {
+    auto get_f = [&](const std::string& k, float def) -> float {
         const auto* v = gguf.get_meta(k);
         return v ? (float)v->as_f64(def) : def;
     };
+    auto pref = [&](const char* suffix) -> std::string { return pfx + suffix; };
 
-    const int n_blocks = get_i("nemochonk.block_count", 0);
+    const int n_blocks = get_i(pref("block_count"), 0);
     if (n_blocks <= 0) {
-        err = "missing or invalid nemochonk.block_count in GGUF metadata";
+        err = "missing or invalid " + pfx + "block_count in GGUF metadata";
         return false;
     }
 
-    cfg.dim = get_i("nemochonk.embedding_length", 3072);
-    cfg.max_position_embeddings = get_i("nemochonk.context_length", 1048576);
-    cfg.norm_eps = get_f("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
-    cfg.n_heads = get_i("nemochonk.attention.head_count", 16);
-    cfg.head_dim = get_i("nemochonk.attention.key_length", 256);
-    cfg.dsa_n_heads = get_i("nemochonk.attention.indexer.head_count", 4);
-    cfg.dsa_head_dim = get_i("nemochonk.attention.indexer.key_length", 128);
-    cfg.dsa_topk = get_i("nemochonk.attention.indexer.top_k", 2048);
-    cfg.dsa_norm_eps = get_f("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    cfg.dim = get_i(pref("embedding_length"), ml5 ? 5632 : 3072);
+    cfg.max_position_embeddings = get_i(pref("context_length"), 1048576);
+    cfg.norm_eps = get_f(pref("attention.layer_norm_rms_epsilon"), 1e-5f);
+    cfg.n_heads = get_i(pref("attention.head_count"), ml5 ? 32 : 16);
+    cfg.head_dim = get_i(pref("attention.key_length"), 256);
+    cfg.dsa_n_heads = get_i(pref("attention.indexer.head_count"), ml5 ? 8 : 4);
+    cfg.dsa_head_dim = get_i(pref("attention.indexer.key_length"), 128);
+    cfg.dsa_topk = get_i(pref("attention.indexer.top_k"), 2048);
+    cfg.dsa_norm_eps = get_f(pref("attention.layer_norm_epsilon"), 1e-6f);
 
-    cfg.gdp_conv_kernel = get_i("nemochonk.ssm.conv_kernel", 4);
-    cfg.gdp_n_qk_heads = get_i("nemochonk.ssm.group_count", 24);
-    cfg.gdp_qk_head_dim = get_i("nemochonk.ssm.state_size", 128);
-    cfg.gdp_n_v_heads = get_i("nemochonk.ssm.time_step_rank", 24);
-    int ssm_inner = get_i("nemochonk.ssm.inner_size", 1536);
+    cfg.gdp_conv_kernel = get_i(pref("ssm.conv_kernel"), 4);
+    cfg.gdp_n_qk_heads = get_i(pref("ssm.group_count"), ml5 ? 40 : 24);
+    cfg.gdp_qk_head_dim = get_i(pref("ssm.state_size"), 128);
+    cfg.gdp_n_v_heads = get_i(pref("ssm.time_step_rank"), ml5 ? 40 : 24);
+    const int ssm_inner = get_i(pref("ssm.inner_size"), ml5 ? 2560 : 1536);
     cfg.gdp_v_head_dim = (cfg.gdp_n_v_heads > 0) ? (ssm_inner / cfg.gdp_n_v_heads) : 64;
-
-    // Optional GDP decay lower bound (e.g. -20.0 on NemoChonk-Flash-422B)
-    if (const auto* lb = gguf.get_meta("nemochonk.ssm.decay_lower_bound")) {
+    if (const auto* lb = gguf.get_meta(pref("ssm.decay_lower_bound"))) {
         cfg.has_gdp_decay_lower_bound = true;
         cfg.gdp_decay_lower_bound = (float)lb->as_f64(-20.0);
     }
 
-    cfg.num_residuals = get_i("nemochonk.hyper_connection.count", 3);
-    cfg.num_experts = get_i("nemochonk.expert_count", 512);
-    cfg.num_experts_per_tok = get_i("nemochonk.expert_used_count", 10);
-    cfg.num_shared_experts = get_i("nemochonk.expert_shared_count", 1);
-    cfg.routed_scale = get_f("nemochonk.expert_weights_scale", 3.16f);
-    cfg.expert_latent_dim = get_i("nemochonk.moe_latent_size", 768);
-    cfg.clamp_scale = get_f("nemochonk.squared_relu_clamp_scale", 16.0f);
-    if (const auto* rbs = gguf.get_meta("nemochonk.router_bias_space")) {
-        cfg.router_bias_in_score_space = (rbs->str == "score");
+    cfg.num_residuals = get_i(pref(ml5 ? "wide_residual.count" : "hyper_connection.count"), 3);
+    cfg.num_experts = get_i(pref("expert_count"), 512);
+    cfg.num_experts_per_tok = get_i(pref("expert_used_count"), 10);
+    cfg.num_shared_experts = get_i(pref("expert_shared_count"), 1);
+    cfg.routed_scale = get_f(pref("expert_weights_scale"), 3.16f);
+    cfg.expert_latent_dim = get_i(pref(ml5 ? "expert_latent_length" : "moe_latent_size"), ml5 ? 1536 : 768);
+    cfg.clamp_scale = get_f(pref(ml5 ? "activation_tanh_clamp" : "squared_relu_clamp_scale"), 16.0f);
+    cfg.use_load_balancing_bias = true;
+    if (ml5) {
+        cfg.wide_max_forget = get_f(pref("wide_residual.max_forget"), 0.1f);
+        if (const auto* bol = gguf.get_meta(pref("expert_bias_on_logits"))) {
+            // bias_on_logits=true -> selection key = logits + bias; weights stay sigmoid(logits)
+            cfg.router_bias_in_score_space = !bol->as_bool(false);
+        } else {
+            cfg.router_bias_in_score_space = true;
+        }
+    } else {
+        if (const auto* rbs = gguf.get_meta(pref("router_bias_space"))) {
+            cfg.router_bias_in_score_space = (rbs->str == "score");
+        }
     }
 
-    if (const auto* vs = gguf.get_meta("nemochonk.vocab_size")) {
+    if (const auto* vs = gguf.get_meta(pref("vocab_size"))) {
         cfg.vocab_size = (int)vs->as_i64(262144);
     } else if (const auto* toks = gguf.get_meta("tokenizer.ggml.tokens")) {
         cfg.vocab_size = (int)toks->arr_str.size();
     }
 
-    const auto* ffn_lens = gguf.get_meta("nemochonk.feed_forward_length");
-    const auto* kv_heads = gguf.get_meta("nemochonk.attention.head_count_kv");
-    const auto* exp_lens = gguf.get_meta("nemochonk.expert_feed_forward_length");
+    const auto* ffn_lens = gguf.get_meta(pref("feed_forward_length"));
+    const auto* kv_heads = gguf.get_meta(pref("attention.head_count_kv"));
+    const auto* exp_lens = gguf.get_meta(pref("expert_feed_forward_length"));
 
     cfg.hidden_dim = 0;
     if (ffn_lens) {
         if (!ffn_lens->arr_i64.empty()) {
-            for (int64_t v : ffn_lens->arr_i64) if (v > 0) { cfg.hidden_dim = (int)v; break; }
+            for (int64_t v : ffn_lens->arr_i64) {
+                if (v > 0) {
+                    if (ml5) cfg.hidden_dim = std::max(cfg.hidden_dim, (int)v);
+                    else { cfg.hidden_dim = (int)v; break; }
+                }
+            }
         } else {
             cfg.hidden_dim = (int)ffn_lens->as_i64(12288);
         }
@@ -594,27 +642,29 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
         if (!exp_lens->arr_i64.empty()) {
             for (int64_t v : exp_lens->arr_i64) if (v > 0) { cfg.expert_hidden_dim = (int)v; break; }
         } else {
-            cfg.expert_hidden_dim = (int)exp_lens->as_i64(4096);
+            cfg.expert_hidden_dim = (int)exp_lens->as_i64(ml5 ? 7168 : 4096);
         }
     }
-    if (cfg.expert_hidden_dim <= 0) cfg.expert_hidden_dim = 4096;
+    if (cfg.expert_hidden_dim <= 0) cfg.expert_hidden_dim = ml5 ? 7168 : 4096;
 
     cfg.n_kv_heads = 1;
     if (kv_heads && !kv_heads->arr_i64.empty()) {
         for (int64_t v : kv_heads->arr_i64) if (v > 0) { cfg.n_kv_heads = (int)v; break; }
     }
 
-    // Derive gdp_num_householder directly from first GDP block attn_k.weight dims[1]
-    cfg.gdp_num_householder = 3;
-    for (int b = 0; b < n_blocks; ++b) {
-        const auto* tk = gguf.find("blk." + std::to_string(b) + ".attn_k.weight");
-        const auto* tc = gguf.find("blk." + std::to_string(b) + ".ssm_conv1d.weight");
-        if (tk && tc && tk->dims.size() >= 2) {
-            int64_t k_out = tk->dims[1];
-            int64_t base = (int64_t)cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
-            if (base > 0 && (k_out % base) == 0) {
-                cfg.gdp_num_householder = (int)(k_out / base);
-                break;
+    cfg.gdp_num_householder = get_i(pref("ssm.householder_count"), 0);
+    if (cfg.gdp_num_householder <= 0) {
+        cfg.gdp_num_householder = 3;
+        for (int b = 0; b < n_blocks; ++b) {
+            const auto* tk = gguf.find("blk." + std::to_string(b) + ".attn_k.weight");
+            const auto* tc = gguf.find("blk." + std::to_string(b) + ".ssm_conv1d.weight");
+            if (tk && tc && tk->dims.size() >= 2) {
+                const int64_t k_out = tk->dims[1];
+                const int64_t base = (int64_t)cfg.gdp_n_qk_heads * cfg.gdp_qk_head_dim;
+                if (base > 0 && (k_out % base) == 0) {
+                    cfg.gdp_num_householder = (int)(k_out / base);
+                    break;
+                }
             }
         }
     }
@@ -627,42 +677,221 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg.num_dense_layers = 0;
     cfg.hybrid_layer_pattern.clear();
 
-    for (int b = 0; b < n_blocks; ++b) {
-        BlockSpec bs;
-        bs.block_idx = b;
-        bs.mixer_sublayer = b;
-        bs.ffn_sublayer = b;
-
-        int64_t kv_b = (kv_heads && b < (int)kv_heads->arr_i64.size()) ? kv_heads->arr_i64[(size_t)b] : 0;
-        if (kv_b > 0) {
-            bs.mixer = MixerKind::DSA_MQA;
-            bs.dsa_idx = cfg.num_dsa_layers++;
-            bs.has_dsa_indexer = gguf.has("blk." + std::to_string(b) + ".indexer.attn_k.weight");
-            cfg.hybrid_layer_pattern.push_back('*');
-        } else {
-            bs.mixer = MixerKind::GDP;
-            bs.gdp_idx = cfg.num_gdp_layers++;
-            cfg.hybrid_layer_pattern.push_back('M');
+    if (ml5) {
+        const auto* pat_meta = gguf.get_meta(pref("hybrid_layer_pattern"));
+        if (!pat_meta || pat_meta->str.empty()) {
+            err = "missing " + pfx + "hybrid_layer_pattern in GGUF metadata";
+            return false;
         }
-
-        int64_t exp_b = (exp_lens && b < (int)exp_lens->arr_i64.size()) ? exp_lens->arr_i64[(size_t)b] : 0;
-        int64_t ffn_b = (ffn_lens && b < (int)ffn_lens->arr_i64.size()) ? ffn_lens->arr_i64[(size_t)b] : 0;
-        if (exp_b > 0) {
-            bs.ffn = FfnKind::MOE;
-            bs.moe_idx = cfg.num_moe_layers++;
-            cfg.hybrid_layer_pattern.push_back('E');
-        } else if (ffn_b > 0) {
-            bs.ffn = FfnKind::DENSE;
-            cfg.num_dense_layers++;
-            cfg.hybrid_layer_pattern.push_back('-');
-        } else {
-            bs.ffn = FfnKind::NONE;
+        const std::string& pat = pat_meta->str;
+        for (char c : pat) {
+            if (c == 'M' || c == '*') {
+                BlockSpec bs;
+                bs.block_idx = (int)cfg.blocks.size();
+                bs.mixer_sublayer = bs.block_idx;
+                bs.ffn_sublayer = bs.block_idx;
+                bs.mixer = (c == 'M') ? MixerKind::GDP : MixerKind::DSA_MQA;
+                cfg.blocks.push_back(bs);
+            } else if (c == '-' || c == 'E') {
+                if (cfg.blocks.empty() || cfg.blocks.back().ffn != FfnKind::NONE) {
+                    err = "invalid hybrid_layer_pattern at block " + std::to_string(cfg.blocks.size());
+                    return false;
+                }
+                cfg.blocks.back().ffn = (c == '-') ? FfnKind::DENSE : FfnKind::MOE;
+            } else {
+                err = std::string("unknown symbol in hybrid_layer_pattern: ") + c;
+                return false;
+            }
         }
-        cfg.blocks.push_back(bs);
+        if ((int)cfg.blocks.size() != n_blocks) {
+            err = "hybrid_layer_pattern has " + std::to_string(cfg.blocks.size()) +
+                  " blocks, metadata declares " + std::to_string(n_blocks);
+            return false;
+        }
+        for (auto& bs : cfg.blocks) {
+            if (bs.mixer == MixerKind::DSA_MQA) {
+                bs.dsa_idx = cfg.num_dsa_layers++;
+                bs.has_dsa_indexer = gguf.has("blk." + std::to_string(bs.block_idx) + ".indexer.attn_k.weight");
+            } else {
+                bs.gdp_idx = cfg.num_gdp_layers++;
+            }
+            if (bs.ffn == FfnKind::MOE) bs.moe_idx = cfg.num_moe_layers++;
+            else if (bs.ffn == FfnKind::DENSE) cfg.num_dense_layers++;
+        }
+        cfg.hybrid_layer_pattern = pat;
+        cfg.n_sublayers = (int)pat.size();
+    } else {
+        for (int b = 0; b < n_blocks; ++b) {
+            BlockSpec bs;
+            bs.block_idx = b;
+            bs.mixer_sublayer = b;
+            bs.ffn_sublayer = b;
+
+            const int64_t kv_b = (kv_heads && b < (int)kv_heads->arr_i64.size()) ? kv_heads->arr_i64[(size_t)b] : 0;
+            if (kv_b > 0) {
+                bs.mixer = MixerKind::DSA_MQA;
+                bs.dsa_idx = cfg.num_dsa_layers++;
+                bs.has_dsa_indexer = gguf.has("blk." + std::to_string(b) + ".indexer.attn_k.weight");
+                cfg.hybrid_layer_pattern.push_back('*');
+            } else {
+                bs.mixer = MixerKind::GDP;
+                bs.gdp_idx = cfg.num_gdp_layers++;
+                cfg.hybrid_layer_pattern.push_back('M');
+            }
+
+            const int64_t exp_b = (exp_lens && b < (int)exp_lens->arr_i64.size()) ? exp_lens->arr_i64[(size_t)b] : 0;
+            const int64_t ffn_b = (ffn_lens && b < (int)ffn_lens->arr_i64.size()) ? ffn_lens->arr_i64[(size_t)b] : 0;
+            if (exp_b > 0) {
+                bs.ffn = FfnKind::MOE;
+                bs.moe_idx = cfg.num_moe_layers++;
+                cfg.hybrid_layer_pattern.push_back('E');
+            } else if (ffn_b > 0) {
+                bs.ffn = FfnKind::DENSE;
+                cfg.num_dense_layers++;
+                cfg.hybrid_layer_pattern.push_back('-');
+            } else {
+                bs.ffn = FfnKind::NONE;
+            }
+            cfg.blocks.push_back(bs);
+        }
+        cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
+    }
+    cfg.block_expert_hidden_dim.assign(cfg.blocks.size(), cfg.expert_hidden_dim);
+
+    // ---- Prism Hadamard-folded weights metadata (TernaryNet mistral-large5 GGUF) ----
+    cfg.hadamard_present = false;
+    cfg.hadamard_version = 0;
+    cfg.hadamard_default_block = 512;
+    cfg.hadamard_max_k = 0;
+    cfg.hadamard_weight_block.clear();
+    cfg.hadamard_signs.clear();
+    if (const auto* hv = gguf.get_meta("prism.hadamard.version")) {
+        const int version = (int)hv->as_i64(0);
+        if (version < 1 || version > 3) {
+            err = "unsupported prism.hadamard.version: " + std::to_string(version);
+            return false;
+        }
+        const auto* bsm = gguf.get_meta("prism.hadamard.block_size");
+        const int default_block = bsm ? (int)bsm->as_i64(0) : 0;
+        if (default_block <= 0 || (default_block & (default_block - 1)) != 0) {
+            err = "invalid prism.hadamard.block_size";
+            return false;
+        }
+        const auto* tr = gguf.get_meta("prism.hadamard.transform");
+        const auto* ax = gguf.get_meta("prism.hadamard.axis");
+        const auto* sm = gguf.get_meta("prism.hadamard.sign_mode");
+        const auto* wn = gguf.get_meta("prism.hadamard.weight_names");
+        if (!tr || tr->str != "normalized-sylvester-walsh-hadamard") {
+            err = "unsupported prism.hadamard.transform";
+            return false;
+        }
+        if (!ax || ax->str != "input-last-dimension") {
+            err = "unsupported prism.hadamard.axis";
+            return false;
+        }
+        if (!sm || (sm->str != "explicit" && sm->str != "identity")) {
+            err = "unsupported prism.hadamard.sign_mode";
+            return false;
+        }
+        if (!wn || wn->arr_str.empty()) {
+            err = "missing prism.hadamard.weight_names";
+            return false;
+        }
+        std::vector<int> block_sizes(wn->arr_str.size(), default_block);
+        if (const auto* bsarr = gguf.get_meta("prism.hadamard.block_sizes")) {
+            if (bsarr->arr_i64.size() != wn->arr_str.size()) {
+                err = "prism.hadamard.block_sizes length mismatch";
+                return false;
+            }
+            for (size_t i = 0; i < wn->arr_str.size(); ++i) {
+                const int b = (int)bsarr->arr_i64[i];
+                if (b != 0) block_sizes[i] = b;
+            }
+        }
+        if (sm->str == "explicit") {
+            const auto* sw = gguf.get_meta("prism.hadamard.sign_widths");
+            const auto* sv = gguf.get_meta("prism.hadamard.sign_values");
+            if (!sw || sw->arr_i64.empty() || !sv || sv->arr_i64.empty()) {
+                err = "missing prism.hadamard sign widths/values";
+                return false;
+            }
+            size_t off = 0;
+            for (int64_t width64 : sw->arr_i64) {
+                const int width = (int)width64;
+                if (width <= 0 || off + (size_t)width > sv->arr_i64.size()) {
+                    err = "invalid prism.hadamard sign width";
+                    return false;
+                }
+                std::vector<float> vec((size_t)width);
+                for (int i = 0; i < width; ++i) {
+                    const int64_t v = sv->arr_i64[off + (size_t)i];
+                    if (v != 1 && v != -1) {
+                        err = "prism.hadamard sign values must be +/-1";
+                        return false;
+                    }
+                    vec[(size_t)i] = (float)v;
+                }
+                if (!cfg.hadamard_signs.emplace(width, std::move(vec)).second) {
+                    err = "duplicate prism.hadamard sign width";
+                    return false;
+                }
+                off += (size_t)width;
+            }
+            if (off != sv->arr_i64.size()) {
+                err = "prism.hadamard.sign_values length mismatch";
+                return false;
+            }
+        }
+        for (size_t i = 0; i < wn->arr_str.size(); ++i) {
+            const std::string& name = wn->arr_str[i];
+            const int block = block_sizes[i];
+            if (block <= 0 || (block & (block - 1)) != 0) {
+                err = "invalid prism.hadamard block size for " + name;
+                return false;
+            }
+            const auto* ti = gguf.find(name);
+            if (!ti || ti->dims.empty()) {
+                err = "prism.hadamard weight not found: " + name;
+                return false;
+            }
+            const int width = (int)ti->dims[0];
+            if (width <= 0 || (width % block) != 0) {
+                err = "prism.hadamard block size does not divide input width for " + name;
+                return false;
+            }
+            if (sm->str == "explicit" && cfg.hadamard_signs.find(width) == cfg.hadamard_signs.end()) {
+                err = "prism.hadamard has no sign vector for width " + std::to_string(width) + " (" + name + ")";
+                return false;
+            }
+            if (!cfg.hadamard_weight_block.emplace(name, block).second) {
+                err = "duplicate prism.hadamard weight: " + name;
+                return false;
+            }
+            cfg.hadamard_max_k = std::max(cfg.hadamard_max_k, width);
+        }
+        cfg.hadamard_present = true;
+        cfg.hadamard_version = version;
+        cfg.hadamard_default_block = default_block;
     }
 
-    cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
-    cfg.has_mtp = gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
+    // Detect tiered cached-quant routed expert stacks (465 T3_2 + 47 U9_2 in the TernaryNet Flash file).
+    cfg.tiered_experts_cpu_only = false;
+    if (ml5) {
+        for (int b = 0; b < n_blocks; ++b) {
+            const std::string bp = "blk." + std::to_string(b) + ".";
+            if (gguf.has(bp + "ffn_up_exps_hi.weight") || gguf.has(bp + "ffn_down_exps_hi.weight")) {
+                cfg.tiered_experts_cpu_only = true;
+                break;
+            }
+        }
+    }
+
+    if (ml5) {
+        cfg.has_mtp = false;
+        cfg.has_vision = false;
+    } else {
+        cfg.has_mtp = gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
+    }
     return true;
 }
 

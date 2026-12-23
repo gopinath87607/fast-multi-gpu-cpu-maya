@@ -2,6 +2,7 @@
 #include "nc_config.hpp"
 #include "nc_borrow.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_hadamard.hpp"
 #include "nc_http_server.hpp"
 #include "nc_engine.hpp"
 #include "nc_dflash2.hpp"
@@ -3770,10 +3771,190 @@ static bool test_opt_kernels_and_cost_split() {
     return ok;
 }
 
+static bool test_ternarynet_quant_and_hadamard() {
+    bool ok = true;
+    std::mt19937 rng(4217);
+    std::uniform_real_distribution<float> ur(-1.5f, 1.5f);
+
+    // 1. CPU Trit LUT scalar/AVX2 dot vs dequant reference for T3_2 and U9_2.
+    for (NcQuantType qt : {NcQuantType::T3_2, NcQuantType::U9_2}) {
+        const int K = (qt == NcQuantType::T3_2) ? 512 : 256;
+        const int rb = (int)nc_qtype_row_bytes(qt, K);
+        std::vector<uint8_t> row((size_t)rb);
+        for (auto& b : row) b = (uint8_t)(rng() & 0xFFu);
+        std::vector<float> x((size_t)K);
+        for (auto& v : x) v = ur(rng);
+        std::vector<NcCpuActQ8_1> act((size_t)(K / 32));
+        nc_quant_f32_to_q8_1_cpu(x.data(), act.data(), K);
+        float got = nc_kquant_dot_q8_1_cpu(qt, row.data(), act.data(), K);
+        std::vector<float> w((size_t)K);
+        const bool dqok = nc_dq::dequant_row_f32(qt, row.data(), w.data(), K);
+        double ref = 0.0;
+        for (int b = 0; b < K / 32; ++b) {
+            double s = 0.0;
+            for (int l = 0; l < 32; ++l) s += (double)w[(size_t)(b * 32 + l)] * (double)act[(size_t)b].qs[l];
+            ref += s * (double)act[(size_t)b].d;
+        }
+        const double diff = std::fabs((double)got - ref);
+        const bool tok = dqok && diff < 1e-4;
+        std::printf("[%s] TernaryNet %s CPU dot (got=%.6f ref=%.6f diff=%.2e)\n",
+                    tok ? "PASS" : "FAIL", nc_qtype_name(qt), got, ref, diff);
+        ok &= tok;
+    }
+
+    // 2. CPU Hadamard transform vs explicit parity Hadamard matrix.
+    {
+        const int K = 64, B = 32;
+        std::vector<float> signs((size_t)K), x((size_t)K), y((size_t)K);
+        for (int i = 0; i < K; ++i) { signs[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f; x[(size_t)i] = ur(rng); }
+        nc_hadamard_transform_f32_cpu(x.data(), y.data(), K, B, signs.data());
+        double maxerr = 0.0;
+        const float sc = 1.0f / std::sqrt((float)B);
+        for (int base = 0; base < K; base += B) {
+            for (int r = 0; r < B; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < B; ++c) {
+                    const unsigned p = (unsigned)(r & c);
+                    int parity = 0;
+                    for (unsigned z = p; z; z >>= 1) parity ^= (int)(z & 1u);
+                    acc += (parity ? -1.0 : 1.0) * (double)(x[(size_t)(base + c)] * signs[(size_t)(base + c)]);
+                }
+                maxerr = std::max(maxerr, std::fabs(acc * sc - (double)y[(size_t)(base + r)]));
+            }
+        }
+        const bool tok = maxerr < 1e-5;
+        std::printf("[%s] Prism Hadamard CPU FWHT vs Sylvester matrix (maxerr=%.2e)\n", tok ? "PASS" : "FAIL", maxerr);
+        ok &= tok;
+    }
+
+    // 3. GPU Hadamard F32/BF16 transforms vs CPU helper.
+    {
+        const int M = 2, K = 1024, B = 512;
+        std::vector<float> signs((size_t)K), xf((size_t)M * K), ref((size_t)M * K);
+        for (int i = 0; i < K; ++i) signs[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
+        for (auto& v : xf) v = ur(rng);
+        for (int m = 0; m < M; ++m) {
+            nc_hadamard_transform_f32_cpu(xf.data() + (size_t)m * K, ref.data() + (size_t)m * K, K, B, signs.data());
+        }
+        float *d_x = nullptr, *d_s = nullptr;
+        cudaMalloc(&d_x, xf.size() * 4);
+        cudaMalloc(&d_s, signs.size() * 4);
+        cudaMemcpy(d_x, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_s, signs.data(), signs.size() * 4, cudaMemcpyHostToDevice);
+        nc_hadamard_transform_f32_inplace(d_x, M, K, B, d_s, 0);
+        cudaDeviceSynchronize();
+        std::vector<float> got(xf.size());
+        cudaMemcpy(got.data(), d_x, got.size() * 4, cudaMemcpyDeviceToHost);
+        double maxerr = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) maxerr = std::max(maxerr, std::fabs((double)got[i] - ref[i]));
+        const bool fok = maxerr < 1e-4;
+        // BF16 path
+        std::vector<uint16_t> hx(xf.size()), hy(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) hx[i] = f32_to_bf16(xf[i]);
+        __nv_bfloat16 *d_bx = nullptr, *d_by = nullptr;
+        cudaMalloc(&d_bx, hx.size() * 2);
+        cudaMalloc(&d_by, hy.size() * 2);
+        cudaMemcpy(d_bx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        nc_hadamard_transform_bf16(d_bx, d_by, M, K, B, d_s, 0);
+        cudaDeviceSynchronize();
+        cudaMemcpy(hy.data(), d_by, hy.size() * 2, cudaMemcpyDeviceToHost);
+        double berr = 0.0;
+        for (size_t i = 0; i < hy.size(); ++i) berr = std::max(berr, std::fabs((double)bf16_to_f32(hy[i]) - (double)bf16_to_f32(f32_to_bf16(ref[i]))));
+        const bool bok = berr < 5e-2;
+        std::printf("[%s] Prism Hadamard GPU F32/BF16 (f32_err=%.2e bf16_err=%.2e)\n",
+                    (fok && bok) ? "PASS" : "FAIL", maxerr, berr);
+        cudaFree(d_x); cudaFree(d_s); cudaFree(d_bx); cudaFree(d_by);
+        ok &= (fok && bok);
+    }
+
+    // 4. GPU U27_1 native GEMV (folded Hadamard input path, M=4 and M=16) vs CPU dequant reference.
+    for (int M : {4, 16}) {
+        const int N = 8, K = 512;
+        const int nblk = K / 128;
+        std::vector<uint8_t> wraw((size_t)N * nblk * 80);
+        for (size_t i = 0; i < wraw.size(); ++i) wraw[i] = (uint8_t)(rng() & 0xFFu);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < nblk; ++b) {
+                uint8_t* p = wraw.data() + ((size_t)r * nblk + b) * 80;
+                uint16_t d = 0x3C00u; // 1.0 in fp16
+                p[0] = (uint8_t)(d & 0xFF); p[1] = (uint8_t)(d >> 8);
+            }
+        }
+        std::vector<float> signs((size_t)K);
+        for (int i = 0; i < K; ++i) signs[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
+        std::vector<float> xf((size_t)M * K);
+        for (auto& v : xf) v = ur(rng);
+        std::vector<uint16_t> xb((size_t)M * K);
+        std::vector<float> xbf((size_t)M * K);
+        for (size_t i = 0; i < xf.size(); ++i) { xb[i] = f32_to_bf16(xf[i]); xbf[i] = bf16_to_f32(xb[i]); }
+
+        uint8_t* dW = nullptr; __nv_bfloat16 *dA = nullptr, *dC = nullptr, *dScratch = nullptr;
+        uint8_t* dAct = nullptr; float* dSigns = nullptr;
+        cudaMalloc(&dW, wraw.size());
+        cudaMalloc(&dA, xb.size() * 2);
+        cudaMalloc(&dC, (size_t)M * N * 2);
+        cudaMalloc(&dScratch, (size_t)M * K * 2);
+        cudaMalloc(&dAct, nc_act_img_col_bytes(K) * (size_t)M + 256);
+        cudaMalloc(&dSigns, signs.size() * 4);
+        cudaMemcpy(dW, wraw.data(), wraw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dA, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dSigns, signs.data(), signs.size() * 4, cudaMemcpyHostToDevice);
+        NcLinearWeight W;
+        W.qtype = NcQuantType::U27_1;
+        W.raw = dW; W.N = N; W.K = K;
+        W.hadamard_block = 512; W.d_hadamard_signs = dSigns; W.had_scratch = dScratch;
+        nc_kquant_linear(nullptr, dA, nullptr, W, dC, M, nullptr, dAct, 0);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> hc((size_t)M * N);
+        cudaMemcpy(hc.data(), dC, hc.size() * 2, cudaMemcpyDeviceToHost);
+
+        // CPU reference: same Hadamard activation transform + Q8_1 quantization then dequantized row dot.
+        std::vector<NcCpuActQ8_1> acts((size_t)M * (K / 32));
+        std::vector<float> xtmp((size_t)K);
+        for (int m = 0; m < M; ++m) {
+            nc_hadamard_transform_f32_cpu(xbf.data() + (size_t)m * K, xtmp.data(), K, 512, signs.data());
+            for (int i = 0; i < K; ++i) xtmp[(size_t)i] = bf16_to_f32(f32_to_bf16(xtmp[(size_t)i]));
+            nc_quant_f32_to_q8_1_cpu(xtmp.data(), acts.data() + (size_t)m * (K / 32), K);
+        }
+        std::vector<float> wrow((size_t)K);
+        double maxerr = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < nblk; ++b) {
+                nc_dq::dequant_u27_1_block(wraw.data() + ((size_t)r * nblk + b) * 80, wrow.data() + (size_t)b * 128);
+            }
+            for (int m = 0; m < M; ++m) {
+                double ref = 0.0;
+                for (int b = 0; b < K / 32; ++b) {
+                    double dsum = 0.0;
+                    for (int l = 0; l < 32; ++l) dsum += (double)wrow[(size_t)(b * 32 + l)] * (double)acts[(size_t)m * (K / 32) + (size_t)b].qs[l];
+                    ref += dsum * (double)acts[(size_t)m * (K / 32) + (size_t)b].d;
+                }
+                const double ref_bf = (double)bf16_to_f32(f32_to_bf16((float)ref));
+                const double got = (double)bf16_to_f32(hc[(size_t)m * N + r]);
+                maxerr = std::max(maxerr, std::fabs(got - ref_bf));
+                dot += got * ref_bf; na += got * got; nb += ref_bf * ref_bf;
+            }
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        const bool tok = cos > 0.9999;
+        std::printf("[%s] TernaryNet U27_1 folded GPU GEMV M=%d vs CPU reference (cos=%.7f maxerr=%.3e)\n",
+                    tok ? "PASS" : "FAIL", M, cos, maxerr);
+        cudaFree(dW); cudaFree(dA); cudaFree(dC); cudaFree(dScratch); cudaFree(dAct); cudaFree(dSigns);
+        ok &= tok;
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool paged_only = (argc > 1 && std::string(argv[1]) == "--paged-only");
+    bool ternary_only = (argc > 1 && std::string(argv[1]) == "--ternary-only");
     bool ok = true;
+    if (ternary_only) {
+        ok = test_ternarynet_quant_and_hadamard();
+        std::printf("TERNARYNET UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (!paged_only) {
         ok &= test_mxfp4_cpu_gpu_parity();
         ok &= test_grouped_gpu_vs_cpu_mxfp4();
@@ -3798,6 +3979,7 @@ int main(int argc, char** argv) {
         ok &= test_http_tool_calls_and_hardening();
         ok &= test_vision_preprocess_and_kv_hashes();
         ok &= test_flash422_and_lookup16_kernels();
+        ok &= test_ternarynet_quant_and_hadamard();
         ok &= test_opt_kernels_and_cost_split();
         {
             std::string df2_err;

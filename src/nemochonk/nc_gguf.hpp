@@ -2,6 +2,8 @@
 // Strictly zero llama.cpp / zero external library dependencies. Thread-safe POSIX pread() / portable fallback.
 #pragma once
 
+#include "nc_t3_grid.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -36,6 +38,11 @@ enum class NcQuantType : uint8_t {
     S4_K      = 11,  // Strata S4_K (256 elems, 134 B, fwht64)
     S3_K      = 12,  // Strata S3_K (256 elems, 102 B, fwht64)
     S2_K      = 13,  // Strata S2_K (256 elems, 70 B, fwht64)
+    U27_1     = 14,  // TernaryNet GGUF type 66: 27-level dense, 128 elems, 80 B (fp16 block scale)
+    T3_2      = 15,  // TernaryNet GGUF type 67: ternary expert stack, 512 elems, 108 B (grid scale per 128)
+    U9_2      = 16,  // TernaryNet GGUF type 73: 9-level expert stack, 256 elems, 106 B (grid scale per 128)
+    T3_2_D    = 17,  // Internal host/expert decoded T3_2: 512 elems, 144 B (4 float scales + 2-bit codes)
+    U9_2_D    = 18,  // Internal host/expert decoded U9_2: 256 elems, 136 B (2 float scales + 4-bit codes)
     UNKNOWN   = 255
 };
 
@@ -50,6 +57,9 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 14: out = NcQuantType::Q6_K;      return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
+        case 66: out = NcQuantType::U27_1;     return true;
+        case 67: out = NcQuantType::T3_2;      return true;
+        case 73: out = NcQuantType::U9_2;      return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -70,6 +80,11 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
+        case NcQuantType::U27_1:     return "U27_1";
+        case NcQuantType::T3_2:      return "T3_2";
+        case NcQuantType::U9_2:      return "U9_2";
+        case NcQuantType::T3_2_D:    return "T3_2_D";
+        case NcQuantType::U9_2_D:    return "U9_2_D";
         default:                     return "UNKNOWN";
     }
 }
@@ -89,7 +104,12 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::Q6_K:
         case NcQuantType::S4_K:
         case NcQuantType::S3_K:
-        case NcQuantType::S2_K:      return 256;
+        case NcQuantType::S2_K:
+        case NcQuantType::U9_2:      return 256;
+        case NcQuantType::U27_1:     return 128;
+        case NcQuantType::T3_2:      return 512;
+        case NcQuantType::U9_2_D:    return 256;
+        case NcQuantType::T3_2_D:    return 512;
         default:                     return 0;
     }
 }
@@ -110,6 +130,11 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
+        case NcQuantType::U27_1:     return 80;
+        case NcQuantType::T3_2:      return 108;
+        case NcQuantType::U9_2:      return 106;
+        case NcQuantType::T3_2_D:    return 144;  // 4 fp32 scales (folded row scale) + 128 B packed 2-bit codes
+        case NcQuantType::U9_2_D:    return 136;  // 2 fp32 scales (folded row scale) + 128 B packed 4-bit codes
         default:                     return 0;
     }
 }
@@ -124,7 +149,9 @@ inline size_t nc_qtype_row_bytes(NcQuantType qt, int64_t K) noexcept {
 inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
     return qt == NcQuantType::Q8_0 || qt == NcQuantType::Q3_K ||
            qt == NcQuantType::Q4_K || qt == NcQuantType::Q5_K ||
-           qt == NcQuantType::Q6_K;
+           qt == NcQuantType::Q6_K || qt == NcQuantType::U27_1 ||
+           qt == NcQuantType::T3_2 || qt == NcQuantType::U9_2 ||
+           qt == NcQuantType::T3_2_D || qt == NcQuantType::U9_2_D;
 }
 
 inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
@@ -288,6 +315,88 @@ inline void dequant_q3_k_block(const uint8_t* b, float* out) noexcept {
     }
 }
 
+// TernaryNet T3_2/U9_2/U27_1 shared trit-packed part layout (a 28-byte T3_1-style block's qs/qh).
+// A byte of n trits t = code + 1 (digit 0 most significant) stores ceil(256 q / 3^n); digit j is
+// ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k (chunk c, int i, lane k): i <= 4: qs[4c+k]
+// digit i; i = 5, 6: qs[16+2c], qs[17+2c] digit k; i = 7: k = 0,1: qs[16+2c+k] digit 4;
+// k = 2,3: qh[c/2] digit 2(c%2)+k-2.
+inline int nc_trit_digit(int b, int n) noexcept {
+    static constexpr int pw[5] = {1, 3, 9, 27, 81};
+    return (((b * pw[n]) & 0xFF) * 3) >> 8;
+}
+
+inline void nc_trit_part_chunk(const uint8_t* qs, const uint8_t* qh, int c, int* t) noexcept {
+    const uint8_t* w = qs + 4 * c;
+    const int x0 = qs[16 + 2 * c];
+    const int x1 = qs[17 + 2 * c];
+    const int sh = qh[c >> 1];
+    const int p  = 2 * (c & 1);
+    for (int i = 0; i < 5; ++i) {
+        for (int k = 0; k < 4; ++k) t[4 * i + k] = nc_trit_digit(w[k], i);
+    }
+    for (int k = 0; k < 4; ++k) {
+        t[20 + k] = nc_trit_digit(x0, k);
+        t[24 + k] = nc_trit_digit(x1, k);
+    }
+    t[28] = nc_trit_digit(x0, 4);
+    t[29] = nc_trit_digit(x1, 4);
+    t[30] = nc_trit_digit(sh, p);
+    t[31] = nc_trit_digit(sh, p + 1);
+}
+
+inline void dequant_u27_1_block(const uint8_t* b, float* out) noexcept {
+    const float d = fp16_to_f32(rd_u16(b));
+    const uint8_t* qha = b + 2;   // part a (weight 9)
+    const uint8_t* qsa = b + 4;
+    const uint8_t* qsb = b + 28;  // part b (weight 3)
+    const uint8_t* qhb = b + 52;
+    const uint8_t* qhc = b + 54;  // part c (weight 1)
+    const uint8_t* qsc = b + 56;
+    for (int c = 0; c < 4; ++c) {
+        int ta[32], tb[32], tc[32];
+        nc_trit_part_chunk(qsa, qha, c, ta);
+        nc_trit_part_chunk(qsb, qhb, c, tb);
+        nc_trit_part_chunk(qsc, qhc, c, tc);
+        for (int r = 0; r < 32; ++r) {
+            out[32 * c + r] = (float)(9 * ta[r] + 3 * tb[r] + tc[r] - 13) * d;
+        }
+    }
+}
+
+inline void dequant_t3_2_block(const uint8_t* b, float* out) noexcept {
+    for (int s = 0; s < 4; ++s) {
+        const float d = nc_t3_2_grid[b[s]];
+        const uint8_t* qh = b + 4 + 2 * s;
+        const uint8_t* qs = b + 12 + 24 * s;
+        for (int c = 0; c < 4; ++c) {
+            int t[32];
+            nc_trit_part_chunk(qs, qh, c, t);
+            for (int r = 0; r < 32; ++r) {
+                out[128 * s + 32 * c + r] = (float)(t[r] - 1) * d;
+            }
+        }
+    }
+}
+
+inline void dequant_u9_2_block(const uint8_t* b, float* out) noexcept {
+    for (int s = 0; s < 2; ++s) {
+        const float d = nc_t3_2_grid[b[s]];
+        const uint8_t* sub = b + 2 + 52 * s;
+        const uint8_t* qha = sub + 0;
+        const uint8_t* qsa = sub + 2;
+        const uint8_t* qsb = sub + 26;
+        const uint8_t* qhb = sub + 50;
+        for (int c = 0; c < 4; ++c) {
+            int ta[32], tb[32];
+            nc_trit_part_chunk(qsa, qha, c, ta);
+            nc_trit_part_chunk(qsb, qhb, c, tb);
+            for (int r = 0; r < 32; ++r) {
+                out[128 * s + 32 * c + r] = (float)(3 * ta[r] + tb[r] - 4) * d;
+            }
+        }
+    }
+}
+
 inline void dequant_mxfp4_blk(const uint8_t* b, float* out) noexcept {
     static constexpr float kLut[16] = {
         0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -329,6 +438,15 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
+            return true;
+        case NcQuantType::U27_1:
+            for (int64_t b = 0; b < K / 128; ++b) dequant_u27_1_block(src + b * 80, dst + b * 128);
+            return true;
+        case NcQuantType::T3_2:
+            for (int64_t b = 0; b < K / 512; ++b) dequant_t3_2_block(src + b * 108, dst + b * 512);
+            return true;
+        case NcQuantType::U9_2:
+            for (int64_t b = 0; b < K / 256; ++b) dequant_u9_2_block(src + b * 106, dst + b * 256);
             return true;
         default:
             return false;
@@ -728,7 +846,9 @@ private:
                 return false;
             }
             // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
-            const bool keep_large = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type");
+            // prism.hadamard.sign_values (47,616 ints) and prism.hadamard.weight_names/block_sizes are needed for folded weights.
+            const bool keep_large = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.token_type" ||
+                                     key.rfind("prism.hadamard.", 0) == 0);
             GgufMetaVal val;
             if (!read_meta_val(ifs, vt, val, keep_large)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;

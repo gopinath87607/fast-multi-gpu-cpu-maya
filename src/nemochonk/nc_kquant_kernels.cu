@@ -422,6 +422,76 @@ __device__ __forceinline__ void warp_dot_q8_0(const uint8_t* const (&wr)[R], int
     }
 }
 
+// TernaryNet U27_1 (80 B / 128 weights): three ternary parts sharing fp16 d, code = 9a + 3b + c - 13.
+__device__ __forceinline__ int kq_trit_digit(int b, int n) {
+    const int pw = (n == 0) ? 1 : (n == 1) ? 3 : (n == 2) ? 9 : (n == 3) ? 27 : 81;
+    return (((b * pw) & 0xFF) * 3) >> 8;
+}
+
+// One lane (lane = 0..31) decodes its weight's trit (0..2) of chunk c from a ternary part (qs 24B + qh 2B).
+// The lane mapping is affine in c for qs lanes (off0 + off1*c) and uses qh for lanes 30/31; selected branchlessly.
+struct KqU27LaneMap {
+    int off0, off1, digbase;
+    bool use_qh;
+};
+
+__device__ __forceinline__ KqU27LaneMap kq_u27_lane_map(int lane) {
+    if (lane < 20)       return {lane & 3, 4, lane >> 2, false};
+    else if (lane < 24)  return {16, 2, lane - 20, false};
+    else if (lane < 28)  return {17, 2, lane - 24, false};
+    else if (lane < 30)  return {16 + (lane - 28), 2, 4, false};
+    else                 return {0, 0, lane - 30, true};
+}
+
+__device__ __forceinline__ int kq_decode_part_trit_map(const uint8_t* qs, const uint8_t* qh, int c, const KqU27LaneMap& lm) {
+    const int qs_off = lm.off0 + lm.off1 * c;
+    const int idx = lm.use_qh ? (c >> 1) : qs_off;
+    const uint8_t* base = lm.use_qh ? qh : qs;
+    const int b = (int)__ldg(base + idx);
+    const int n = lm.digbase + (lm.use_qh ? 2 * (c & 1) : 0);
+    return kq_trit_digit(b, n);
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_u27_1(const uint8_t* const (&wr)[R], int K, size_t /*dsz*/,
+                                               const uint8_t* xb, size_t cs, int nc, int lane,
+                                               float (&acc)[R][NC]) {
+    const int nblk = K >> 7;
+    const KqU27LaneMap lm = kq_u27_lane_map(lane);
+    #pragma unroll 1
+    for (int i = 0; i < nblk; ++i) {
+        const size_t boff = (size_t)i * 80u;
+        float dblk[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) dblk[r] = ld_f16_f32(wr[r] + boff);
+        for (int c = 0; c < 4; ++c) {
+            int code[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* p = wr[r] + boff;
+                const int ta = kq_decode_part_trit_map(p + 4,  p + 2,  c, lm);
+                const int tb = kq_decode_part_trit_map(p + 28, p + 52, c, lm);
+                const int tc = kq_decode_part_trit_map(p + 56, p + 54, c, lm);
+                code[r] = 9 * ta + 3 * tb + tc - 13;
+            }
+            const int abl = (i << 2) + c;
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const uint8_t* xc = xb + (size_t)j * cs;
+                    const int aq = (int)(int8_t)kq_ld_act<Smem>(xc + 32 * abl + lane);
+                    const float ad = kq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K + 4 * abl));
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int isum = kq_warp_sum_i32(code[r] * aq);
+                        if (lane == 0) acc[r][j] = fmaf(dblk[r] * ad, (float)isum, acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <NcQuantType QT, int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R], int K, size_t dsz,
                                                   const uint8_t* xb, size_t cs, int nc, int lane,
@@ -430,6 +500,7 @@ __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R],
     else if constexpr (QT == NcQuantType::Q6_K) warp_dot_q6k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
     else if constexpr (QT == NcQuantType::Q5_K) warp_dot_q5k<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::Q3_K) warp_dot_q3k<NC, R, Smem>(wr, K >> 8, xb, cs, K, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::U27_1) warp_dot_u27_1<NC, R, Smem>(wr, K, dsz, xb, cs, nc, lane, acc);
     else                                        warp_dot_q8_0<NC, R, Smem>(wr, K >> 5, xb, cs, K, nc, lane, acc);
 }
 
@@ -439,6 +510,7 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
     else if constexpr (QT == NcQuantType::Q6_K) return (size_t)(K >> 8) * 210u;
     else if constexpr (QT == NcQuantType::Q5_K) return (size_t)(K >> 8) * 176u;
     else if constexpr (QT == NcQuantType::Q3_K) return (size_t)(K >> 8) * 110u;
+    else if constexpr (QT == NcQuantType::U27_1) return (size_t)(K >> 7) * 80u;
     else                                        return (size_t)(K >> 5) * 34u;
 }
 
@@ -707,6 +779,25 @@ k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
             y[128 * n + 32 * s + lane] = cvt_f32_dst<DstT>(d * (float)(sc * q));
         }
     }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_u27_1(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nblk) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nblk * 128) return;
+    const int64_t blk = idx >> 7;
+    const int pos = (int)(idx & 127);
+    const int c = pos >> 5;
+    const int lane = pos & 31;
+    const uint8_t* p = src + blk * 80;
+    const float d = ld_f16_f32(p);
+    const KqU27LaneMap lm = kq_u27_lane_map(lane);
+    const int ta = kq_decode_part_trit_map(p + 4,  p + 2,  c, lm);
+    const int tb = kq_decode_part_trit_map(p + 28, p + 52, c, lm);
+    const int tc = kq_decode_part_trit_map(p + 56, p + 54, c, lm);
+    const int code = 9 * ta + 3 * tb + tc - 13;
+    dst[idx] = cvt_f32_dst<DstT>(d * (float)code);
 }
 
 template <typename DstT>
@@ -999,15 +1090,25 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     } else if (M <= 4) {
         const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
-    } else {
+    } else if (M <= 6) {
         const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+    } else if (M <= 8) {
+        const int blocks = (N + 3) / 4;
+        k_kquant_gemv<QT, 8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+    } else {
+        const int blocks = (N + 3) / 4;
+        k_kquant_gemv<QT, 16, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     }
 }
 
 template <typename DstT>
 void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
-    if (qt == NcQuantType::Q8_0) {
+    if (qt == NcQuantType::U27_1) {
+        int64_t nblk = total_elems / 128;
+        int64_t n = nblk * 128;
+        k_dequant_u27_1<DstT><<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, nblk);
+    } else if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
     } else {
@@ -1052,6 +1153,11 @@ void nc_kquant_linear(cublasHandle_t handle,
                       __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                       cudaStream_t stream) {
     const int N = W.N, K = W.K;
+    if (W.hadamard_block > 0 && W.d_hadamard_signs != nullptr && W.had_scratch != nullptr) {
+        nc_hadamard_transform_bf16(A, W.had_scratch, M, K, W.hadamard_block, W.d_hadamard_signs, stream);
+        A = W.had_scratch;
+        A_act_img = nullptr;
+    }
     if (W.qtype == NcQuantType::F16) {
         if (M <= 6) {
             k_f16_gemv_vec<__nv_bfloat16><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -1087,7 +1193,9 @@ void nc_kquant_linear(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    const bool gemv_ok = (M <= 6) ||
+        (M <= 16 && act_scratch != nullptr && (W.hadamard_block > 0 || W.N >= 65536));
+    if (M <= 16 && gemv_ok) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -1099,6 +1207,7 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::U27_1: launch_kquant_gemv_t<NcQuantType::U27_1, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             default: break;
         }
         return;
@@ -1132,6 +1241,11 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream) {
     const int N = W.N, K = W.K;
+    if (W.hadamard_block > 0 && W.d_hadamard_signs != nullptr && W.had_scratch != nullptr) {
+        nc_hadamard_transform_bf16(A, W.had_scratch, M, K, W.hadamard_block, W.d_hadamard_signs, stream);
+        A = W.had_scratch;
+        A_act_img = nullptr;
+    }
     if (W.qtype == NcQuantType::F16) {
         if (M <= 6) {
             k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -1163,7 +1277,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         return;
     }
 
-    if (M <= 6) {
+    const bool gemv_ok = (M <= 6) ||
+        (M <= 16 && act_scratch != nullptr && (W.hadamard_block > 0 || W.N >= 65536));
+    if (M <= 16 && gemv_ok) {
         const uint8_t* img = A_act_img;
         if (img == nullptr) {
             nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
@@ -1175,7 +1291,24 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::U27_1: launch_kquant_gemv_t<NcQuantType::U27_1, float>(W.raw, img, C, M, N, K, stream); break;
             default: break;
+        }
+        return;
+    }
+    // Huge quantized LM heads (e.g. 262144x5632 Q6_K GGUF) exceed any dequant scratch; run 16-row GEMV tiles.
+    if (M > 16 && act_scratch != nullptr && !W.hadamard_block && W.N >= 65536) {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = std::min(16, M - m0);
+            nc_quant_bf16_to_act_img(A + (int64_t)m0 * K, act_scratch, mc, K, stream);
+            switch (W.qtype) {
+                case NcQuantType::Q4_K: launch_kquant_gemv_t<NcQuantType::Q4_K, float>(W.raw, act_scratch, C + (int64_t)m0 * N, mc, N, K, stream); break;
+                case NcQuantType::Q6_K: launch_kquant_gemv_t<NcQuantType::Q6_K, float>(W.raw, act_scratch, C + (int64_t)m0 * N, mc, N, K, stream); break;
+                case NcQuantType::Q5_K: launch_kquant_gemv_t<NcQuantType::Q5_K, float>(W.raw, act_scratch, C + (int64_t)m0 * N, mc, N, K, stream); break;
+                case NcQuantType::Q3_K: launch_kquant_gemv_t<NcQuantType::Q3_K, float>(W.raw, act_scratch, C + (int64_t)m0 * N, mc, N, K, stream); break;
+                case NcQuantType::Q8_0: launch_kquant_gemv_t<NcQuantType::Q8_0, float>(W.raw, act_scratch, C + (int64_t)m0 * N, mc, N, K, stream); break;
+                default: break;
+            }
         }
         return;
     }

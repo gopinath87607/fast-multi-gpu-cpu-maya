@@ -147,7 +147,19 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    // Prism Hadamard-folded weights (TernaryNet mistral-large5 GGUF): W*x == W_f * H_block(signs .* x).
+    // All folded dense weights are U27_1; expert stacks are handled by the CPU/GPU expert paths.
+    int            hadamard_block   = 0;      // 0 = not folded
+    const float*   d_hadamard_signs = nullptr; // [K] +/-1 on device (same GPU as weight)
+    __nv_bfloat16* had_scratch       = nullptr; // [max_M, K] per-GPU transform scratch
 };
+
+// Block-normalized Sylvester-Walsh-Hadamard input transform: y = H_block(signs .* x), F32 -> BF16 or in-place F32.
+// M rows of width K; block divides K; signs has K entries (may be null for identity signs).
+void nc_hadamard_transform_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int M, int K,
+                                int block_size, const float* d_signs, cudaStream_t stream);
+void nc_hadamard_transform_f32_inplace(float* x, int M, int K, int block_size,
+                                       const float* d_signs, cudaStream_t stream);
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,

@@ -37,6 +37,10 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    const float*   w1_row_scale = nullptr; // TernaryNet expert per-output-row F32 scale (w1), null otherwise
+    const float*   w2_row_scale = nullptr; // TernaryNet expert per-output-row F32 scale (w2), null otherwise
+    const float*   w2_hadamard_signs = nullptr; // Prism folded expert down_proj signs [I]
+    int            w2_hadamard_block = 0;       // Prism folded expert down_proj block size, 0 = identity
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -136,6 +140,7 @@ private:
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
+    std::vector<int> grp_tok_owner_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
     std::vector<uint8_t> tls_touched_;
@@ -193,6 +198,10 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept;
+void nc_t3_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept;
+void nc_u9_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_clamped_relu2_vec_avx2_impl(float* y, int n, float clamp_scale) noexcept;
 #endif

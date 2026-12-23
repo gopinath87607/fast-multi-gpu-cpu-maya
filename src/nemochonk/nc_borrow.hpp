@@ -177,10 +177,12 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
         long v = std::atol(e);
         return (v >= 2048) ? (size_t)v : 32768u;
     }();
-    const size_t task_cap = (t <= 1u || is_gguf) ? (t * K) : std::min<size_t>(t * K, std::max<size_t>(t, moe_task_cap_env));
+    const bool tiered_cpu_only = cfg.tiered_experts_cpu_only;
+    const size_t task_cap = tiered_cpu_only ? 0u
+        : ((t <= 1u || is_gguf) ? (t * K) : std::min<size_t>(t * K, std::max<size_t>(t, moe_task_cap_env)));
     l.moe_task_cap  = task_cap;
-    l.moe_inter     = take(task_cap * I * 2);
-    if (t > 1u) {
+    l.moe_inter     = task_cap > 0 ? take(task_cap * I * 2) : off;
+    if (t > 1u && task_cap > 0) {
         l.moe_gather = take(task_cap * L * 2);
     }
     if (stream_bytes > 0) {
@@ -188,8 +190,10 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
     }
     if (is_gguf) {
         l.moe_lat_q8   = take(t * nc_act_img_col_bytes((int)L));
-        l.moe_glat_q8  = take(t * K * nc_act_img_col_bytes((int)L));
-        l.moe_inter_q8 = take(t * K * nc_act_img_col_bytes((int)I));
+        if (!tiered_cpu_only) {
+            l.moe_glat_q8  = take(t * K * nc_act_img_col_bytes((int)L));
+            l.moe_inter_q8 = take(t * K * nc_act_img_col_bytes((int)I));
+        }
     }
     phase_peak = std::max(phase_peak, off);
 

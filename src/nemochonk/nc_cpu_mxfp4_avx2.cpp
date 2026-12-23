@@ -2,6 +2,7 @@
 // Compiled ONLY on x86_64 with -mavx2 -mfma -mf16c (/arch:AVX2 on MSVC).
 // Zero static initializers, called strictly behind runtime CPUID check (nc_cpu_has_avx2()).
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_trit_tables.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -69,6 +70,33 @@ inline int dot_u8s8_sum32_avx2(__m256i u, __m256i s) noexcept {
     __m256i p16 = _mm256_maddubs_epi16(u, s);
     __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
     return hsum256_epi32_avx2(p32);
+}
+
+// Unpack 32 ternary-part codes {-1,0,1} of one chunk from qs[24] + qh[2] into 32 int8 lanes in weight order.
+inline __m256i unpack_trit_chunk_avx2(const uint8_t* qs, const uint8_t* qh, int c) noexcept {
+    const uint8_t* w = qs + 4 * c;
+    const uint8_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    const __m128i src = _mm_setr_epi32((int)kTritTblLo[w0], (int)kTritTblLo[w1],
+                                       (int)kTritTblLo[w2], (int)kTritTblLo[w3]);
+    const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m128i lo16 = _mm_shuffle_epi8(src, shuf);
+    const uint32_t g4 = (uint32_t)kTritTblHi[w0] | ((uint32_t)kTritTblHi[w1] << 8) |
+                        ((uint32_t)kTritTblHi[w2] << 16) | ((uint32_t)kTritTblHi[w3] << 24);
+    const uint8_t x0 = qs[16 + 2 * c], x1 = qs[17 + 2 * c];
+    const uint8_t sh = qh[c >> 1];
+    const int p = 2 * (c & 1);
+    const uint32_t sh_codes = kTritTblLo[sh];
+    const uint32_t dp  = (sh_codes >> (8 * p)) & 0xFFu;
+    const uint32_t dp1 = (sh_codes >> (8 * (p + 1))) & 0xFFu;
+    const uint32_t tail = (uint32_t)kTritTblHi[x0] | ((uint32_t)kTritTblHi[x1] << 8) |
+                          (dp << 16) | (dp1 << 24);
+    const __m128i hi16 = _mm_setr_epi32((int)g4, (int)kTritTblLo[x0], (int)kTritTblLo[x1], (int)tail);
+    return _mm256_set_m128i(hi16, lo16);
+}
+
+inline int dot_signed_codes_avx2(__m256i qv, const NcCpuActQ8_1& a) noexcept {
+    const __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.qs));
+    return dot_u8s8_sum32_avx2(_mm256_abs_epi8(qv), _mm256_sign_epi8(aq, qv));
 }
 
 inline void get_scale_min_k4_avx2(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
@@ -560,6 +588,75 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
             __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.qs));
             int dot = dot_u8s8_sum32_avx2(aw, _mm256_sign_epi8(aq, qw));
             acc[m] += (dw * a.d) * (float)dot;
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
+#else
+    (void)row; (void)act_ptrs; (void)K;
+    for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+void nc_t3_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nblk = K >> 9;
+    float acc[8] = {};
+    for (int i = 0; i < nblk; ++i) {
+        const uint8_t* p = row + (size_t)i * 108u;
+        for (int s = 0; s < 4; ++s) {
+            const float d = nc_t3_2_grid[p[s]];
+            const uint8_t* qh = p + 4 + 2 * s;
+            const uint8_t* qs = p + 12 + 24 * s;
+            __m256i qv[4];
+            for (int c = 0; c < 4; ++c) qv[c] = unpack_trit_chunk_avx2(qs, qh, c);
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + i * 16 + s * 4;
+                float sub = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sub += (float)dot_signed_codes_avx2(qv[c], a[c]) * a[c].d;
+                }
+                acc[m] += d * sub;
+            }
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
+#else
+    (void)row; (void)act_ptrs; (void)K;
+    for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+void nc_u9_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                     int cnt, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nblk = K >> 8;
+    float acc[8] = {};
+    for (int i = 0; i < nblk; ++i) {
+        const uint8_t* p = row + (size_t)i * 106u;
+        for (int s = 0; s < 2; ++s) {
+            const float d = nc_t3_2_grid[p[s]];
+            const uint8_t* sub = p + 2 + 52 * s;
+            const uint8_t* qha = sub + 0;
+            const uint8_t* qsa = sub + 2;
+            const uint8_t* qsb = sub + 26;
+            const uint8_t* qhb = sub + 50;
+            __m256i qv[4];
+            for (int c = 0; c < 4; ++c) {
+                const __m256i ta = unpack_trit_chunk_avx2(qsa, qha, c);
+                const __m256i tb = unpack_trit_chunk_avx2(qsb, qhb, c);
+                qv[c] = _mm256_add_epi8(_mm256_add_epi8(ta, _mm256_add_epi8(ta, ta)), tb);
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1* a = act_ptrs[m] + i * 8 + s * 4;
+                float sub = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sub += (float)dot_signed_codes_avx2(qv[c], a[c]) * a[c].d;
+                }
+                acc[m] += d * sub;
+            }
         }
     }
     for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];

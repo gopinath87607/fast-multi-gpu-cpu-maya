@@ -9,7 +9,7 @@
 ![NUMA](https://img.shields.io/badge/NUMA-22.31_%2B_22.31_GiB-0891B2?style=for-the-badge)
 ![Tests](https://img.shields.io/badge/nc__unit__test-PASS-16A34A?style=for-the-badge)
 
-Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
+Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`, plus TernaryNet `mistral-large5` `U27_1` / `T3_2` / `U9_2` with Prism Hadamard-folded weights) directly with zero external runtime dependencies.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
 - **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active, 63.33 GB native BF16 + MXFP4 safetensors, or 55.00 GiB `Q4_K_M` GGUF)
@@ -270,3 +270,44 @@ Verified `TTGAI` Flash-422B @ `1M` on `2x RTX 5060 8GB (PCIe 3.0 x8) + 2x RTX 30
 | `--chunk 2048`, pinned | `10/17/17/8` (manual) | `1,359/18,432 (7.4%)` | `178.5 GB` / `0 kB` | `353.3s` / `8.08s` | `11.37 tok/s` | `16.39 tok/s` (`98.6%`) | `362.9` / `443.3 tok/s` |
 | `--chunk 4096`, `PIN_HOST=0` (baseline) | `11/18/15/8` (auto) | `1,189/18,432 (6.5%)` | `181.7 GB` / `0 kB` | `327.9s` / `2.77s` | `11.77 tok/s` | `14.35 tok/s` (`85.4%`) | `406.1` / `560.4 tok/s` |
 | **Final** (`mix4096`, `PIPE_CHUNK=4096`, `NUMA_IL=2`, fused wide ops, wavefront prefill subpools, suffix token-EMA) | `11,10,14,17` on `2,1,0,3` | **`1,450/18,432 (7.9%)`** | `173.26 GiB RSS` / `0 kB` | `~318s` / `~2.7s` | **`14.69 tok/s`** warm512 (`14.53` cold512; copy/repeat `~22 t/s`) | `59–80%` suffix accept | **`188.9 tok/s` mix3 fresh / `147.9` mix2 fresh** (`92.1` cold512, 10K `318.7 tok/s`) |
+
+### TernaryNet T-NemoChonk-Flash-422B-A24B-Preview-GGUF (`mistral-large5`, 105 GB)
+
+Native GGUF support for the ternary-compressed checkpoint
+[`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
+(105.17 GB, 3 shards, 1.99 bpw, text-only, 52 blocks / 40 GDP / 12 DSA / 36 MoE / 4 Dense,
+1M context, 512 routed experts top-10 + 1 shared, latent 1536, routed inter 7168). The derived file and its
+quantized weights are by **TernaryNet**, based on
+`mistralai/NemoChonk-Flash-422B-A24B-Preview` by **Mistral AI**, under the Mistral 5 Ecosystem Open-Weight
+License (see the checkpoint's `LICENSE.md`); this repo's native loader/kernels are by
+**Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
+[`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya).
+
+Implemented format features:
+- **GGUF metadata/dtype**: accepts `general.architecture="mistral-large5"` and all `mistral-large5.*` keys, plus
+  `prism.hadamard.*` folded-weight metadata; decodes GGUF ids `66` (`U27_1`, 128w/80B, 27-level with fp16 block
+  scale), `67` (`T3_2`, 512w/108B ternary expert stack with exact 256-entry fixed scale grid) and `73` (`U9_2`,
+  256w/106B nine-level expert stack) alongside existing `Q6_K` embeddings/LM head and BF16/F32 small weights.
+- **Wide residual & GDP semantics**: raw `wres_*` logits/retention vectors (`wide_residual_prebaked=false`),
+  safetensors-style head-before-updates GDP layout (`gdp_hh_outer=false`), and prebaked negative
+  `ssm_a = -exp(A_log)` without a `.weight` suffix; tensor names `wres_shortcut_read`, `ffn_shortcut_norm`,
+  `ffn_routed_down/up`, `output_wres_read` are mapped automatically. Vision and MTP are absent in this file.
+- **Prism Hadamard folding**: all 544 folded dense/expert weights (`W_f = W * diag(signs) * H_block`) receive the
+  matching activation-side transform `H_block(signs .* x)` — CUDA `nc_hadamard_transform_bf16` /
+  `nc_hadamard_transform_f32_inplace` for dense linears and the routed latent input, CPU FWHT for the routed
+  intermediate activation before expert `down_exps`. Per-weight block sizes (`512`/`1024`) and the six explicit
+  sign vectors (`1536..22528`) come from `prism.hadamard.*`.
+- **Tiered routed experts**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2` experts per projection with separate
+  `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors (`[7168,465]`, `[1536,465]`, ...).
+  All routed experts are loaded into a variable-size host arena (~94 GB) and evaluated by the CPU pool; the dense
+  `U27_1` weights (~8.2 GB compressed) and Q6_K embedding/head stay quantized in GPU VRAM. GPU expert slots are
+  disabled for tiered stacks. `--borrow 0` is recommended (no VRAM expert pool to lend); large-head prefill/verify
+  row counts >16 use 16-row GEMV tiles to avoid dequantizing the 2.4 GB Q6_K LM head.
+
+Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
+`/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, 4-GPU split `11,10,14,17`, GPU order `2,1,0,3`,
+`--kv-fp8 1`, `--chunk 4096`, suffix lookup enabled). Load/throughput numbers for this file are to be recorded
+after a clean GPU run; do not assume the TTGAI Flash timings above apply to the 2-bit ternary checkpoint.
+
+**Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
+[`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya).

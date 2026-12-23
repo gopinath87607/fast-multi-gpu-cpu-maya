@@ -6536,4 +6536,62 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
     k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val);
 }
 
+// ---- Prism Hadamard input transform: y = H_block(signs .* x) (Sylvester-Walsh-Hadamard, normalized) ----
+template <typename InT, typename OutT>
+__global__ void k_hadamard_transform(const InT* __restrict__ x, OutT* __restrict__ out,
+                                     int M, int K, int block, const float* __restrict__ signs) {
+    const int nblk = K / block;
+    const int rb = blockIdx.x;
+    if (rb >= M * nblk) return;
+    const int row = rb / nblk;
+    const int bi  = rb - row * nblk;
+    const size_t base = (size_t)row * (size_t)K + (size_t)bi * (size_t)block;
+    __shared__ float s[1024];
+    for (int i = threadIdx.x; i < block; i += blockDim.x) {
+        float v;
+        if constexpr (sizeof(InT) == 2) v = nc_bf16_to_f32_dev(x[base + i]);
+        else v = x[base + i];
+        if (signs) v *= signs[(size_t)bi * (size_t)block + (size_t)i];
+        s[i] = v;
+    }
+    __syncthreads();
+    for (int len = 1; len < block; len <<= 1) {
+        const int half = block >> 1;
+        for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
+            const int i = idx + (idx / len) * len;
+            const float u = s[i];
+            const float v = s[i + len];
+            s[i]       = u + v;
+            s[i + len] = u - v;
+        }
+        __syncthreads();
+    }
+    const float scale = 1.0f / sqrtf((float)block);
+    for (int i = threadIdx.x; i < block; i += blockDim.x) {
+        const float v = s[i] * scale;
+        if constexpr (sizeof(OutT) == 2) out[base + i] = nc_f32_to_bf16_dev(v);
+        else out[base + i] = v;
+    }
+}
+
+void nc_hadamard_transform_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int M, int K,
+                                int block_size, const float* d_signs, cudaStream_t stream) {
+    if (!x || !out || M <= 0 || K <= 0 || block_size <= 1 || block_size > 1024 || (K % block_size) != 0) return;
+    const int nblk = K / block_size;
+    const int grid = M * nblk;
+    const int threads = (block_size < 256) ? ((block_size + 31) & ~31) : 256;
+    k_hadamard_transform<__nv_bfloat16, __nv_bfloat16><<<grid, threads, 0, stream>>>(
+        x, out, M, K, block_size, d_signs);
+}
+
+void nc_hadamard_transform_f32_inplace(float* x, int M, int K, int block_size,
+                                       const float* d_signs, cudaStream_t stream) {
+    if (!x || M <= 0 || K <= 0 || block_size <= 1 || block_size > 1024 || (K % block_size) != 0) return;
+    const int nblk = K / block_size;
+    const int grid = M * nblk;
+    const int threads = (block_size < 256) ? ((block_size + 31) & ~31) : 256;
+    k_hadamard_transform<float, float><<<grid, threads, 0, stream>>>(
+        x, x, M, K, block_size, d_signs);
+}
+
 }  // namespace strata::nemochonk
