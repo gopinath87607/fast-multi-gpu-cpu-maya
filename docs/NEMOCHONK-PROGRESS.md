@@ -10,6 +10,7 @@ Verified on `2× RTX 3060 12 GB (PCIe Gen3 x16) + 2× RTX 5060 8 GB (PCIe Gen3 x
 - `STRATA_NC_SCHED=mix`, `STRATA_NC_MIX_T=4096` (mix clamp raised from 1024 to 4096 in `nc_http_server.hpp`)
 - `STRATA_NC_CPU_HT=0`, `STRATA_NC_CPU_SPIN_US=0`
 - `--dflash2-depth 1`, `STRATA_NC_BATCH_DF2_DEPTH=1`, `STRATA_NC_BATCH_DF2_MAX_N=3`, `STRATA_NC_BATCH_DF2_ADAPT=1`
+- `STRATA_NC_DF2_TAP_MODE=next_read_rms` (unit-RMS post-block tap; raises greedy draft acceptance from ~54% to **60%**, warm 512 decode 50.7 → **53.8 tok/s**)
 - `--splits 9,11,11,9` (balanced block split: max 11 blocks/GPU, avoids both the 12-block pipeline bottleneck and the 5060 cold-stream bottleneck)
 - `--vram-reserve-gb 0.25` (more VRAM experts: `7,948/14,336`; ~550 MiB free per GPU after load)
 - Lazy vision loading (`nc_engine.cu`, default on; `STRATA_NC_VISION_LAZY=0` restores eager load): text-only serving skips the ~4.6 GiB ViT host footprint at startup and loads it on the first image request.
@@ -18,6 +19,38 @@ Verified on `2× RTX 3060 12 GB (PCIe Gen3 x16) + 2× RTX 5060 8 GB (PCIe Gen3 x
 `nemochonk-nano-1m-lowram.json`: same config with `--promote 0` (static eprof placement; no host duplicate of VRAM-resident experts). Saves ~20 GiB RAM at a modest speed/CPU cost (see §5).
 
 DeepSeek config/code remain frozen at `c1aa1b19e`.
+
+## Architecture & layer map
+
+Model (`params.json`): MistralLarge5 / NemoChonk, hidden 3072, 72 sublayers fused into **40 blocks** by
+`hybrid_layer_pattern`, vocab 262,144, `max_position_embeddings=1048576`, 16 Q / 1 KV heads, head_dim 256,
+wide residual 3 streams, GDP (24 heads, qk128/v64, conv_k4, householder3), DSA MQA top-2048 + 4-head indexer,
+28 MoE blocks (512 experts, top-10, latent768, inter4096, shared1, MXFP4) + 4 dense blocks, plus 30-layer BF16
+Pixtral/Mistral-5 vision encoder and optional 1-layer MoE MTP head (depth 3 in params; tested as alternative).
+
+| Blocks | Type | Notes |
+|---|---|---|
+| 0, 1, 38, 39 | GDP + Dense FFN | outer blocks; last GPU holds final dense/head + DFlash2 |
+| 2, 6, 11, 16, 21, 26, 31, 35 | GDP, FFN NONE | mixer-only blocks (8) |
+| 3, 7, 12, 17, 22, 27, 32, 36 | DSA MQA + MoE | all 8 DSA layers have `dsa.sharing=full` indexer; FP8 KV cache |
+| other 20 blocks | GDP + MoE | 12 GDP MoE + 8 listed DSA MoE = 28 MoE total |
+
+Final split `9,11,11,9` maps to the architecture exactly:
+- GPU0 (CUDA2, 5060 8GB): blocks 0–8 → 5 MoE, 2 Dense, 2 NONE, 2 DSA
+- GPU1 (CUDA3, 3060 12GB): blocks 9–19 → 9 MoE, 2 NONE, 2 DSA
+- GPU2 (CUDA0, 3060 12GB): blocks 20–30 → 9 MoE, 2 NONE, 2 DSA
+- GPU3 (CUDA1, 5060 8GB): blocks 31–39 → 5 MoE, 2 Dense, 2 NONE, 2 DSA (+ LM head/DFlash2)
+Each GPU holds exactly 2 DSA KV caches (`kv=1.27 GiB` at 1M FP8) and the two 8GB cards carry the dense outer
+blocks; MoE layers are 5/9/9/5. Other splits either put 3 DSA caches on one GPU (`7,13,11,9`: kv 1.91 GiB) or create
+a 12-block pipeline stage (`8,12,11,9`: −10% long prefill). GPU order `[2,3,0,1]` vs `[2,0,3,1]` gave identical
+slots/throughput (kept `[2,3,0,1]`).
+
+DFlash2 (`config.json`): 5-layer 921.7M drafter (4× SWA 4096 + 1× full attention, L4 cap 32768), block size 16,
+selector rank 256/top-32, target taps `[0,10,19,29,39]` mapped across all four GPUs, 64K Tekken draft-head shortlist
+(102 MiB MXFP4-B32). For wide-residual target blocks, `next_read_rms` (unit-RMS next-block readout, no gamma)
+outperformed the previous `next_read_attn_norm`: warm 512 greedy acceptance **60.0% vs 53.7%**, warm 512 decode
+**54.5 vs 51.3 tok/s**, cold 512 **51.5 vs 47.6 tok/s**, with lower decode CPU. `next_read_norm`, `next_read`,
+`readout_norm` all stayed ~53.7%; `readout` dropped to 37.8%.
 
 ## 1. Prefill curve (fresh repo-code prompts, single request)
 
@@ -38,6 +71,8 @@ Baseline = previous burst scheduler (`10/11/10/9`, d=2, reserve 0.35 GB).
 
 The split change (`9/11/11/9`) specifically fixed the long-prompt regression seen with an 8/12/11/9 split:
 10K prefill `1,634 → 1,792 tok/s` (+9.7%) and 100K `2,980 → 3,268 tok/s` (+9.6%) while keeping short-prompt wins.
+A fresh recheck on the tap `next_read_rms` binary measured 100K `32.44 s` (`3,269 tok/s`) and 10K `5.89 s`
+(`1,796 tok/s`); short prompts vary ±5% with GPU clock/eprof state (129 tok `0.41–0.43 s`, 500 tok `0.94–1.00 s`).
 
 ## 2. Mixed prefill + cached decode concurrency (the big win)
 
@@ -48,11 +83,11 @@ Scenarios: `mix2` = cached 1,143-token decode + fresh 1,634-token prefill; `mix3
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | burst `PREFILL_Q=1024` (old config) | 5.125 s | 12.85 tok/s | 568.4 tok/s | 33.41 tok/s | 6.363 s | 9.97–10.43 tok/s | 655.8 tok/s | 27.93 tok/s |
 | previous final: mix `MIX_T=1024` | 4.868 s | 13.09 tok/s | 586.7 tok/s | 31.42 tok/s | 6.152 s | 10.43–10.63 tok/s | 666.7 tok/s | 24.49 tok/s |
-| **new final: mix `MIX_T=4096` + split 9/11/11/9 + d=1 + reserve 0.25** | **4.070 s** | **15.57 tok/s** | **809.7 tok/s** | **32.73 tok/s** | **4.882 s** | **12.97–13.06 tok/s** | **991.7 tok/s** | **25.93 tok/s** |
+| **final: mix `MIX_T=4096` + split 9/11/11/9 + d=1 + tap next_read_rms + reserve 0.25** | **4.052 s** | **15.77 tok/s** | **817.5 tok/s** | **31.84 tok/s** | **4.915 s** | **12.97–13.03 tok/s** | **983.5 tok/s** | **26.74 tok/s** |
 
-Versus baseline: mixed2 wall **−20.6%**, cached decode **+21%**, fresh prefill **+42%**; mixed3 wall **−23.3%**,
-cached decode **+28%**, fresh prefill **+51%**. Versus the previous mix-1024 config: wall **−16.4% / −20.6%**,
-fresh prefill **+38% / +49%**, cached decode **+19% / +25%**.
+Versus baseline: mixed2 wall **−20.9%**, cached decode **+23%**, fresh prefill **+44%**; mixed3 wall **−22.8%**,
+cached decode **+27%**, fresh prefill **+50%**. Versus the previous mix-1024 config: wall **−16.8% / −20.1%**,
+fresh prefill **+39% / +48%**, cached decode **+20% / +23%**.
 
 Why `MIX_T=4096`: smaller mixed slabs paid a large per-step penalty because each `step_mixed_batch` call re-streams
 host experts and repeats stage overhead. `MIX_T=4096` fits up to 4,095 prefill tokens + decode token in one forward,
@@ -68,17 +103,17 @@ matching standalone prefill efficiency while overlapping a cached decode token. 
 Eight distinct 1,151-token repo-code prompts warmed sequentially, then N at a time for 64 tokens each
 (`cached_tokens == prompt_tokens` for every request; no KV swap).
 
-| Slots | Aggregate tok/s baseline | Aggregate tok/s new final | Per-slot tok/s (final) | Engine CPU cores base → final | System busy % base → final |
+| Slots | Aggregate tok/s baseline | Aggregate tok/s final | Per-slot tok/s (final) | Engine CPU cores base → final | System busy % base → final |
 |---:|---:|---:|---|---|---|
-| 1 | 38.10 | **44.11** | 44.1 | 5.82 → **3.95** | 10.55 → 7.72 |
-| 2 | 69.95 | **71.99** | 35.6–36.4 | 6.30 → **3.53** | 12.83 → 7.23 |
-| 3 | 89.64 | **92.35** | 30.8–31.4 | 6.00 → **3.04** | 12.48 → 6.18 |
-| 4 | 104.62 | 102.81 | 25.7–26.3 | 3.36 → **2.72** | 7.48 → 5.70 |
-| 6 | 119.66 | 116.33 | 19.4–20.0 | 2.74 → **2.33** | 5.92 → 4.70 |
-| 8 | 132.03 | 129.72 | 16.2–16.8 | 2.29 → **1.85** | 5.21 → 4.11 |
+| 1 | 38.10 | **45.29** | 45.3 | 5.82 → **3.64** | 10.55 → 6.97 |
+| 2 | 69.95 | **71.95** | 36.0–36.4 | 6.30 → **3.85** | 12.83 → 7.10 |
+| 3 | 89.64 | **92.40** | 30.8–31.4 | 6.00 → **3.37** | 12.48 → 6.78 |
+| 4 | 104.62 | 104.83 | 26.2–26.8 | 3.36 → **2.91** | 7.48 → 6.05 |
+| 6 | 119.66 | 118.12 | 19.7–20.4 | 2.74 → **2.36** | 5.92 → 5.06 |
+| 8 | 132.03 | 129.00 | 16.1–16.8 | 2.29 → **2.05** | 5.21 → 4.28 |
 
 Pure warm-decode scaling is roughly at parity with the previous burst baseline (±2–3%) while engine CPU per
-aggregate token drops 16–49%. At 8 slots: **129.7 tok/s** aggregate using **1.85 engine CPU cores**. Mixed
+aggregate token drops 24–43%. At 8 slots: **129.0 tok/s** aggregate using **2.05 engine CPU cores**. Mixed
 prefill+decode concurrency (§2) is where the scheduler/step changes deliver the double-digit gain.
 
 `STRATA_NC_BATCH_DF2_MAX_N` tuning: `=8` costs 150 VRAM expert slots (`7,947 → 7,797`) and drops N=8 decode
@@ -111,13 +146,15 @@ MTP is attractive for single-stream decode (56.9% accept) but remains optional r
   including staging), startup **~28.3 s load vs ~31.8 s**; first image request loads ViT transparently (~4 s) and
   RSS rises to ~53.3 GiB only when an image is actually used. Verified with a PNG chat request (`images:true`).
 - **Idle after suite/sweep/conc**: sys busy **0.4%**, engine **~1% of one core**, GPU util **0%**, RSS **51.1 GiB**,
-  `VmSwap: 0 kB`, VRAM **37.6 GiB used / 39.9 GiB total**. Active warm decode: **3.0–4.4 engine CPU cores**;
-  8-slot batch: **1.85 cores** for 129.7 tok/s aggregate.
-- **CPU pooling**: `CPU_HT=0` parks HT sibling workers (warm512 `5.00 → 3.42` cores in earlier A/B; new split
-  further reduces to `2.97` cores); `CPU_SPIN_US=0` adds ~6% CPU-second savings with no throughput loss.
+  `VmSwap: 0 kB`, VRAM **37.6 GiB used / 39.9 GiB total**. Active warm decode: **2.6–4.7 engine CPU cores**;
+  8-slot batch: **2.05 cores** for 129.0 tok/s aggregate.
+- **CPU pooling**: `CPU_HT=0` parks HT sibling workers; `CPU_SPIN_US=0` removes worker spin. Final engine CPU:
+  warm512 `2.59` cores (baseline 5.00), warm1024 `4.66` (5.79), mix2 `4.24` (5.26), mix2warm `3.72` (5.52),
+  mix3 `4.53` (5.15). Warm 512 decode reaches **53.8–54.5 tok/s** with 60% DFlash2 acceptance.
 - **Low-RAM config** (`nemochonk-nano-1m-lowram.json`, `--promote 0`, static eprof placement): Host RAM experts
-  `44.62 → 23.75 GiB`, idle RSS **29.5 GiB** (saves ~20 GiB), load 30.3 s. Tradeoff: warm512 decode `48.8` vs
-  `50.7 tok/s` (−3.8%), mix2 wall `4.192` vs `4.070 s` (+3%), mix3 wall `4.967` vs `4.882 s` (+1.7%), cached-decode
+  `44.62 → 23.75 GiB`, idle RSS **29.5 GiB** (saves ~20 GiB), load 30.3 s. Tradeoff (measured before the tap-mode
+  switch; config now also uses `next_read_rms`): warm512 decode `48.8` vs `50.7 tok/s` (−3.8%), mix2 wall `4.192`
+  vs `4.070 s` (+3%), mix3 wall `4.967` vs `4.882 s` (+1.7%), cached-decode
   hit `~76–77%` and CPU cores ~1.5–1.9× higher during cached decode (`mix2warm 13.2 s` vs `7.0 s` CPU-seconds).
   Use when host RAM is tight; default config remains fastest.
 
@@ -136,3 +173,10 @@ MTP is attractive for single-stream decode (56.9% accept) but remains optional r
 - `STRATA_NC_DF2_SHORTLIST_K`/`DRAFT_HEAD_Q4` unchanged from prior validated values; `STRATA_NC_CPU_SPIN_US=0`
   alone was neutral (small additive win with HT0).
 - MTP default: see §4; documented alternative.
+- DFlash2 tap modes: `next_read_norm`/`next_read`/`readout_norm` ~53.7% acceptance and `readout` 37.8%;
+  `next_read_rms` raised acceptance to 60% and was adopted. Depth 2/3 with `next_read_rms` fell to 43.9%/29.3%
+  acceptance and slower decode; depth 1 kept.
+- `--dflash2-cb-q4 0` (BF16 CandidateSelector codebooks): same 60% acceptance, +188 MiB VRAM (−60 expert slots),
+  no speed gain; kept MXFP4 codebooks. `STRATA_NC_DF2_SHORTLIST_K=32768`: +15 slots but warm1024 spec dropped
+  45.5% → 36.2%; kept 64K. `--dflash2-l4-ctx 8192`: +30 slots / neutral short/10K decode, but truncates >8K
+  drafter context on a 1M model; kept 32768. GPU order `[2,0,3,1]`: identical slots/perf; kept `[2,3,0,1]`.

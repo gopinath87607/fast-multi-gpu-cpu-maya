@@ -76,7 +76,7 @@
     "STRATA_NC_PREFILL_Q": "1024",
     "STRATA_NC_DECODE_BURST": "8",
     "STRATA_NC_DRAFT_HEAD_Q4": "1",
-    "STRATA_NC_DF2_TAP_MODE": "next_read_attn_norm",
+    "STRATA_NC_DF2_TAP_MODE": "next_read_rms",
     "STRATA_NC_DF2_SHORTLIST_K": "65536",
     "STRATA_NC_DF2_W_Q4": "1",
     "STRATA_NC_DF2_GRAPHS": "1",
