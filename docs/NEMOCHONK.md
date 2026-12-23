@@ -206,7 +206,13 @@ Chart: [`nemochonk-progress.svg`](nemochonk-progress.svg) · full tables/rejecte
 Recommended launch command (with integrated FastMaya Web UI + live NVML Monitor + Vision + DFlash2/Suffix + KV Prefix Reuse on `:8080`, matching `nemochonk-nano-1m.json`; historical table rows above explicitly note `--mtp 0` where measured without MTP):
 
 ```sh
-# Via serve/server.py + checked-in config (DFlash2 d=1, splits 9,11,11,9, mix MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
+# Persistent restart/launch scripts (same pattern as tools/ds4):
+#   tools/nc/restart-nemochonk-1m-clean.sh   (foreground or setsid nohup; default validated 1M config)
+#   tools/nc/restart-nemochonk-1m.sh         (symlink)
+#   tools/nc/start-nemochonk-1m-fast.sh [lowram|config.json]
+#   NC_CLEAN_MEMORY=1 tools/nc/restart-nemochonk-1m-clean.sh  (optional drop_caches/swapoff reset)
+
+# Via serve/server.py + checked-in config (DFlash2 d=1 tap=next_read_rms, splits 9,11,11,9, mix MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/project-maya/.venv/bin/python" \
   "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \

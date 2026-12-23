@@ -1,0 +1,1 @@
+/home/gopi/strata-deepseek4/tools/nc/restart-nemochonk-1m-clean.sh
