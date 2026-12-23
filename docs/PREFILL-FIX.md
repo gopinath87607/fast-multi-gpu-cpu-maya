@@ -240,5 +240,24 @@ Measured (same server rig, engine `VmSwap: 0 kB`; warm rows where noted):
 CPU stats showed e.g. for 3K: 956/743/849/1196 experts and 10.9–15.1K rows per GPU computed on the
 CPU lane (`cpu_ms` 1.6–2.3 s per GPU, lane_busy=0–2), and for 100K the 128-row tail chunk shared
 619–1062 experts per GPU.  `DS4_PREFILL_CPU_MAX_T=4096` (default) leaves 10K/100K prefix chunks
-GPU-only; raising it to 8192 is the next opt-in test for larger-chunk CPU sharing.  Very small
-prompts (<512 tokens, e.g. 128) still take the windows path (`chunk_min=512`).
+GPU-only.
+
+### Short-prompt chunk threshold + rejected larger CPU share (Dec 23, 2026)
+
+- **`DS4_CHUNK_MIN=64` (kept):** small prompts (64–511 tokens, e.g. 132-token repo-code prompts) now
+  take the chunked CPU+GPU path instead of the windows path.  Same 132-token code prompts:
+  **4.74 s (B) / 4.18 s (D) → 3.27–3.53 s** (about **−25–30%**; clean-config validation 3.52 s
+  both), with CPU share active on ~500–1,400 experts per GPU (`cpu_ms` 0.4–0.9 s).  Prompts below
+  64 tokens still use windows.
+- **`DS4_PREFILL_CPU_MAX_T=8192` (tested, rejected):** raising the CPU-share limit to 8192 activated
+  CPU sharing on the 10K prefix chunks (chunks of ~4.9K tokens; layers 18–24 per GPU, 29–41K rows
+  per GPU).  Streamed weight bytes fell ~13% (189 GB → 164 GB across four GPUs), but four GPUs
+  contend for the single process-wide CPU lane (`lane_mu`): `lane_busy` jumped from 0–3 to 39–78
+  and `wait_ms` exceeded `cpu_ms` (6.3–11.1 s vs 4.4–6.1 s per GPU).  Result: 10K warm
+  **19.63 → 23.82 s**, cold **21.87 → 26.42 s** (slower).  Reverted to default 4096; 100K chunks are
+  ~8.3K rows and were unaffected (warm 73.85 s / 1,353.7 tok/s).
+
+Clean-config validation after reverting `DS4_PREFILL_CPU_MAX_T` (chunk 8,384, default CPU max T
+4,096, `DS4_CHUNK_MIN=64`, engine `VmSwap: 0 kB`, `MemAvailable` 37.4 GB): 132 tok 3.52 s;
+512 tok 8.95 s; 1,024 tok 13.50 s; 3K 14.39 s cold; 10K 21.88 s cold (1.11 GB disk);
+100K 75.45 s / 1,325.0 tok/s cold (9.15 GB disk).

@@ -233,6 +233,10 @@ tools/ds4/start-ds4-1m-fast.sh
   taking experts that are slower on the CPU. Measured: 512 tok 9.29 s (vs 12.15 s), 1024 tok
   14.14 s (vs 16.86 s), 3K 13.68 s warm / 14.34 s cold (vs 15.47 / 17.41 s), 10K 19.63 s warm /
   21.87 s cold (vs 22.06 / 24.69 s), 100K 74.60 s = **1,340.2 tok/s** (vs 80.78 s / 1,237.5).
+- **Short prompts:** `DS4_CHUNK_MIN=64` routes 64–511 token prompts through the chunked CPU+GPU
+  path instead of windows; 132-token code prompts improved **4.18–4.74 s → 3.27–3.53 s** (~25–30%).
+  `DS4_PREFILL_CPU_MAX_T=8192` was tested and rejected (10K warm 19.63 → 23.82 s: four GPUs contend
+  for the single CPU lane); default 4096 stays.
 - **Measured (4-GPU FastMaya, 247 GiB RAM, engine `VmSwap: 0 kB`):**
   - Cold **62,055-token** prompt: **55.2 s = 1,124.6 tok/s** prefill, 8.34 GB disk read; **21.22 tok/s**
     decode at 62K context.
