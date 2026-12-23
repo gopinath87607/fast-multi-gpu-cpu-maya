@@ -1,0 +1,46 @@
+# DeepSeek-V4.1-Flash 2.9bpw 1M — Prefill Progress Map
+
+Chart: [`prefill-progress.svg`](prefill-progress.svg) (open in a browser).
+
+Repo-code prompts from random source files in this repo; times are prefill seconds unless noted.
+Cold/warm differences are noted where disk/Engram cache matters.
+
+## Curve (prompt length vs prefill time)
+
+```text
+seconds
+ 75 |                                                    ● baseline 04a3 (100K cold)
+    |                                                    ● sort/hybrid (100K warm)
+ 22 |                              ● 10K (19.5 warm / 22 cold)
+ 14 |                  ● 3K (14.1)
+    |              ● 1.5K 9.18  ◇ cut_rows 10.37 (rejected for >=1152)
+ 13 |        ● 1028 baseline 13.50 (no skip)
+    |        ○ 1028 hybrid 9.23   <-- skip+intra-chunk cut win
+  9 |     ● 516 sort 8.63
+    |     ○ 516 hybrid 6.67       <-- ~23% faster
+  6 |   ● 451 sort 6.49 / ○ hybrid 6.18
+  3 | ● 132 sort 3.38
+    +------------------------------------------------------------> prompt tokens (log)
+      128  256  512  1K   1.5K 2K   3K       10K             100K
+```
+
+## Milestones
+
+| Stage | 132 tok | 516 tok | 1028 tok | 1.5K | 3K | 10K warm | 100K |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Before CPU+GPU share | 4.74 | 12.15 | 16.86 | — | 15.47 | 22.06 | 80.78 s / 1237 tok/s |
+| `47c584712` EXL3 CPU+GPU share | — | 9.29 | 14.14 | — | 13.68 | 19.63 | 74.60 s / 1340 tok/s |
+| `04a3e86b2` + `CHUNK_MIN=64` | 3.53 | 8.95 | 13.50 | — | 14.39 (cold) | 19.6 (warm) | 75.45 s / 1325 tok/s (cold) |
+| + profile-sorted CPU share | 3.38 | 8.63 | 12.55 | 9.18 | 14.11 | 19.52 | 74.20 s / 1347 tok/s (warm) |
+| + hybrid YOCO cut (`<1152` tok) | pending | **6.67** | **9.23** | 9.18 (baseline kept) | 14.11 (baseline kept) | 19.52 (baseline kept) | 74.20 (baseline kept) |
+
+## Key structural notes
+
+- `kYocoMin=1024` means prompt skip activates only when `n-128 >= 1024`, i.e. **n >= 1152**.
+  Prompts below 1152 run decoder layers 20–39 over all rows, causing the 1024-token cliff.
+- Intra-chunk cut (`DS4_YOCO_CUT_ROWS=1`) with a lower threshold wins where skip was previously disabled
+  (451/516/1028 tokens), because it avoids a separate tail chunk re-streaming encoder experts.
+- For prompts >=1152 tokens the original split-chunk skip pipeline overlap is faster, so the hybrid
+  keeps the original path there.
+- 1–3K single-chunk prompts are PCIe-bandwidth/pipeline limited: only one GPU streams experts at a
+  time during sequential layer stages; multi-chunk prompts reach ~9–10 GB/s aggregate vs ~6 GB/s.
