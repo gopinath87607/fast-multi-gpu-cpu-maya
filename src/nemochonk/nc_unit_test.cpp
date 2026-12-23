@@ -844,6 +844,80 @@ static bool test_kquant_cuda_and_cpu_parity() {
     return ok;
 }
 
+static bool test_fused_wide_ops() {
+    // Bit-exact parity for the fused wide-residual kernels inspired by Mistral vLLM wide_reads:
+    // (1) dual read2 == two read_rmsnorm calls; (2) write_read == write + read_rmsnorm.
+    std::mt19937 rng(9917);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    const int T = 2, H = 3072, R = 3;
+    std::vector<float> hs((size_t)T * R * H);
+    for (auto& x : hs) x = dist(rng);
+    std::vector<float> rp1 = {0.4f, 0.35f, 0.25f}, rp2 = {-0.2f, 0.6f, 0.1f};
+    std::vector<float> wp = {0.3f, 0.5f, -0.1f}, ret = {0.2f, -0.4f, 0.6f};
+    std::vector<uint16_t> nw1(H), nw2(H), up((size_t)T * H), eu((size_t)T * H);
+    for (int i = 0; i < H; ++i) {
+        nw1[i] = f32_to_bf16(0.5f + 0.5f * std::abs(dist(rng)));
+        nw2[i] = f32_to_bf16(0.5f + 0.5f * std::abs(dist(rng)));
+    }
+    for (size_t i = 0; i < (size_t)T * H; ++i) {
+        up[i] = f32_to_bf16(dist(rng));
+        eu[i] = f32_to_bf16(0.25f * dist(rng));
+    }
+    float *d_sref = nullptr, *d_sfuse = nullptr;
+    float *d_rp1 = nullptr, *d_rp2 = nullptr, *d_wp = nullptr, *d_ret = nullptr;
+    __nv_bfloat16 *d_nw1 = nullptr, *d_nw2 = nullptr, *d_up = nullptr, *d_eu = nullptr;
+    __nv_bfloat16 *d_o1r = nullptr, *d_o2r = nullptr, *d_o1f = nullptr, *d_o2f = nullptr;
+    __nv_bfloat16 *d_o1f2 = nullptr, *d_o2f2 = nullptr;
+    const size_t sb = (size_t)T * R * H * sizeof(float);
+    const size_t ob = (size_t)T * H * sizeof(__nv_bfloat16);
+    cudaMalloc(&d_sref, sb); cudaMalloc(&d_sfuse, sb);
+    cudaMalloc(&d_rp1, R * 4); cudaMalloc(&d_rp2, R * 4); cudaMalloc(&d_wp, R * 4); cudaMalloc(&d_ret, R * 4);
+    cudaMalloc(&d_nw1, H * 2); cudaMalloc(&d_nw2, H * 2); cudaMalloc(&d_up, ob); cudaMalloc(&d_eu, ob);
+    cudaMalloc(&d_o1r, ob); cudaMalloc(&d_o2r, ob); cudaMalloc(&d_o1f, ob);
+    cudaMalloc(&d_o2f, ob); cudaMalloc(&d_o1f2, ob); cudaMalloc(&d_o2f2, ob);
+    cudaMemcpy(d_rp1, rp1.data(), R * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_rp2, rp2.data(), R * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wp, wp.data(), R * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ret, ret.data(), R * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_nw1, nw1.data(), H * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_nw2, nw2.data(), H * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_up, up.data(), ob, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_eu, eu.data(), ob, cudaMemcpyHostToDevice);
+
+    auto eq = [&](const void* a, const void* b, size_t nbytes) -> bool {
+        std::vector<uint8_t> x(nbytes), y(nbytes);
+        cudaMemcpy(x.data(), a, nbytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y.data(), b, nbytes, cudaMemcpyDeviceToHost);
+        return std::memcmp(x.data(), y.data(), nbytes) == 0;
+    };
+
+    bool ok = true;
+    // (1) dual read2 parity (prebaked=false => sigmoid(read_logit))
+    cudaMemcpy(d_sref, hs.data(), sb, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sfuse, hs.data(), sb, cudaMemcpyHostToDevice);
+    nc_wide_read_rmsnorm(d_sref, d_rp1, d_nw1, d_o1r, T, H, R, 1e-5f, nullptr, false);
+    nc_wide_read_rmsnorm(d_sref, d_rp2, d_nw2, d_o2r, T, H, R, 1e-5f, nullptr, false);
+    nc_wide_read2_rmsnorm(d_sfuse, d_rp1, d_nw1, d_o1f, d_rp2, d_nw2, d_o2f, T, H, R, 1e-5f, nullptr, false);
+    const bool r1 = eq(d_o1r, d_o1f, ob) && eq(d_o2r, d_o2f, ob);
+    // (2) write_read parity (extra_update path too)
+    cudaMemcpy(d_sref, hs.data(), sb, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sfuse, hs.data(), sb, cudaMemcpyHostToDevice);
+    nc_wide_write(d_sref, d_up, d_eu, d_wp, d_ret, 0.1f, T, H, R, nullptr, false);
+    nc_wide_read_rmsnorm(d_sref, d_rp2, d_nw2, d_o2r, T, H, R, 1e-5f, nullptr, false);
+    nc_wide_write_read_rmsnorm(d_sfuse, d_up, d_eu, d_wp, d_ret, 0.1f,
+                               d_rp2, d_nw2, d_o2f2, T, H, R, 1e-5f, nullptr, false);
+    const bool r2 = eq(d_sref, d_sfuse, sb) && eq(d_o2r, d_o2f2, ob);
+    if (!r1) std::printf("[FAIL] fused wide_read2 differs from two wide_read calls\n");
+    if (!r2) std::printf("[FAIL] fused wide_write_read differs from wide_write + wide_read\n");
+    ok = ok && r1 && r2;
+    std::printf("[PASS/CHECK] Fused wide residual ops (read2=%d write_read=%d, bit-exact): %s\n",
+                (int)r1, (int)r2, ok ? "PASS" : "FAIL");
+    cudaFree(d_sref); cudaFree(d_sfuse); cudaFree(d_rp1); cudaFree(d_rp2); cudaFree(d_wp); cudaFree(d_ret);
+    cudaFree(d_nw1); cudaFree(d_nw2); cudaFree(d_up); cudaFree(d_eu);
+    cudaFree(d_o1r); cudaFree(d_o2r); cudaFree(d_o1f); cudaFree(d_o2f); cudaFree(d_o1f2); cudaFree(d_o2f2);
+    return ok;
+}
+
 static bool test_fused_q8_epilogues() {
     std::mt19937 rng(7771);
     std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
@@ -3710,6 +3784,7 @@ int main(int argc, char** argv) {
         ok &= test_sk_gpu_vs_cpu_parity();
         ok &= test_parallel_moe_router();
         ok &= test_kquant_cuda_and_cpu_parity();
+        ok &= test_fused_wide_ops();
         ok &= test_fused_q8_epilogues();
         ok &= test_mqa16_and_256k_dsa_topk();
         ok &= test_peer_direct_signal_mxfp4();

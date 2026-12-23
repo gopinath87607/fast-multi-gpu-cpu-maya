@@ -159,7 +159,8 @@ Verified on `2× RTX 5060 8 GB (PCIe Gen3 x8) + 2× RTX 3060 12 GB (PCIe Gen3 x1
   - **Pinned Direct-DMA + Aged-LFU + `T<32` Rate Limit**: Skips the 4.8 MB `memcpy` staging ring whenever `host_arena.cuda_pinned` is active, applies periodic `>>= 1` Aged-LFU decay (`token_tick >> 8`), and caps decode/verify promotions (`STRATA_NC_PROMO_BUDGET`, default `2/step` for `T < 32`) so PCIe Gen3 x8 links never choke `ev_router` / `bridge` traffic (raising Base `--promote 4` from `33.47` -> `47.19 tok/s`).
   - **Disjoint Static AVX2 + SIMD `clamped_relu2` + Zero-Spin**: Separated `async_cv_` / `idle_cv_` removes thundering-herd futex wakes on `start_groups_async`; `cur_direct_t1_` statically partitions `W1` and assigns disjoint output rows per thread on `W2` (`0` atomics, `0` `tls_out_` reduction); `nc_clamped_relu2_vec_avx2_impl` vectorizes `clamped_relu2` with bit-exact BF16 rounding (`max_rel=0.00e+00`); and `STRATA_NC_CPU_SPIN_US=800` drops idle `%CPU` to **`0.0%`**.
   - **`.nc_eprof` Hot-Expert Preloading (`--eprof 1`, Project-Maya `NCEPROF1` format)**: Automatically saves and reloads per-layer `NCEPROF1` hit counts (`80% recent / 20% historical` blend atomic write), preloading the hottest ~59% experts straight into VRAM from token #1 (`92.0%` hit -> **`49.86 tok/s`** Base `--promote 4`, `139.89 tok/s` `pp256`, **`55.13 tok/s`** Spec code chat).
-  - **Lookup-16 TensorCore Verify & `Flash-422B` Readiness**: Templated `k_bf16_gemv_vec<8/16>` + `k_fp8_block32_gemv_vec<8/16>` support zero-scratch verification up to `--lookup-max-t 16` (`min_cos=1.0000000`), `--head-fp8 -1|0|1` cuts RTX 3060 LM-head time `4.80 -> 2.50 ms`, `k_mqa_attn_mqa16_fp8_tc` passes `compute-sanitizer --tool racecheck` with `0` hazards after adding `__syncwarp()`, and `nc_safetensors.hpp` + `nc_kernels.cu` handle `NemoChonk-Flash-422B` (`52` blocks, `FfnKind::NONE` block 2, `idx_heads=8`, `POSIX_FADV_DONTNEED` streaming load).
+  - **Lookup-16 TensorCore Verify & `Flash-422B` Readiness**: Templated `k_bf16_gemv_vec<8/16>` + `k_fp8_block32_gemv_vec<8/16>` support zero-scratch verification up to `--lookup-max-t 16` (`min_cos=1.0000000`), `--head-fp8 -1|0|1` cuts RTX 3060 LM-head time `4.80 -> 2.50 ms`, `k_mqa_attn_mqa16_fp8_tc` passes `compute-sanitizer --tool racecheck` with `0` hazards after adding `__syncwarp()`, and `nc_safetensors.hpp` + `nc_kernels.cu` handle `NemoChonk-Flash-422B` (`52` blocks, 12 `FfnKind::NONE` blocks, `idx_heads=8`, `ml5_mxfp4_pruned_v1` widths, `POSIX_FADV_DONTNEED` streaming load).
+  - **Fused Wide-Residual Kernels (Mistral vLLM `wide_reads`-inspired)**: `nc_wide_read2_rmsnorm` fuses mixer + MoE-shortcut reads of the 3 FP32 streams into one pass (36 MoE blocks); `nc_wide_write_read_rmsnorm` fuses a wide write with the following FFN RMSNorm read (40 Dense/MoE blocks). Both are bit-exact vs separate calls (`nc_unit_test`), 0 spills, and used in T=1 CUDA graph, prefill, batch and mixed paths. Cost-aware splitter now uses last-GPU-specific workspace estimates so tight 8/12 GB last GPUs do not fall back to full prefill workspace and lose all expert slots.
 - **Lend & Borrow 4-phase Union Workspace (`nc_borrow.hpp`)**: Aliases non-overlapping Phase 1 (GDP), Phase 2 (DSA + Indexer), Phase 3 (Dense), and Phase 4 (MoE) scratch into a single union arena (`~0.97–1.00 GiB/GPU` borrowed from slot-major MoE tail only during multi-token prefill), restoring hot tail experts sorted descending by `expert_hits` (`borrow_end_all()`) and holding **`8,451/14,336` (`58.9%`)** experts resident in VRAM for decode at `1M` context (`--ctx 1048576`).
 - **TensorCore MXFP4 + BF16-TC DSA Indexer (`nc_kernels.cu`)**: `M_tile=64` WMMA MXFP4 prefill (`cos=1.0000000`), `M_Q=32` BF16 WMMA Lightning Indexer + batched 8-bit radix Top-2048 (`k_dsa_hist8_batch`, zero spills), 128-thread parallel softmax in `k_mqa_attn_mqa16_fp8_tc`, and `N>=2048` 4-row FP8 decode GEMV (`k_fp8_block32_gemv_m1_4r`).
 - **Heterogeneous 4-GPU Auto-Balancer (`{10, 9, 10, 11}`)**: Balances 40 blocks cleanly across mixed 8 GB + 12 GB cards (accounting for DSA KV cache + `output.weight` on GPU 3 and synchronizing `ev_mixer_done` before `copy_stream` prefill expert staging).
@@ -179,8 +180,8 @@ Chart: [`nemochonk-progress.svg`](nemochonk-progress.svg) · full tables/rejecte
 - **Low CPU**: `CPU_HT=0` + `CPU_SPIN_US=0` park HT siblings and remove worker spin: warm512 engine CPU `5.00 -> 2.59 cores`, warm1024 `5.79 -> 4.66`, mix2 `5.26 -> 4.24`, mix2warm `5.52 -> 3.72`, mix3 `5.15 -> 4.53`; warm512 decode `53.8–54.5 tok/s`. 8-slot cached decode: **129.0 tok/s aggregate** using **2.05 engine CPU cores** (all 8 slots cached, no KV swap).
 - **Resources**: lazy vision cuts fresh text-only startup RSS from 54.4 → **49.4 GiB** and load from ~31.8 → ~28.3 s (first image lazy-loads ~4.6 GiB in ~4 s; tested PNG request). Idle after workload: 0.4% system busy, ~1% of one engine core, 0% GPU, **51.1 GiB RSS**, 0 swap, 37.6 GiB VRAM used. `--promote 0` low-RAM config (`nemochonk-nano-1m-lowram.json`): Host RAM experts `44.62 -> 23.75 GiB`, idle RSS **29.5 GiB**, warm512 `48.8 tok/s`, mix2 `4.192 s`, mix3 `4.967 s` (slightly slower; cached-decode CPU ~1.5×).
 - **Single-request prefill curve** (fresh repo-code prompts, final config): `129` tok `0.41 s` (`314 t/s`), `500` `0.94 s` (`530`), `1,168` `1.67 s` (`699`), `1,613` `2.02 s` (`797`), `2,170` `2.50 s` (`867`), `3,141` `2.79 s` (`1,126`), `10,582` `5.90 s` (`1,792`), `106,031` `32.45 s` (`3,268`). That is 4–19% faster prefill than baseline burst across the curve.
-- **MTP**: §4 in progress doc — `mtp=1, d=2` single-stream warm decode ~57.3 tok/s (burst) / 52.8 (mix), but +1.6 GiB host experts and mixed-step history invalidation leave it optional.
-- **Rejected**: `MIX_T<=1024`, burst `PREFILL_Q<=256`, `BATCH_DF2_MAX_N=8/1`, depth `2/3`, draft head FP8, `CPU_BUDGET_DIV=1`, `PROMO_PER_LAYER=0`, `PIPE_CHUNK=4096`, `promote 0` as default (kept as low-RAM preset).
+- **MTP**: §4 in progress doc — on **Nano**, `mtp=1, d=2` single-stream warm decode ~57.3 tok/s (burst) / 52.8 (mix), but +1.6 GiB host experts and mixed-step history invalidation leave it optional. On **Flash-422B**, `--mtp 1 --mtp-depth 3` achieved 59% draft acceptance / 2.86 tok/step but 4-token verification costs ~299 ms/verify step (vs ~83 ms plain token) due cold-expert streaming, dropping decode to ~8.6–9.1 tok/s; rejected (see [NEMOCHONK-FLASH-PROGRESS.md](NEMOCHONK-FLASH-PROGRESS.md)).
+- **Rejected**: `MIX_T<=1024`, burst `PREFILL_Q<=256`, `BATCH_DF2_MAX_N=8/1`, depth `2/3`, draft head FP8, `CPU_BUDGET_DIV=1`, `PROMO_PER_LAYER=0`, `PIPE_CHUNK=4096` on Nano (kept `4096` for **Flash** where it fixes the 2K–4K streaming cliff), `promote 0` as Nano default (kept as low-RAM preset; Flash uses `--promote 0` as default).
 
 ### Verified `1M` Context Benchmarks (`--ctx 1048576 --kv-fp8 1 --dense-fp8 1 --borrow 1 --chunk 4096 --promote 4 --mtp 0`)
 
@@ -231,10 +232,14 @@ cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_BATCH_MTP=1 exec /usr/bin/numac
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```
 
-And for `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300` (`196 GB`, `52` blocks, `idx_heads=8`, `FfnKind::NONE` block 2, `ml5_mxfp4_pruned_v1` pruned MXFP4 widths `1792..7040` on 16 early blocks, `7.64 GiB` FP8 KV @ `1M`, `POSIX_FADV_DONTNEED` streaming load) or native `NemoChonk-Flash-422B-A24B-Preview` (`258.31 GB`; use `--promote 0` on 256 GiB host RAM to avoid duplicate host/VRAM expert copies):
+And for `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300` (`196 GB`, `52` blocks: 40 GDP, 12 DSA, 36 MoE, 4 Dense, 12 NONE, `idx_heads=8`, `ml5_mxfp4_pruned_v1` pruned MXFP4 widths `1792..7040` on 16 early blocks, `7.64 GiB` FP8 KV @ `1M`, `POSIX_FADV_DONTNEED` streaming load) or native `NemoChonk-Flash-422B-A24B-Preview` (`258.31 GB`; use `--promote 0` on 256 GiB host RAM to avoid duplicate host/VRAM expert copies):
 
 ```sh
-# Verified 1M config (nemochonk-flash-422b-1m.json: STRATA_NC_PIN_HOST=0, STRATA_NC_MOE_TASK_CAP=8192, auto DP split 11/18/15/8):
+# Verified fastest 1M config (nemochonk-flash-422b-1m.json):
+#   GPU order 2,1,0,3; explicit split 11,10,14,17 (8GB 5060s on pruned early blocks,
+#   12GB 3060s on heavy late blocks); mix MIX_T=4096; PIPE_CHUNK=4096;
+#   reserve 0.25GB; NUMA_INTERLEAVE=2; MTP off after MTP depth-3 benchmark loss;
+#   fused wide-residual dual-read and write+read kernels.
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/project-maya/.venv/bin/python" \
   "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
@@ -243,19 +248,25 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   --port 8080 --open
 
 # Or direct binary:
-cd /path/to/fast-multi-gpu-cpu-maya && STRATA_NC_PIN_HOST=0 STRATA_NC_MOE_TASK_CAP=8192 exec /usr/bin/numactl --interleave=0,1 \
+cd /path/to/fast-multi-gpu-cpu-maya && \
+  STRATA_NC_SCHED=mix STRATA_NC_MIX_T=4096 STRATA_NC_PIPE_CHUNK=4096 \
+  STRATA_NC_NUMA_INTERLEAVE=2 STRATA_NC_PIN_HOST=0 STRATA_NC_MOE_TASK_CAP=8192 \
+  exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/fast-multi-gpu-cpu-maya/build-nemochonk/strata-nemochonk" \
   --model "/path/to/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300" \
-  --gpu-ids 2,3,0,1 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.35 \
+  --gpu-ids 2,1,0,3 --splits 11,10,14,17 --ctx 1048576 --chunk 4096 --vram-reserve-gb 0.25 \
   --promote 0 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 \
   --mtp 0 --spec auto --lookup-max-t 16 --spec-max 15 --vision 1 \
   --reasoning max --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 0 \
   --host 0.0.0.0 --port 8080 --web-dir "/path/to/fast-multi-gpu-cpu-maya/serve/web" --open
 ```
 
+`nemochonk-flash-422b-1m-lowcpu.json` omits `STRATA_NC_NUMA_INTERLEAVE` (local per-NUMA pools): ~1.5× lower active CPU, ~7–14% slower decode/mixed walls. Full architecture/layer map, external Mistral vLLM research, placement/tuning tables and rejected experiments: [NEMOCHONK-FLASH-PROGRESS.md](NEMOCHONK-FLASH-PROGRESS.md).
+
 Verified `TTGAI` Flash-422B @ `1M` on `2x RTX 5060 8GB (PCIe 3.0 x8) + 2x RTX 3060 12GB (x16)` + `247 GiB` DDR4-2400 dual-NUMA:
 
 | Config | Split | VRAM exp | Host RAM (`VmRSS` / `VmSwap`) | Load / `SIGTERM` | Plain decode | Verbatim Suffix copy | Prefill `9K` / `18K` |
 |---|---|---|---|---|---|---|---|
 | `--chunk 2048`, pinned | `10/17/17/8` (manual) | `1,359/18,432 (7.4%)` | `178.5 GB` / `0 kB` | `353.3s` / `8.08s` | `11.37 tok/s` | `16.39 tok/s` (`98.6%`) | `362.9` / `443.3 tok/s` |
-| `--chunk 4096`, `PIN_HOST=0` | `11/18/15/8` (auto) | `1,189/18,432 (6.5%)` | `181.7 GB` / `0 kB` | `327.9s` / `2.77s` | **`11.77 tok/s`** | `14.35 tok/s` (`85.4%`) | **`406.1` / `560.4 tok/s`** |
+| `--chunk 4096`, `PIN_HOST=0` (baseline) | `11/18/15/8` (auto) | `1,189/18,432 (6.5%)` | `181.7 GB` / `0 kB` | `327.9s` / `2.77s` | `11.77 tok/s` | `14.35 tok/s` (`85.4%`) | `406.1` / `560.4 tok/s` |
+| **Final** (`mix4096`, `PIPE_CHUNK=4096`, `NUMA_IL=2`, fused wide ops, wavefront prefill subpools) | `11,10,14,17` on `2,1,0,3` | **`1,450/18,432 (7.9%)`** | `173.25 GiB RSS` / `0 kB` | `~311s` / `~2.7s` | **`12.98 tok/s`** warm512 (`12.63` cold512) | `40–61%` suffix accept | **`188.2 tok/s` mix3 fresh / `147.7` mix2 fresh** (`90.2` cold512, 10K `318.0 tok/s`) |

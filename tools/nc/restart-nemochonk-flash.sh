@@ -1,0 +1,1 @@
+/home/gopi/strata-deepseek4/tools/nc/restart-nemochonk-flash-clean.sh

@@ -340,6 +340,238 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
     }
 }
 
+// Fused dual read: one pass over the 3 FP32 wide-residual streams produces both
+// the mixer normed input and the MoE shortcut normed input. Pattern inspired by
+// Mistral5-NemoChonk-Preview vLLM `wide_reads` (Apache-2.0); Strata CUDA port by
+// Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
+__global__ void k_wide_read2_rmsnorm_v4(const float* __restrict__ streams,
+                                        const float* __restrict__ read_param,
+                                        const __nv_bfloat16* __restrict__ norm_w,
+                                        __nv_bfloat16* __restrict__ out,
+                                        const float* __restrict__ read_param2,
+                                        const __nv_bfloat16* __restrict__ norm_w2,
+                                        __nv_bfloat16* __restrict__ out2,
+                                        int H, float eps, bool prebaked) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_warp1[8];
+    __shared__ float s_warp2[8];
+
+    const float f10 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+    const float f11 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+    const float f12 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    const float f20 = prebaked ? read_param2[0] : d_sigmoid(read_param2[0]);
+    const float f21 = prebaked ? read_param2[1] : d_sigmoid(read_param2[1]);
+    const float f22 = prebaked ? read_param2[2] : d_sigmoid(read_param2[2]);
+
+    const float4* st0 = reinterpret_cast<const float4*>(streams + (int64_t)t * 3 * H);
+    const float4* st1 = st0 + H4;
+    const float4* st2 = st1 + H4;
+
+    float4 xr1[6];
+    float4 xr2[6];
+    float sumsq1 = 0.0f;
+    float sumsq2 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            float4 a = st0[i];
+            float4 b = st1[i];
+            float4 c = st2[i];
+            float4 m1, m2;
+            m1.x = d_bf16_round(fmaf(a.x, f10, fmaf(b.x, f11, c.x * f12)));
+            m1.y = d_bf16_round(fmaf(a.y, f10, fmaf(b.y, f11, c.y * f12)));
+            m1.z = d_bf16_round(fmaf(a.z, f10, fmaf(b.z, f11, c.z * f12)));
+            m1.w = d_bf16_round(fmaf(a.w, f10, fmaf(b.w, f11, c.w * f12)));
+            m2.x = d_bf16_round(fmaf(a.x, f20, fmaf(b.x, f21, c.x * f22)));
+            m2.y = d_bf16_round(fmaf(a.y, f20, fmaf(b.y, f21, c.y * f22)));
+            m2.z = d_bf16_round(fmaf(a.z, f20, fmaf(b.z, f21, c.z * f22)));
+            m2.w = d_bf16_round(fmaf(a.w, f20, fmaf(b.w, f21, c.w * f22)));
+            xr1[k] = m1;
+            xr2[k] = m2;
+            sumsq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, sumsq1))));
+            sumsq2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, sumsq2))));
+        }
+    }
+
+    sumsq1 = warp_reduce_sum(sumsq1);
+    sumsq2 = warp_reduce_sum(sumsq2);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) { s_warp1[wid] = sumsq1; s_warp2[wid] = sumsq2; }
+    __syncthreads();
+    float total1 = (tid < 8) ? s_warp1[tid] : 0.0f;
+    float total2 = (tid < 8) ? s_warp2[tid] : 0.0f;
+    if (wid == 0) {
+        total1 = warp_reduce_sum(total1);
+        total2 = warp_reduce_sum(total2);
+    }
+    if (tid == 0) {
+        s_warp1[0] = rsqrtf(total1 / (float)H + eps);
+        s_warp2[0] = rsqrtf(total2 / (float)H + eps);
+    }
+    __syncthreads();
+    const float inv1 = s_warp1[0];
+    const float inv2 = s_warp2[0];
+
+    const uint2* nw1 = reinterpret_cast<const uint2*>(norm_w);
+    const uint2* nw2 = reinterpret_cast<const uint2*>(norm_w2);
+    uint2* dst1 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
+    uint2* dst2 = reinterpret_cast<uint2*>(out2 + (int64_t)t * H);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 wb1 = nw1[i];
+            uint2 wb2 = nw2[i];
+            float2 w101 = nc_bf162_to_f32x2_dev(wb1.x);
+            float2 w123 = nc_bf162_to_f32x2_dev(wb1.y);
+            float2 w201 = nc_bf162_to_f32x2_dev(wb2.x);
+            float2 w223 = nc_bf162_to_f32x2_dev(wb2.y);
+            float4 a = xr1[k];
+            float4 b = xr2[k];
+            uint2 o1, o2;
+            o1.x = nc_f32x2_to_bf162_bits(a.x * inv1 * w101.x, a.y * inv1 * w101.y);
+            o1.y = nc_f32x2_to_bf162_bits(a.z * inv1 * w123.x, a.w * inv1 * w123.y);
+            o2.x = nc_f32x2_to_bf162_bits(b.x * inv2 * w201.x, b.y * inv2 * w201.y);
+            o2.y = nc_f32x2_to_bf162_bits(b.z * inv2 * w223.x, b.w * inv2 * w223.y);
+            dst1[i] = o1;
+            dst2[i] = o2;
+        }
+    }
+}
+
+void nc_wide_read2_rmsnorm(const float* streams,
+                           const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                           const float* d_read_param2, const __nv_bfloat16* norm_w2, __nv_bfloat16* out2,
+                           int T, int H, int R, float eps, cudaStream_t stream, bool prebaked) {
+    if (R == 3 && (H & 3) == 0 && H <= 6144) {
+        k_wide_read2_rmsnorm_v4<<<T, 256, 0, stream>>>(
+            streams, d_read_param, norm_w, out, d_read_param2, norm_w2, out2, H, eps, prebaked);
+    } else {
+        nc_wide_read_rmsnorm(streams, d_read_param, norm_w, out, T, H, R, eps, stream, prebaked, nullptr);
+        nc_wide_read_rmsnorm(streams, d_read_param2, norm_w2, out2, T, H, R, eps, stream, prebaked, nullptr);
+    }
+}
+
+// Fused wide write + next read: updates the 3 FP32 streams and immediately mixes the
+// updated streams into a BF16 RMSNorm output in the same pass. Pattern inspired by
+// Mistral5-NemoChonk-Preview vLLM `wide_reads` (Apache-2.0); Strata CUDA port by
+// Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
+__global__ void k_wide_write_read_rmsnorm_v4(float* __restrict__ streams,
+                                             const __nv_bfloat16* __restrict__ update,
+                                             const __nv_bfloat16* __restrict__ extra_update,
+                                             const float* __restrict__ write_param,
+                                             const float* __restrict__ ret_param,
+                                             float max_forget,
+                                             const float* __restrict__ read_param,
+                                             const __nv_bfloat16* __restrict__ norm_w,
+                                             __nv_bfloat16* __restrict__ out,
+                                             int H, float eps, bool prebaked) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int H4 = H >> 2;
+    __shared__ float s_warp[8];
+
+    const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
+    const float w1 = prebaked ? write_param[1] : (2.0f * d_sigmoid(write_param[1]));
+    const float w2 = prebaked ? write_param[2] : (2.0f * d_sigmoid(write_param[2]));
+    const float r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[0]));
+    const float r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
+    const float r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
+    const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+    const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+    const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+
+    float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
+    float4* st1 = st0 + H4;
+    float4* st2 = st1 + H4;
+    const uint2* up4 = reinterpret_cast<const uint2*>(update + (int64_t)t * H);
+    const uint2* eu4 = extra_update ? reinterpret_cast<const uint2*>(extra_update + (int64_t)t * H) : nullptr;
+
+    float4 xr[6];
+    float sumsq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 ub = up4[i];
+            float2 u01 = nc_bf162_to_f32x2_dev(ub.x);
+            float2 u23 = nc_bf162_to_f32x2_dev(ub.y);
+            if (eu4 != nullptr) {
+                uint2 eb = eu4[i];
+                float2 e01 = nc_bf162_to_f32x2_dev(eb.x);
+                float2 e23 = nc_bf162_to_f32x2_dev(eb.y);
+                u01.x += e01.x; u01.y += e01.y;
+                u23.x += e23.x; u23.y += e23.y;
+            }
+            float4 s0 = st0[i];
+            float4 s1 = st1[i];
+            float4 s2 = st2[i];
+            s0.x = fmaf(s0.x, r0, w0 * u01.x); s0.y = fmaf(s0.y, r0, w0 * u01.y);
+            s0.z = fmaf(s0.z, r0, w0 * u23.x); s0.w = fmaf(s0.w, r0, w0 * u23.y);
+            s1.x = fmaf(s1.x, r1, w1 * u01.x); s1.y = fmaf(s1.y, r1, w1 * u01.y);
+            s1.z = fmaf(s1.z, r1, w1 * u23.x); s1.w = fmaf(s1.w, r1, w1 * u23.y);
+            s2.x = fmaf(s2.x, r2, w2 * u01.x); s2.y = fmaf(s2.y, r2, w2 * u01.y);
+            s2.z = fmaf(s2.z, r2, w2 * u23.x); s2.w = fmaf(s2.w, r2, w2 * u23.y);
+            st0[i] = s0; st1[i] = s1; st2[i] = s2;
+            float4 m;
+            m.x = d_bf16_round(fmaf(s0.x, f0, fmaf(s1.x, f1, s2.x * f2)));
+            m.y = d_bf16_round(fmaf(s0.y, f0, fmaf(s1.y, f1, s2.y * f2)));
+            m.z = d_bf16_round(fmaf(s0.z, f0, fmaf(s1.z, f1, s2.z * f2)));
+            m.w = d_bf16_round(fmaf(s0.w, f0, fmaf(s1.w, f1, s2.w * f2)));
+            xr[k] = m;
+            sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+        }
+    }
+
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        int i = tid + k * 256;
+        if (i < H4) {
+            uint2 wbits = nw4[i];
+            float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
+            float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
+            float4 m = xr[k];
+            uint2 ob;
+            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
+            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            out4[i] = ob;
+        }
+    }
+}
+
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_param, const float* d_ret_param, float max_forget,
+                                const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream, bool prebaked) {
+    if (R == 3 && (H & 3) == 0 && H <= 6144) {
+        k_wide_write_read_rmsnorm_v4<<<T, 256, 0, stream>>>(
+            streams, update, extra_update, d_write_param, d_ret_param, max_forget,
+            d_read_param, norm_w, out, H, eps, prebaked);
+    } else {
+        nc_wide_write(streams, update, extra_update, d_write_param, d_ret_param,
+                      max_forget, T, H, R, stream, prebaked);
+        nc_wide_read_rmsnorm(streams, d_read_param, norm_w, out, T, H, R, eps, stream, prebaked, nullptr);
+    }
+}
+
 __global__ void k_wide_write_v4(float* __restrict__ streams,
                                 const __nv_bfloat16* __restrict__ update,
                                 const __nv_bfloat16* __restrict__ extra_update,

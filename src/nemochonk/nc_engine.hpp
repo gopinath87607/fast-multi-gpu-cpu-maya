@@ -356,6 +356,8 @@ bool compute_block_splits_cost_aware(const NcConfig& cfg,
                                      std::vector<double>& out_stage_s,
                                      std::string& err,
                                      bool mtp_active = false,
-                                     double prefill_ws_est = 0.0);
+                                     double prefill_ws_est = 0.0,
+                                     double prefill_ws_last_est = -1.0,
+                                     double scratch_last_est = -1.0);
 
 }  // namespace strata::nemochonk

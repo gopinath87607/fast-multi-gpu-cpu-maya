@@ -32,11 +32,28 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr);
 
+// Fused dual wide-residual read+RMSNorm (mixer + shortcut MoE reads of the same streams).
+// Reads the 3 FP32 streams once, matching two nc_wide_read_rmsnorm calls.
+void nc_wide_read2_rmsnorm(const float* streams,
+                           const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                           const float* d_read_param2, const __nv_bfloat16* norm_w2, __nv_bfloat16* out2,
+                           int T, int H, int R, float eps, cudaStream_t stream,
+                           bool prebaked = false);
+
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
                    const float* d_write_param, const float* d_ret_param,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
+
+// Fused wide write + read+RMSNorm (mixer write followed by FFN read of the new streams).
+// Matches nc_wide_write(...) followed by nc_wide_read_rmsnorm(...), reading/writing streams once.
+void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_param, const float* d_ret_param, float max_forget,
+                                const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                int T, int H, int R, float eps, cudaStream_t stream,
+                                bool prebaked = false);
 
 // Refusal-direction ablation: projects dir out of T bf16 rows of H in place (flags[r] per row).
 void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flags, float scale,
