@@ -1187,6 +1187,7 @@ struct NcEngine::Impl {
     std::vector<std::vector<uint64_t>> eprof_loaded_hits;
     bool eprof_loaded_from_disk = false;
     std::mutex eprof_mu;
+    std::mutex vision_load_mu;
     uint64_t eprof_last_saved_obs = 0;
     bool prof_enabled = false;
     bool prof_detail = false;
@@ -6779,14 +6780,26 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             double sc = placement_.borrow_gib[(size_t)gi] + placement_.free_gib[(size_t)gi];
             if (sc > best_gb) { best_gb = sc; best_vis = gi; }
         }
-        std::string verr;
-        if (impl_->vision.load(cfg_, impl_->st, impl_->gpus[(size_t)best_vis].dev_id, verr)) {
-            impl_->vis_gpu_slot = best_vis;
+        static const bool vision_lazy = []() {
+            const char* e = std::getenv("STRATA_NC_VISION_LAZY");
+            return (e == nullptr) || (std::atoi(e) != 0);
+        }();
+        impl_->vis_gpu_slot = best_vis;
+        if (vision_lazy) {
+            // Keep the 3.1 GiB ViT in the safetensors files until the first image request; text-only
+            // serving then avoids both the host RAM footprint and startup load time.
             placement_.vision_loaded = true;
             placement_.vision_device = impl_->gpus[(size_t)best_vis].dev_id;
-            placement_.vision_ram_gib = (double)impl_->vision.host_bytes() / (1024.0 * 1024.0 * 1024.0);
-        } else if (!opts.quiet) {
-            std::fprintf(stderr, "[nc] Vision encoder disabled (%s)\n", verr.c_str());
+            placement_.vision_ram_gib = 0.0;
+        } else {
+            std::string verr;
+            if (impl_->vision.load(cfg_, impl_->st, impl_->gpus[(size_t)best_vis].dev_id, verr)) {
+                placement_.vision_loaded = true;
+                placement_.vision_device = impl_->gpus[(size_t)best_vis].dev_id;
+                placement_.vision_ram_gib = (double)impl_->vision.host_bytes() / (1024.0 * 1024.0 * 1024.0);
+            } else if (!opts.quiet) {
+                std::fprintf(stderr, "[nc] Vision encoder disabled (%s)\n", verr.c_str());
+            }
         }
     }
 
@@ -9305,8 +9318,21 @@ bool NcEngine::step_mixed_batch(const std::vector<NcBatchStepItem>& decode_items
 
 bool NcEngine::encode_image(const NcVisionImage& img, NcEncodedImage& out, std::string& err) {
     if (!impl_->vision.loaded()) {
-        err = "vision encoder not loaded";
-        return false;
+        if (!placement_.vision_loaded) {
+            err = "vision encoder not loaded";
+            return false;
+        }
+        std::lock_guard<std::mutex> vlk(impl_->vision_load_mu);
+        if (!impl_->vision.loaded()) {
+            auto& vg0 = impl_->gpus[(size_t)impl_->vis_gpu_slot];
+            std::string verr;
+            if (!impl_->vision.load(cfg_, impl_->st, vg0.dev_id, verr)) {
+                err = "vision lazy load failed: " + verr;
+                return false;
+            }
+            placement_.vision_ram_gib = (double)impl_->vision.host_bytes() / (1024.0 * 1024.0 * 1024.0);
+            placement_.vision_device = vg0.dev_id;
+        }
     }
     const int gi = impl_->vis_gpu_slot;
     auto& vg = impl_->gpus[(size_t)gi];

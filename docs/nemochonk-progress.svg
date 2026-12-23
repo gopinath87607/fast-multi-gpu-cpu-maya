@@ -1,25 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="840" viewBox="0 0 1180 840">
 <rect width="100%" height="100%" fill="#0f172a"/>
 <style>text{font-family:DejaVu Sans,Arial,sans-serif;fill:#e2e8f0}.t{font-size:12px}.h{font-size:15px;font-weight:700}.s{font-size:11px;fill:#94a3b8}.l{font-size:10.5px;fill:#64748b}.v{font-size:10px;fill:#cbd5e1}.small{font-size:9.5px;fill:#94a3b8}</style>
-<text x="28.0" y="30.0" class="h">NemoChonk-Nano-95B-A7B 1M: concurrency, MTP &amp; resource progress map</text>
-<text x="28.0" y="49.0" class="s">4 GPUs (2x RTX 3060 12GB + 2x RTX 5060 8GB), dual Xeon E5-2680 v4 (56 logical CPUs), 1M ctx FP8 KV+dense, DFlash2 d=2, 8 HTTP slots. Repo-code prompts, temp=0, 64 gen tok unless noted.</text>
+<text x="28.0" y="30.0" class="h">NemoChonk-Nano-95B-A7B 1M: prefill, concurrency &amp; resource progress map</text>
+<text x="28.0" y="49.0" class="s">4 GPUs (2x RTX 3060 12GB + 2x RTX 5060 8GB), dual Xeon E5-2680 v4 (56 logical CPUs), 1M ctx FP8 KV+dense, DFlash2 d=1, 8 HTTP slots. Repo-code prompts, temp=0, 64 gen tok unless noted.</text>
 <rect x="30.0" y="70.0" width="555.0" height="330.0" rx="10" fill="#111827" stroke="#334155"/>
-<text x="46.0" y="94.0" class="h">Prefill time vs prompt length (fresh repo-code, final config)</text>
-<text x="46.0" y="111.0" class="small">Single request, 8 generated tokens; prefill speed rises with batch size. Baseline burst overlaps within measurement noise (±2%).</text>
+<text x="46.0" y="94.0" class="h">Prefill time vs prompt length (fresh repo-code, single request)</text>
+<text x="46.0" y="111.0" class="small">8 generated tokens; baseline = burst d=2 split 10/11/10/9; final = mix T=4096, split 9/11/11/9, d=1, reserve 0.25GB.</text>
 <line x1="85.0" y1="365.0" x2="565.0" y2="365.0" stroke="#1f2937"/>
 <text x="79.0" y="368.5" class="l" text-anchor="end">0s</text>
-<line x1="85.0" y1="322.8" x2="565.0" y2="322.8" stroke="#1f2937"/>
-<text x="79.0" y="326.3" class="l" text-anchor="end">6s</text>
-<line x1="85.0" y1="280.7" x2="565.0" y2="280.7" stroke="#1f2937"/>
-<text x="79.0" y="284.2" class="l" text-anchor="end">12s</text>
-<line x1="85.0" y1="238.5" x2="565.0" y2="238.5" stroke="#1f2937"/>
-<text x="79.0" y="242.0" class="l" text-anchor="end">18s</text>
-<line x1="85.0" y1="196.3" x2="565.0" y2="196.3" stroke="#1f2937"/>
-<text x="79.0" y="199.8" class="l" text-anchor="end">24s</text>
-<line x1="85.0" y1="154.2" x2="565.0" y2="154.2" stroke="#1f2937"/>
-<text x="79.0" y="157.7" class="l" text-anchor="end">30s</text>
+<line x1="85.0" y1="328.9" x2="565.0" y2="328.9" stroke="#1f2937"/>
+<text x="79.0" y="332.4" class="l" text-anchor="end">5s</text>
+<line x1="85.0" y1="292.7" x2="565.0" y2="292.7" stroke="#1f2937"/>
+<text x="79.0" y="296.2" class="l" text-anchor="end">10s</text>
+<line x1="85.0" y1="256.6" x2="565.0" y2="256.6" stroke="#1f2937"/>
+<text x="79.0" y="260.1" class="l" text-anchor="end">15s</text>
+<line x1="85.0" y1="220.4" x2="565.0" y2="220.4" stroke="#1f2937"/>
+<text x="79.0" y="223.9" class="l" text-anchor="end">20s</text>
+<line x1="85.0" y1="184.3" x2="565.0" y2="184.3" stroke="#1f2937"/>
+<text x="79.0" y="187.8" class="l" text-anchor="end">25s</text>
+<line x1="85.0" y1="148.1" x2="565.0" y2="148.1" stroke="#1f2937"/>
+<text x="79.0" y="151.6" class="l" text-anchor="end">30s</text>
 <line x1="85.0" y1="112.0" x2="565.0" y2="112.0" stroke="#1f2937"/>
-<text x="79.0" y="115.5" class="l" text-anchor="end">36s</text>
+<text x="79.0" y="115.5" class="l" text-anchor="end">35s</text>
 <line x1="101.9" y1="112.0" x2="101.9" y2="365.0" stroke="#1f2937"/>
 <text x="101.9" y="382.0" class="l" text-anchor="middle">128</text>
 <line x1="149.4" y1="112.0" x2="149.4" y2="365.0" stroke="#1f2937"/>
@@ -38,25 +40,40 @@
 <text x="482.0" y="382.0" class="l" text-anchor="middle">32K</text>
 <line x1="558.5" y1="112.0" x2="558.5" y2="365.0" stroke="#1f2937"/>
 <text x="558.5" y="382.0" class="l" text-anchor="middle">100K</text>
-<polyline points="102.5,361.4 195.3,357.7 253.5,352.3 275.6,350.1 295.9,346.4 321.3,344.5 404.5,321.9 562.5,125.4" fill="none" stroke="#38bdf8" stroke-width="2.3"/>
-<circle cx="102.5" cy="361.4" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="195.3" cy="357.7" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="253.5" cy="352.3" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="275.6" cy="350.1" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="295.9" cy="346.4" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="321.3" cy="344.5" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="404.5" cy="321.9" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="562.5" cy="125.4" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
-<text x="110.5" y="351.4" class="v">0.51s / 253 t/s</text>
-<text x="203.3" y="347.7" class="v">1.04s / 479 t/s</text>
-<text x="283.6" y="340.1" class="v">2.13s / 759 t/s</text>
-<text x="315.3" y="332.5" class="v">2.92s / 1076 t/s</text>
-<text x="412.5" y="311.9" class="v">6.14s / 1724 t/s</text>
-<text x="488.5" y="113.4" class="v">34.1s / 3110 t/s</text>
+<polyline points="102.5,361.4 195.3,357.3 253.5,351.9 275.6,349.7 295.9,345.9 321.3,343.9 404.5,320.7 562.5,118.5" fill="none" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="5 4"/>
+<polyline points="102.5,362.0 195.3,358.2 253.5,352.9 275.6,350.4 295.9,346.9 321.3,344.8 404.5,322.3 562.5,130.4" fill="none" stroke="#38bdf8" stroke-width="2.3"/>
+<circle cx="102.5" cy="361.4" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="195.3" cy="357.3" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="253.5" cy="351.9" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="275.6" cy="349.7" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="295.9" cy="345.9" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="321.3" cy="343.9" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="404.5" cy="320.7" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="562.5" cy="118.5" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="102.5" cy="362.0" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="195.3" cy="358.2" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="253.5" cy="352.9" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="275.6" cy="350.4" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="295.9" cy="346.9" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="321.3" cy="344.8" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="404.5" cy="322.3" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<circle cx="562.5" cy="130.4" r="4" fill="#38bdf8" stroke="#0f172a" stroke-width="1"/>
+<text x="110.5" y="354.0" class="v">0.41s / 314</text>
+<text x="203.3" y="350.2" class="v">0.94s / 530</text>
+<text x="261.5" y="344.9" class="v">1.67s / 699</text>
+<text x="267.6" y="340.4" class="v">2.02s / 797</text>
+<text x="303.9" y="337.9" class="v">2.50s / 867</text>
+<text x="299.3" y="333.8" class="v">2.79s / 1126</text>
+<text x="412.5" y="313.3" class="v">5.90s / 1792</text>
+<text x="470.5" y="119.4" class="v">32.45s / 3268</text>
 <text x="565.0" y="399.0" class="l" text-anchor="end">prompt tokens (log scale)</text>
+<line x1="388.0" y1="103.0" x2="415.0" y2="103.0" stroke="#38bdf8" stroke-width="2.3"/>
+<text x="421.0" y="107.0" class="small">final (d=1, mix4096, split9/11/11/9)</text>
+<line x1="388.0" y1="120.0" x2="415.0" y2="120.0" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="5 4"/>
+<text x="421.0" y="124.0" class="small">baseline burst</text>
 <rect x="605.0" y="70.0" width="545.0" height="330.0" rx="10" fill="#111827" stroke="#334155"/>
 <text x="621.0" y="94.0" class="h">Concurrent warm decode scaling (64 tok, cached prompts)</text>
-<text x="621.0" y="111.0" class="small">Aggregate tok/s across 1..8 slots; final keeps all slots cached. CPU drops 28–41% at 1–3 slots.</text>
+<text x="621.0" y="111.0" class="small">Aggregate tok/s across 1..8 slots; all slots hit full prefix cache (no KV swap).</text>
 <line x1="660.0" y1="365.0" x2="1120.0" y2="365.0" stroke="#1f2937"/>
 <text x="654.0" y="368.5" class="l" text-anchor="end">0</text>
 <line x1="660.0" y1="301.8" x2="1120.0" y2="301.8" stroke="#1f2937"/>
@@ -81,134 +98,118 @@
 <text x="1120.0" y="382.0" class="l" text-anchor="middle">8</text>
 <text x="1120.0" y="399.0" class="l" text-anchor="end">concurrent slots</text>
 <polyline points="660.0,296.1 725.7,238.6 791.4,203.0 857.1,175.9 988.6,148.8 1120.0,126.4" fill="none" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="5 4"/>
-<polyline points="660.0,285.1 725.7,236.2 791.4,206.1 857.1,178.8 988.6,153.4 1120.0,127.0" fill="none" stroke="#34d399" stroke-width="2.3"/>
+<polyline points="660.0,285.3 725.7,234.9 791.4,198.1 857.1,179.2 988.6,154.8 1120.0,130.6" fill="none" stroke="#34d399" stroke-width="2.3"/>
 <circle cx="660.0" cy="296.1" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="725.7" cy="238.6" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="791.4" cy="203.0" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="857.1" cy="175.9" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="988.6" cy="148.8" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
 <circle cx="1120.0" cy="126.4" r="4" fill="#94a3b8" stroke="#0f172a" stroke-width="1"/>
-<circle cx="660.0" cy="285.1" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="725.7" cy="236.2" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="791.4" cy="206.1" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="857.1" cy="178.8" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="988.6" cy="153.4" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<circle cx="1120.0" cy="127.0" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
-<text x="660.0" y="276.1" class="v" text-anchor="middle">44.2</text>
-<text x="725.7" y="227.2" class="v" text-anchor="middle">71.3</text>
-<text x="791.4" y="197.1" class="v" text-anchor="middle">88.0</text>
-<text x="857.1" y="169.8" class="v" text-anchor="middle">103.0</text>
-<text x="988.6" y="144.4" class="v" text-anchor="middle">117.1</text>
-<text x="1120.0" y="118.0" class="v" text-anchor="middle">131.7</text>
+<circle cx="660.0" cy="285.3" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="725.7" cy="234.9" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="791.4" cy="198.1" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="857.1" cy="179.2" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="988.6" cy="154.8" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<circle cx="1120.0" cy="130.6" r="4" fill="#34d399" stroke="#0f172a" stroke-width="1"/>
+<text x="660.0" y="276.3" class="v" text-anchor="middle">44.1</text>
 <text x="660.0" y="313.1" class="small" text-anchor="middle">38.1</text>
-<text x="725.7" y="255.6" class="small" text-anchor="middle">70.0</text>
+<text x="725.7" y="225.9" class="v" text-anchor="middle">72.0</text>
+<text x="791.4" y="189.1" class="v" text-anchor="middle">92.3</text>
 <text x="791.4" y="220.0" class="small" text-anchor="middle">89.6</text>
+<text x="857.1" y="170.2" class="v" text-anchor="middle">102.8</text>
+<text x="988.6" y="145.8" class="v" text-anchor="middle">116.3</text>
+<text x="1120.0" y="121.6" class="v" text-anchor="middle">129.7</text>
 <text x="1120.0" y="143.4" class="small" text-anchor="middle">132.0</text>
-<line x1="970.0" y1="103.0" x2="997.0" y2="103.0" stroke="#34d399" stroke-width="2.3"/>
-<text x="1003.0" y="107.0" class="small">final (mix + HT0/spin0)</text>
-<line x1="970.0" y1="120.0" x2="997.0" y2="120.0" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="5 4"/>
-<text x="1003.0" y="124.0" class="small">baseline burst</text>
-<text x="621.0" y="376.0" class="v">@8 slots: 16.8 t/s each, 131.7 tok/s aggregate; 2.1 engine CPU cores total</text>
-<text x="621.0" y="392.0" class="v">@1 slot: 44.2 vs 38.1 tok/s (+16% after parking HT siblings)</text>
+<line x1="935.0" y1="103.0" x2="962.0" y2="103.0" stroke="#34d399" stroke-width="2.3"/>
+<text x="968.0" y="107.0" class="small">final</text>
+<line x1="935.0" y1="120.0" x2="962.0" y2="120.0" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="5 4"/>
+<text x="968.0" y="124.0" class="small">baseline burst</text>
+<text x="621.0" y="376.0" class="v">8 slots: 129.7 tok/s aggregate, 16.5 t/s each, 1.85 engine CPU cores total.</text>
+<text x="621.0" y="392.0" class="v">3 slots: 92.4 tok/s (+3.0% vs baseline) while 3-slot batch speculation is enabled.</text>
 <rect x="30.0" y="430.0" width="555.0" height="370.0" rx="10" fill="#111827" stroke="#334155"/>
 <text x="46.0" y="454.0" class="h">Mixed prefill + cached decode concurrency (wall time, lower is better)</text>
 <text x="46.0" y="471.0" class="small">mix2 = 1143 cached decode + fresh 1634 prefill; mix3 = 2 cached decodes + fresh 2300 prefill; 64 gen tok each.</text>
 <line x1="85.0" y1="720.0" x2="565.0" y2="720.0" stroke="#1f2937"/>
 <text x="79.0" y="723.5" class="l" text-anchor="end">0s</text>
-<line x1="85.0" y1="678.0" x2="565.0" y2="678.0" stroke="#1f2937"/>
-<text x="79.0" y="681.5" class="l" text-anchor="end">2s</text>
-<line x1="85.0" y1="636.0" x2="565.0" y2="636.0" stroke="#1f2937"/>
-<text x="79.0" y="639.5" class="l" text-anchor="end">4s</text>
-<line x1="85.0" y1="594.0" x2="565.0" y2="594.0" stroke="#1f2937"/>
-<text x="79.0" y="597.5" class="l" text-anchor="end">6s</text>
-<line x1="85.0" y1="552.0" x2="565.0" y2="552.0" stroke="#1f2937"/>
-<text x="79.0" y="555.5" class="l" text-anchor="end">8s</text>
-<line x1="85.0" y1="510.0" x2="565.0" y2="510.0" stroke="#1f2937"/>
-<text x="79.0" y="513.5" class="l" text-anchor="end">10s</text>
-<rect x="140.0" y="612.4" width="32.0" height="107.6" fill="#94a3b8" rx="2"/>
-<text x="156.0" y="607.4" class="small" text-anchor="middle">5.12</text>
-<rect x="176.0" y="617.8" width="32.0" height="102.2" fill="#34d399" rx="2"/>
-<text x="192.0" y="612.8" class="small" text-anchor="middle">4.87</text>
-<rect x="212.0" y="572.6" width="32.0" height="147.4" fill="#f59e0b" rx="2"/>
-<text x="228.0" y="567.6" class="small" text-anchor="middle">7.02</text>
-<rect x="248.0" y="563.6" width="32.0" height="156.4" fill="#fb7185" rx="2"/>
-<text x="264.0" y="558.6" class="small" text-anchor="middle">7.45</text>
+<line x1="85.0" y1="662.7" x2="565.0" y2="662.7" stroke="#1f2937"/>
+<text x="79.0" y="666.2" class="l" text-anchor="end">2s</text>
+<line x1="85.0" y1="605.3" x2="565.0" y2="605.3" stroke="#1f2937"/>
+<text x="79.0" y="608.8" class="l" text-anchor="end">4s</text>
+<line x1="85.0" y1="548.0" x2="565.0" y2="548.0" stroke="#1f2937"/>
+<text x="79.0" y="551.5" class="l" text-anchor="end">6s</text>
+<rect x="150.0" y="573.1" width="36.0" height="146.9" fill="#94a3b8" rx="2"/>
+<text x="168.0" y="568.1" class="small" text-anchor="middle">5.12</text>
+<rect x="192.0" y="580.5" width="36.0" height="139.5" fill="#64748b" rx="2"/>
+<text x="210.0" y="575.5" class="small" text-anchor="middle">4.87</text>
+<rect x="234.0" y="603.3" width="36.0" height="116.7" fill="#34d399" rx="2"/>
+<text x="252.0" y="598.3" class="small" text-anchor="middle">4.07</text>
 <text x="210.0" y="738.0" class="v" text-anchor="middle">mix2</text>
-<text x="210.0" y="752.0" class="small" text-anchor="middle">(base 5.13s)</text>
-<rect x="350.0" y="586.4" width="32.0" height="133.6" fill="#94a3b8" rx="2"/>
-<text x="366.0" y="581.4" class="small" text-anchor="middle">6.36</text>
-<rect x="386.0" y="590.8" width="32.0" height="129.2" fill="#34d399" rx="2"/>
-<text x="402.0" y="585.8" class="small" text-anchor="middle">6.15</text>
-<rect x="422.0" y="547.0" width="32.0" height="173.0" fill="#f59e0b" rx="2"/>
-<text x="438.0" y="542.0" class="small" text-anchor="middle">8.24</text>
-<rect x="458.0" y="531.8" width="32.0" height="188.2" fill="#fb7185" rx="2"/>
-<text x="474.0" y="526.8" class="small" text-anchor="middle">8.96</text>
+<rect x="360.0" y="537.6" width="36.0" height="182.4" fill="#94a3b8" rx="2"/>
+<text x="378.0" y="532.6" class="small" text-anchor="middle">6.36</text>
+<rect x="402.0" y="543.6" width="36.0" height="176.4" fill="#64748b" rx="2"/>
+<text x="420.0" y="538.6" class="small" text-anchor="middle">6.15</text>
+<rect x="444.0" y="580.0" width="36.0" height="140.0" fill="#34d399" rx="2"/>
+<text x="462.0" y="575.0" class="small" text-anchor="middle">4.88</text>
 <text x="420.0" y="738.0" class="v" text-anchor="middle">mix3</text>
-<text x="420.0" y="752.0" class="small" text-anchor="middle">(base 6.36s)</text>
-<rect x="46.0" y="708.0" width="12.0" height="10.0" fill="#94a3b8" rx="2"/>
-<text x="63.0" y="717.0" class="small">burst 1024</text>
-<rect x="180.0" y="708.0" width="12.0" height="10.0" fill="#34d399" rx="2"/>
-<text x="197.0" y="717.0" class="small">mix 1024 (final)</text>
-<rect x="314.0" y="708.0" width="12.0" height="10.0" fill="#f59e0b" rx="2"/>
-<text x="331.0" y="717.0" class="small">burst Q=128</text>
-<rect x="448.0" y="708.0" width="12.0" height="10.0" fill="#fb7185" rx="2"/>
-<text x="465.0" y="717.0" class="small">burst Q=256</text>
-<text x="46.0" y="744.0" class="v">Cached decode during mixed prefill: mix2 12.85 -&gt; 13.09 t/s; mix3 10.20 -&gt; 10.53 t/s.</text>
-<text x="46.0" y="762.0" class="v">Fresh prefill: 568 -&gt; 587 t/s (mix2), 656 -&gt; 667 t/s (mix3). Small-Q burst raises decode share</text>
-<text x="46.0" y="778.0" class="v">but destroys prefill efficiency (7.0–9.0s walls), so it is rejected.</text>
+<rect x="46.0" y="710.0" width="12.0" height="10.0" fill="#94a3b8" rx="2"/>
+<text x="63.0" y="719.0" class="small">baseline burst</text>
+<rect x="211.0" y="710.0" width="12.0" height="10.0" fill="#64748b" rx="2"/>
+<text x="228.0" y="719.0" class="small">mix T=1024 (prev)</text>
+<rect x="376.0" y="710.0" width="12.0" height="10.0" fill="#34d399" rx="2"/>
+<text x="393.0" y="719.0" class="small">final (mix4096+split9)</text>
+<text x="46.0" y="744.0" class="v">Cached decode during mixed prefill: mix2 12.85 -&gt; 15.57 t/s (+21%); mix3 10.20 -&gt; 13.01 t/s (+28%).</text>
+<text x="46.0" y="762.0" class="v">Fresh prefill: 568 -&gt; 810 t/s (mix2), 656 -&gt; 992 t/s (mix3). Fresh decode: 33.4 -&gt; 32.7 / 27.9 -&gt; 25.9 t/s.</text>
+<text x="46.0" y="778.0" class="small">Walls improve 17% (mix2) and 21% (mix3) with mix T=4096, split 9/11/11/9 and d=1.</text>
 <rect x="605.0" y="430.0" width="545.0" height="370.0" rx="10" fill="#111827" stroke="#334155"/>
 <text x="621.0" y="454.0" class="h">CPU resource use (engine CPU cores; 56 logical CPUs available)</text>
-<text x="621.0" y="471.0" class="small">Baseline = burst, default HT siblings + spin; final = mix 1024, STRATA_NC_CPU_HT=0, CPU_SPIN_US=0.</text>
+<text x="621.0" y="471.0" class="small">Baseline = burst, HT + spin on; final = mix4096, CPU_HT=0, CPU_SPIN_US=0, split9/11/11/9, d=1, reserve 0.25GB.</text>
 <line x1="660.0" y1="700.0" x2="1085.0" y2="700.0" stroke="#334155"/>
 <text x="654.0" y="703.5" class="l" text-anchor="end">0c</text>
-<line x1="660.0" y1="672.9" x2="1085.0" y2="672.9" stroke="#1f2937"/>
-<line x1="660.0" y1="645.7" x2="1085.0" y2="645.7" stroke="#334155"/>
-<text x="654.0" y="649.2" class="l" text-anchor="end">2c</text>
-<line x1="660.0" y1="618.6" x2="1085.0" y2="618.6" stroke="#1f2937"/>
-<line x1="660.0" y1="591.4" x2="1085.0" y2="591.4" stroke="#334155"/>
-<text x="654.0" y="594.9" class="l" text-anchor="end">4c</text>
-<line x1="660.0" y1="564.3" x2="1085.0" y2="564.3" stroke="#1f2937"/>
-<line x1="660.0" y1="537.1" x2="1085.0" y2="537.1" stroke="#334155"/>
-<text x="654.0" y="540.6" class="l" text-anchor="end">6c</text>
-<line x1="660.0" y1="510.0" x2="1085.0" y2="510.0" stroke="#1f2937"/>
-<rect x="666.0" y="564.3" width="22.0" height="135.7" fill="#94a3b8" rx="2"/>
-<text x="677.0" y="560.3" class="small" text-anchor="middle">5.0</text>
-<rect x="692.0" y="607.2" width="22.0" height="92.8" fill="#34d399" rx="2"/>
-<text x="703.0" y="603.2" class="small" text-anchor="middle">3.4</text>
+<line x1="660.0" y1="670.8" x2="1085.0" y2="670.8" stroke="#1f2937"/>
+<line x1="660.0" y1="641.5" x2="1085.0" y2="641.5" stroke="#334155"/>
+<text x="654.0" y="645.0" class="l" text-anchor="end">2c</text>
+<line x1="660.0" y1="612.3" x2="1085.0" y2="612.3" stroke="#1f2937"/>
+<line x1="660.0" y1="583.1" x2="1085.0" y2="583.1" stroke="#334155"/>
+<text x="654.0" y="586.6" class="l" text-anchor="end">4c</text>
+<line x1="660.0" y1="553.8" x2="1085.0" y2="553.8" stroke="#1f2937"/>
+<line x1="660.0" y1="524.6" x2="1085.0" y2="524.6" stroke="#334155"/>
+<text x="654.0" y="528.1" class="l" text-anchor="end">6c</text>
+<rect x="666.0" y="553.8" width="22.0" height="146.2" fill="#94a3b8" rx="2"/>
+<text x="677.0" y="549.8" class="small" text-anchor="middle">5.0</text>
+<rect x="692.0" y="613.2" width="22.0" height="86.8" fill="#34d399" rx="2"/>
+<text x="703.0" y="609.2" class="small" text-anchor="middle">3.0</text>
 <text x="690.0" y="716.0" class="small" text-anchor="middle">warm</text>
 <text x="690.0" y="728.0" class="small" text-anchor="middle">512</text>
-<rect x="743.0" y="542.8" width="22.0" height="157.2" fill="#94a3b8" rx="2"/>
-<text x="754.0" y="538.8" class="small" text-anchor="middle">5.8</text>
-<rect x="769.0" y="574.9" width="22.0" height="125.1" fill="#34d399" rx="2"/>
-<text x="780.0" y="570.9" class="small" text-anchor="middle">4.6</text>
+<rect x="743.0" y="530.8" width="22.0" height="169.2" fill="#94a3b8" rx="2"/>
+<text x="754.0" y="526.8" class="small" text-anchor="middle">5.8</text>
+<rect x="769.0" y="572.6" width="22.0" height="127.4" fill="#34d399" rx="2"/>
+<text x="780.0" y="568.6" class="small" text-anchor="middle">4.4</text>
 <text x="767.0" y="716.0" class="small" text-anchor="middle">warm</text>
 <text x="767.0" y="728.0" class="small" text-anchor="middle">1024</text>
-<rect x="820.0" y="550.2" width="22.0" height="149.8" fill="#94a3b8" rx="2"/>
-<text x="831.0" y="546.2" class="small" text-anchor="middle">5.5</text>
-<rect x="846.0" y="590.9" width="22.0" height="109.1" fill="#34d399" rx="2"/>
-<text x="857.0" y="586.9" class="small" text-anchor="middle">4.0</text>
+<rect x="820.0" y="546.2" width="22.0" height="153.8" fill="#94a3b8" rx="2"/>
+<text x="831.0" y="542.2" class="small" text-anchor="middle">5.3</text>
+<rect x="846.0" y="580.4" width="22.0" height="119.6" fill="#34d399" rx="2"/>
+<text x="857.0" y="576.4" class="small" text-anchor="middle">4.1</text>
 <text x="844.0" y="716.0" class="small" text-anchor="middle">mix2</text>
-<text x="844.0" y="728.0" class="small" text-anchor="middle">warm</text>
-<rect x="897.0" y="538.2" width="22.0" height="161.8" fill="#94a3b8" rx="2"/>
-<text x="908.0" y="534.2" class="small" text-anchor="middle">6.0</text>
-<rect x="923.0" y="598.5" width="22.0" height="101.5" fill="#34d399" rx="2"/>
-<text x="934.0" y="594.5" class="small" text-anchor="middle">3.7</text>
-<text x="921.0" y="716.0" class="small" text-anchor="middle">mix3</text>
+<rect x="897.0" y="538.6" width="22.0" height="161.4" fill="#94a3b8" rx="2"/>
+<text x="908.0" y="534.6" class="small" text-anchor="middle">5.5</text>
+<rect x="923.0" y="589.2" width="22.0" height="110.8" fill="#34d399" rx="2"/>
+<text x="934.0" y="585.2" class="small" text-anchor="middle">3.8</text>
+<text x="921.0" y="716.0" class="small" text-anchor="middle">mix2</text>
 <text x="921.0" y="728.0" class="small" text-anchor="middle">warm</text>
-<rect x="974.0" y="557.2" width="22.0" height="142.8" fill="#94a3b8" rx="2"/>
-<text x="985.0" y="553.2" class="small" text-anchor="middle">5.3</text>
-<rect x="1000.0" y="584.4" width="22.0" height="115.6" fill="#34d399" rx="2"/>
-<text x="1011.0" y="580.4" class="small" text-anchor="middle">4.3</text>
-<text x="998.0" y="716.0" class="small" text-anchor="middle">mix2</text>
-<text x="998.0" y="728.0" class="small" text-anchor="middle">prefill</text>
+<rect x="974.0" y="549.5" width="22.0" height="150.5" fill="#94a3b8" rx="2"/>
+<text x="985.0" y="545.5" class="small" text-anchor="middle">5.2</text>
+<rect x="1000.0" y="574.0" width="22.0" height="126.0" fill="#34d399" rx="2"/>
+<text x="1011.0" y="570.0" class="small" text-anchor="middle">4.3</text>
+<text x="998.0" y="716.0" class="small" text-anchor="middle">mix3</text>
 <rect x="670.0" y="482.0" width="12.0" height="10.0" fill="#94a3b8" rx="2"/>
 <text x="687.0" y="491.0" class="small">baseline burst</text>
 <rect x="780.0" y="482.0" width="12.0" height="10.0" fill="#34d399" rx="2"/>
-<text x="797.0" y="491.0" class="small">final mix + HT0/spin0</text>
+<text x="797.0" y="491.0" class="small">final</text>
 <rect x="621.0" y="698.0" width="1118.0" height="88.0" fill="#0b1220" stroke="#334155" rx="6"/>
 <text x="633.0" y="718.0" class="v">Measured resource cost (final config)</text>
-<text x="633.0" y="738.0" class="small">Idle: 0.4% system busy, 0.6% engine CPU, 0% GPU util, 54.4 GiB RSS, 0 swap.</text>
-<text x="633.0" y="754.0" class="small">Active warm decode: 3.4-4.3 cores; 8-slot batch: 2.1 cores for 131.7 tok/s aggregate.</text>
-<text x="633.0" y="770.0" class="small">VRAM: 37.2 GiB used (11.6/7.5/7.4/11.6 GiB); no peer/spill; 7,808/14,336 experts resident.</text>
-<text x="28.0" y="828.0" class="small">Graph generated from measured runs in docs/NEMOCHONK-PROGRESS.md. DeepSeek config remains locked at c1aa1b19e.</text>
+<text x="633.0" y="738.0" class="small">Idle: 0.4% system busy, ~1% of one engine core, 0% GPU util, 51.1 GiB RSS after workload</text>
+<text x="633.0" y="754.0" class="small">(49.4 GiB fresh startup; lazy vision saves ~4.6 GiB), 0 swap, 37.6 GiB VRAM used (2.3 GiB headroom).</text>
+<text x="633.0" y="770.0" class="small">Low-RAM config (--promote 0): 29.5 GiB RSS, ~5-10% slower decode, ~1.5x cached-decode CPU.</text>
+<text x="28.0" y="828.0" class="small">Data: docs/NEMOCHONK-PROGRESS.md. DeepSeek remains locked at c1aa1b19e.</text>
 </svg>

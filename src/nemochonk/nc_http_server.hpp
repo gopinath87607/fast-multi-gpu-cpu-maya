@@ -2218,7 +2218,7 @@ inline int run_openai_http_server(NcEngine& eng,
             static const int mix_T_cfg = []() {
                 const char* e = std::getenv("STRATA_NC_MIX_T");
                 int v = e ? std::atoi(e) : 1024;
-                return std::clamp(v, 16, 1024);
+                return std::clamp(v, 16, 4096);
             }();
 
             auto commit_prefill_progress = [&](int pf_s, int take, double step_ms, bool is_final,
