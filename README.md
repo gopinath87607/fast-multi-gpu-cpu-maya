@@ -219,7 +219,7 @@ tools/ds4/start-ds4-1m-fast.sh
 To stop an existing server/engine, wait for RAM release, drop caches/swap, and start the locked config in one step:
 
 ```bash
-tools/ds4/restart-ds4-1m.sh
+tools/ds4/restart-ds4-1m-clean.sh
 ```
 
 - The launcher stops any page-cache `pin_experts` daemon, pins the two Engram scale tables in RAM,
