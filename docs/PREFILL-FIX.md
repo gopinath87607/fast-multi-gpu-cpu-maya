@@ -287,3 +287,14 @@ Clean-config validation after reverting `DS4_PREFILL_CPU_MAX_T` (chunk 8,384, de
 - **Validation note:** final 10:43–10:48 window had concurrent external `ptxas`/`cc1plus` builds and UI/CPU
   load (2+ cores busy), inflating short-prompt timings ~2–12%; the hybrid A/B was also repeated clean-ish
   before the external build started.  Long-prompt code path is identical to profile-sort baseline.
+
+### CPU lane SMT test + clean short-prompt recheck (Dec 23, 2026)
+
+- **Cleaner short recheck** once external `ptxas`/`cc1plus` stopped (only ~0.3 core UI/background):
+  fresh 13000-seed repo-code prompts with the hybrid config: 516 tok **5.94 s**; 1028 tok **8.47 s**;
+  1540 tok **9.18 s**; 2052 tok **10.00 s**; 3004 tok **12.33 s**.  The 1.5K point matches the earlier
+  split-chunk baseline (9.18 s), confirming the >=1152 path is unchanged.
+- **`MAYA_DS4_CPU_LANE=smt` (28 physical → 38 reported lane threads; rejected):** slower prefill on every
+  tested prompt under the same load: 516 5.94→6.54 s, 1028 8.47→9.38 s, 1540 9.18→10.64 s,
+  2052 10.00→11.10 s, 3004 12.33→12.81 s (some runs also had higher disk reads).  128-token decode
+  was 19.05 tok/s, not enough to offset the prefill loss.  Keep the default 28-thread `cores` lane.

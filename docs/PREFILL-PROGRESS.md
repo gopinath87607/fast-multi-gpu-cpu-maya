@@ -51,3 +51,15 @@ The 10:43–10:48 clean-config validation overlapped concurrent external `ptxas`
 UI/CPU work (~2+ cores busy), which inflated short-prompt times ~2–12% (e.g. 1028 tok 9.18 s vs 8.71 s
 clean-ish; 132 tok 3.68 s vs 3.28 s).  Keep external builds idle when recording final numbers; the relative
 hybrid gains were reproduced across both runs, and the long-prompt paths are identical to profile-sort.
+
+## Cleaner short recheck (same hybrid config, external compilers idle)
+
+| Prompt tokens | Prefill |
+|---:|---:|
+| 516 | **5.94 s** |
+| 1028 | **8.47 s** |
+| 1540 | **9.18 s** |
+| 2052 | **10.00 s** |
+| 3004 | **12.33 s** |
+
+`MAYA_DS4_CPU_LANE=smt` was tested and rejected: it was 4–16% slower on prefill across these prompts.
