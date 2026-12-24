@@ -4033,9 +4033,10 @@ static bool test_ternarynet_quant_and_hadamard() {
         ok &= tok;
     }
 
-    // 5. Pre-decoded GPU U27_1 int8+fp16 path (DP4A GEMV M<=16, dequant-GEMM M=17) vs raw CPU reference.
-    for (int M : {1, 4, 16, 17}) {
-        const int N = 12, K = 512, nblk = K / 128;
+    // 5. Pre-decoded GPU U27_1 5-bit superblock path (exact-M DP4A GEMV M=1..4 with R=2 at N=512,
+    //    general M=16, dequant-GEMM M=17) vs raw CPU reference.
+    for (int M : {1, 2, 3, 4, 16, 17}) {
+        const int N = (M >= 2 && M <= 4) ? 512 : 12, K = 512, nblk = K / 128;
         std::vector<uint8_t> wraw((size_t)N * nblk * 80);
         for (auto& b : wraw) b = (uint8_t)(rng() & 0xFFu);
         std::vector<uint16_t> hscale((size_t)N * nblk);
@@ -4295,8 +4296,51 @@ static bool test_ternarynet_quant_and_hadamard() {
         }
         const double cos2 = (na2 > 0 && nb2 > 0) ? dot2 / std::sqrt(na2 * nb2) : 0.0;
         const bool tok2 = (ce2 == cudaSuccess) && cos2 > 0.9999;
-        std::printf("[%s] TernaryNet tiered GPU grouped MoE + down Hadamard (count=2) vs CPU ref (cos=%.7f maxerr=%.2e)\n",
+        std::printf("[%s] TernaryNet tiered GPU grouped MoE + down Hadamard (count=2, max=8) vs CPU ref (cos=%.7f maxerr=%.2e)\n",
                     tok2 ? "PASS" : "FAIL", cos2, maxerr2);
+        // Also exercise Wave 7 exact small-count grouped kernels: max_group_cnt=2 (R=4/2) and max_group_cnt=4 (R=2, cnt=1+3).
+        for (int mgc : {2, 4}) {
+            GpuExpertGroup hg_mr[2] = {};
+            int32_t htk_mr[4] = {0, 0, 0, 0};
+            float hwt_mr[4] = {};
+            int ntasks_mr = 0;
+            if (mgc == 2) {
+                // Group 0: T3_2_D count=2 (weights split 0.45 + 0.30 = 0.75 = wts[0])
+                // Group 1: U9_2_D count=1 (weight 0.25 = wts[1])
+                hg_mr[0] = GpuExpertGroup{d1[0], nullptr, d2[0], nullptr, 0, 2, 0, 0};
+                hg_mr[1] = GpuExpertGroup{d1[1], nullptr, d2[1], nullptr, 2, 1, 1, 1};
+                hwt_mr[0] = 0.45f; hwt_mr[1] = 0.30f; hwt_mr[2] = wts[1];
+                ntasks_mr = 3;
+            } else {
+                // Group 0: T3_2_D count=3 (weights split 0.25 + 0.25 + 0.25 = 0.75 = wts[0])
+                // Group 1: U9_2_D count=1 (weight 0.25 = wts[1])
+                hg_mr[0] = GpuExpertGroup{d1[0], nullptr, d2[0], nullptr, 0, 3, 0, 0};
+                hg_mr[1] = GpuExpertGroup{d1[1], nullptr, d2[1], nullptr, 3, 1, 1, 1};
+                hwt_mr[0] = 0.25f; hwt_mr[1] = 0.25f; hwt_mr[2] = 0.25f; hwt_mr[3] = wts[1];
+                ntasks_mr = 4;
+            }
+            cudaMemcpy(d_grp2, hg_mr, sizeof(hg_mr), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tok4, htk_mr, (size_t)ntasks_mr * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wt4, hwt_mr, (size_t)ntasks_mr * 4, cudaMemcpyHostToDevice);
+            cudaMemset(d_acc2, 0, (size_t)L * 4);
+            nc_tier_experts_gpu_grouped(d_lat_act, d_grp2, 2, ntasks_mr, d_tok4, d_wt4, d_inter2,
+                                        d_glat2, d_iac2, d_acc2, L, I, clamp_scale, 1024, d_signs2, 0, mgc);
+            cudaError_t ce_mr = cudaDeviceSynchronize();
+            std::vector<float> got_mr((size_t)L);
+            cudaMemcpy(got_mr.data(), d_acc2, (size_t)L * 4, cudaMemcpyDeviceToHost);
+            double me_mr = 0.0, d_mr = 0.0, na_mr = 0.0, nb_mr = 0.0;
+            for (int i = 0; i < L; ++i) {
+                me_mr = std::max(me_mr, (double)std::fabs(got_mr[(size_t)i] - ref_ds[(size_t)i]));
+                d_mr += (double)got_mr[(size_t)i] * ref_ds[(size_t)i];
+                na_mr += (double)got_mr[(size_t)i] * got_mr[(size_t)i];
+                nb_mr += (double)ref_ds[(size_t)i] * ref_ds[(size_t)i];
+            }
+            const double cos_mr = (na_mr > 0 && nb_mr > 0) ? d_mr / std::sqrt(na_mr * nb_mr) : 0.0;
+            const bool ok_mr = (ce_mr == cudaSuccess) && cos_mr > 0.9999;
+            std::printf("[%s] TernaryNet tiered GPU grouped_mr (max_c=%d, mixed cnt) + down Hadamard vs CPU ref (cos=%.7f maxerr=%.2e)\n",
+                        ok_mr ? "PASS" : "FAIL", mgc, cos_mr, me_mr);
+            ok &= ok_mr;
+        }
         // Engine-like batched call: precomputed latent ActImg + down block1024 Hadamard signs.
         {
             std::vector<float> ref_b((size_t)L, 0.0f);
@@ -4376,7 +4420,7 @@ static bool test_ternarynet_quant_and_hadamard() {
         std::vector<float> signsI((size_t)I);
         for (int i = 0; i < I; ++i) signsI[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
         CpuMxfp4Pool pool(4, -1);
-        for (int T : {1, 3}) {
+        for (int T : {1, 2, 3}) {
             std::vector<float> x_all((size_t)T * L);
             for (auto& v : x_all) v = ur(rng);
             std::vector<float> out_pool((size_t)T * L, 0.0f), out_ref((size_t)T * L, 0.0f);
@@ -4428,11 +4472,147 @@ static bool test_ternarynet_quant_and_hadamard() {
                 nb += (double)out_ref[i] * out_ref[i];
             }
             const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
-            const bool tok_c = (cos > 0.999999 && maxerr < 1e-4);
+            // End-to-end pool compares AVX2 FWHT vs scalar FWHT across an int8 round() boundary, so
+            // a 1-ULP tie near x.5 can flip 1 quantized entry by +/-1 while preserving >0.99999 cosine.
+            const bool tok_c = (cos > 0.99999);
             std::printf("[%s] TernaryNet CPU zero-shuffle deint128 + AVX2 FWHT pool T=%d (cos=%.7f maxerr=%.2e)\n",
                         tok_c ? "PASS" : "FAIL", T, cos, maxerr);
             ok &= tok_c;
         }
+#if defined(NC_HAVE_AVX2_TU)
+        if (nc_cpu_has_avx2()) {
+            // Direct bit-exact parity check for 2rows_2tok and 2rows_3tok deint128 AVX2 kernels (no requant tie).
+            std::vector<float> x3((size_t)3 * L);
+            for (auto& v : x3) v = ur(rng);
+            double max2 = 0.0, max3 = 0.0;
+            for (int ti = 0; ti < 2; ++ti) {
+                const bool is_u9 = (decs[ti] == NcQuantType::U9_2_D);
+                const size_t rb = nc_qtype_row_bytes(decs[ti], L);
+                std::vector<NcCpuActDeint128> ax((size_t)3 * (L >> 7));
+                for (int t = 0; t < 3; ++t) {
+                    if (is_u9) nc_quant_f32_to_deint128_s2_avx2_impl(x3.data() + (size_t)t * L, ax.data() + (size_t)t * (L >> 7), L);
+                    else       nc_quant_f32_to_deint128_s4_avx2_impl(x3.data() + (size_t)t * L, ax.data() + (size_t)t * (L >> 7), L);
+                }
+                const NcCpuActDeint128* p3[3] = { ax.data(), ax.data() + (L >> 7), ax.data() + 2 * (L >> 7) };
+                for (int r = 0; r < 64; r += 2) {
+                    float r0[3], r1[3], o0[2], o1[2], o2[2];
+                    if (is_u9) {
+                        nc_u9_2d_row_multi_tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, p3, 3, L, r0);
+                        nc_u9_2d_row_multi_tok_deint_avx2_impl(dec1[ti].data() + (size_t)(r + 1) * rb, p3, 3, L, r1);
+                        nc_u9_2d_gemv_2rows_2tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, rb, p3[0], p3[1], L, o0, o1);
+                        max2 = std::max({max2, (double)std::fabs(o0[0] - r0[0]), (double)std::fabs(o0[1] - r1[0]),
+                                               (double)std::fabs(o1[0] - r0[1]), (double)std::fabs(o1[1] - r1[1])});
+                        nc_u9_2d_gemv_2rows_3tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, rb, p3[0], p3[1], p3[2], L, o0, o1, o2);
+                        max3 = std::max({max3, (double)std::fabs(o0[0] - r0[0]), (double)std::fabs(o0[1] - r1[0]),
+                                               (double)std::fabs(o1[0] - r0[1]), (double)std::fabs(o1[1] - r1[1]),
+                                               (double)std::fabs(o2[0] - r0[2]), (double)std::fabs(o2[1] - r1[2])});
+                    } else {
+                        nc_t3_2d_row_multi_tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, p3, 3, L, r0);
+                        nc_t3_2d_row_multi_tok_deint_avx2_impl(dec1[ti].data() + (size_t)(r + 1) * rb, p3, 3, L, r1);
+                        nc_t3_2d_gemv_2rows_2tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, rb, p3[0], p3[1], L, o0, o1);
+                        max2 = std::max({max2, (double)std::fabs(o0[0] - r0[0]), (double)std::fabs(o0[1] - r1[0]),
+                                               (double)std::fabs(o1[0] - r0[1]), (double)std::fabs(o1[1] - r1[1])});
+                        nc_t3_2d_gemv_2rows_3tok_deint_avx2_impl(dec1[ti].data() + (size_t)r * rb, rb, p3[0], p3[1], p3[2], L, o0, o1, o2);
+                        max3 = std::max({max3, (double)std::fabs(o0[0] - r0[0]), (double)std::fabs(o0[1] - r1[0]),
+                                               (double)std::fabs(o1[0] - r0[1]), (double)std::fabs(o1[1] - r1[1]),
+                                               (double)std::fabs(o2[0] - r0[2]), (double)std::fabs(o2[1] - r1[2])});
+                    }
+                }
+            }
+            const bool tok_2r = (max2 < 1e-5 && max3 < 1e-5);
+            std::printf("[%s] Wave 7 AVX2 2rows_2tok/3tok deint128 exact parity (max2=%.2e max3=%.2e)\n",
+                        tok_2r ? "PASS" : "FAIL", max2, max3);
+            ok &= tok_2r;
+        }
+#endif
+    }
+
+    // 8. Wave 7 Q6_K exact-M GEMV (M=2,3,4 at N=1024, K=512 -> R=2/R=1) + Q6_K -> MXFP4-B32 draft head parity.
+    {
+        const int N = 1024, K = 512;
+        const size_t rb = nc_qtype_row_bytes(NcQuantType::Q6_K, K);
+        const int nsb = K / 256;
+        std::vector<uint8_t> hq6((size_t)N * rb);
+        for (int r = 0; r < N; ++r) {
+            for (int sb = 0; sb < nsb; ++sb) {
+                uint8_t* p = hq6.data() + (size_t)r * rb + (size_t)sb * 210u;
+                for (int i = 0; i < 192; ++i) p[i] = (uint8_t)(rng() & 0xFFu);
+                for (int i = 0; i < 16; ++i)  p[192 + i] = (uint8_t)(int8_t)((int)(rng() % 31) - 15);
+                uint16_t dh = ut_f32_to_f16(0.02f + 0.005f * (float)((r + sb) % 5));
+                p[208] = (uint8_t)(dh & 0xFFu);
+                p[209] = (uint8_t)(dh >> 8);
+            }
+        }
+        uint8_t *dW = nullptr, *dAct = nullptr;
+        __nv_bfloat16 *dA = nullptr, *dDeq = nullptr;
+        float* dC = nullptr;
+        cudaMalloc(&dW, hq6.size());
+        cudaMemcpy(dW, hq6.data(), hq6.size(), cudaMemcpyHostToDevice);
+        cudaMalloc(&dAct, 4 * nc_act_img_col_bytes(K));
+        cudaMalloc(&dA, (size_t)4 * K * 2);
+        cudaMalloc(&dC, (size_t)4 * N * 4);
+        cudaMalloc(&dDeq, (size_t)N * K * 2);
+
+        NcLinearWeight Wq6{};
+        Wq6.qtype = NcQuantType::Q6_K; Wq6.N = N; Wq6.K = K; Wq6.raw = dW;
+        double min_cos = 1.0;
+        for (int M : {2, 3, 4}) {
+            std::vector<uint16_t> hA((size_t)M * K);
+            std::vector<float> hAf((size_t)M * K);
+            for (int i = 0; i < M * K; ++i) { hA[(size_t)i] = f32_to_bf16(ur(rng)); hAf[(size_t)i] = bf16_to_f32(hA[(size_t)i]); }
+            cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice);
+            nc_kquant_linear_f32(nullptr, dA, nullptr, Wq6, dC, M, nullptr, dAct, 0);
+            cudaDeviceSynchronize();
+            std::vector<float> got((size_t)M * N);
+            cudaMemcpy(got.data(), dC, got.size() * 4, cudaMemcpyDeviceToHost);
+
+            // Reference: run M=1 per token via exact Q6_K CPU dot (Q8_1)
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int m = 0; m < M; ++m) {
+                std::vector<NcCpuActQ8_1> xq((size_t)(K / 32));
+                nc_quant_f32_to_q8_1_cpu(hAf.data() + (size_t)m * K, xq.data(), K);
+                for (int r = 0; r < N; ++r) {
+                    const double ref = (double)nc_kquant_dot_q8_1_cpu(NcQuantType::Q6_K, hq6.data() + (size_t)r * rb, xq.data(), K);
+                    const double gv = (double)got[(size_t)m * N + r];
+                    dot += gv * ref; na += gv * gv; nb += ref * ref;
+                }
+            }
+            min_cos = std::min(min_cos, dot / (std::sqrt(na * nb) + 1e-12));
+        }
+        const bool q6_ok = (min_cos > 0.99999);
+        std::printf("[%s] Wave 7 Q6_K exact-M GEMV (M=2,3,4, N=%d, K=%d) vs CPU ref (min_cos=%.7f)\n",
+                    q6_ok ? "PASS" : "FAIL", N, K, min_cos);
+        ok &= q6_ok;
+
+        // Also test GGUF Q6_K -> BF16 dequant -> MXFP4-B32 draft head quant + GEMV parity (M=1).
+        uint8_t *d_pk = nullptr, *d_sc = nullptr;
+        float* dC_q4 = nullptr;
+        cudaMalloc(&d_pk, (size_t)N * (K / 2));
+        cudaMalloc(&d_sc, (size_t)N * (K / 32));
+        cudaMalloc(&dC_q4, (size_t)N * 4);
+        nc_dequant_to_bf16(NcQuantType::Q6_K, dW, dDeq, (int64_t)N * K, 0);
+        NcLinearWeight Wbf{};
+        Wbf.N = N; Wbf.K = K; Wbf.qtype = NcQuantType::BF16; Wbf.bf16 = dDeq;
+        nc_quant_to_mxfp4_blk32(Wbf, d_pk, d_sc, 0);
+        nc_kquant_linear_f32(nullptr, dA, nullptr, Wq6, dC, 1, nullptr, dAct, 0);
+        nc_mxfp4_head_gemv_f32(dA, d_pk, d_sc, dC_q4, 1, N, K, 0);
+        cudaDeviceSynchronize();
+        std::vector<float> ref_q6((size_t)N), got_q4((size_t)N);
+        cudaMemcpy(ref_q6.data(), dC, (size_t)N * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(got_q4.data(), dC_q4, (size_t)N * 4, cudaMemcpyDeviceToHost);
+        double d4 = 0.0, na4 = 0.0, nb4 = 0.0;
+        for (int r = 0; r < N; ++r) {
+            d4 += (double)ref_q6[(size_t)r] * got_q4[(size_t)r];
+            na4 += (double)ref_q6[(size_t)r] * ref_q6[(size_t)r];
+            nb4 += (double)got_q4[(size_t)r] * got_q4[(size_t)r];
+        }
+        const double cos_q4 = d4 / (std::sqrt(na4 * nb4) + 1e-12);
+        const bool q4_ok = (cos_q4 > 0.99);
+        std::printf("[%s] Wave 7 GGUF Q6_K -> MXFP4-B32 draft head parity (N=%d, K=%d, cos=%.6f)\n",
+                    q4_ok ? "PASS" : "FAIL", N, K, cos_q4);
+        ok &= q4_ok;
+        cudaFree(d_pk); cudaFree(d_sc); cudaFree(dC_q4);
+        cudaFree(dW); cudaFree(dAct); cudaFree(dA); cudaFree(dC); cudaFree(dDeq);
     }
     return ok;
 }

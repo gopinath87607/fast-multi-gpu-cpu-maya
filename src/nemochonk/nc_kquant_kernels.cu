@@ -787,6 +787,85 @@ k_u27d_gemv(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ SD,
     }
 }
 
+// Compile-time exact-M U27_5 DP4A GEMV (M = 2, 3, 4) with multi-row weight/activation reuse (R=2)
+// and zero runtime `if (j < M)` branch: sustains 87-93% peak GDDR BW on both sm_86 and sm_120!
+template <int M_EXACT, int R, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_u27d_gemv_exact(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ SD,
+                  const uint8_t* __restrict__ act_img, OutT* __restrict__ C,
+                  int N, int K, size_t col_bytes) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+    const int nsb    = K >> 8;
+    const int sc_h   = lane >> 4;
+    const int d_sub  = lane >> 2;
+    const size_t q_rb = (size_t)nsb * 160u;
+    const size_t d_rb = (size_t)nsb * 2u;
+    const uint8_t* qr[R];
+    const __half* dr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        qr[r] = Q + (size_t)rr * q_rb;
+        dr[r] = reinterpret_cast<const __half*>(SD) + (size_t)rr * d_rb + sc_h;
+    }
+    float acc[R][M_EXACT];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < M_EXACT; ++j) acc[r][j] = 0.0f;
+
+    #pragma unroll 1
+    for (int b = 0; b < nsb; ++b) {
+        const int a_off = (b << 8) + (lane << 3);
+        const int d_idx = (b << 3) + d_sub;
+        int av_e[M_EXACT], av_o[M_EXACT], sum13[M_EXACT];
+        float ad[M_EXACT];
+        #pragma unroll
+        for (int j = 0; j < M_EXACT; ++j) {
+            const uint8_t* xc = act_img + (size_t)j * col_bytes;
+            const int2 av = __ldg(reinterpret_cast<const int2*>(xc + a_off));
+            av_e[j]  = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x6420u);
+            av_o[j]  = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x7531u);
+            sum13[j] = 13 * STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y, 0));
+            ad[j]    = __ldg(reinterpret_cast<const float*>(xc + K) + d_idx);
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int ue, uo;
+            u27_5bit256_unpack8(qr[r] + (size_t)b * 160u, lane, ue, uo);
+            const float dw = __half2float(__ldg(dr[r] + (b << 1)));
+            #pragma unroll
+            for (int j = 0; j < M_EXACT; ++j) {
+                const int dot = STRATA_DP4A(ue, av_e[j], STRATA_DP4A(uo, av_o[j], 0)) - sum13[j];
+                acc[r][j] = fmaf((float)dot, dw * ad[j], acc[r][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < M_EXACT; ++j) acc[r][j] = kq_warp_sum(acc[r][j]);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                #pragma unroll
+                for (int j = 0; j < M_EXACT; ++j) {
+                    if constexpr (sizeof(OutT) == 4) {
+                        C[(int64_t)j * N + row] = acc[r][j];
+                    } else {
+                        C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Vectorized F16 / F32 GEMV for M <= 4 (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
 template <typename OutT>
 __global__ void __launch_bounds__(128, 4)
@@ -1362,7 +1441,7 @@ k_gather_act_img(const uint8_t* __restrict__ src_img,
 template <bool U9>
 __device__ __forceinline__ void tier_row_grouped_dot(const uint8_t* row, int K,
                                                      const uint8_t* grouped_img, size_t col_bytes,
-                                                     int tok_offset, int cnt, int lane, float* acc) {
+                                                     int tok_offset, int cnt, int lane, float (&acc)[8]) {
     #pragma unroll
     for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
     if constexpr (!U9) {
@@ -1381,19 +1460,22 @@ __device__ __forceinline__ void tier_row_grouped_dot(const uint8_t* row, int K,
             const int w3 = tier_unpack4_2bit(wp >> 24);
             const int a_off = (b << 9) + lane_aoff;
             const int blk32 = (b << 4) + blk_sub;
-            for (int m = 0; m < cnt; ++m) {
-                const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
-                const int4 av = __ldg(reinterpret_cast<const int4*>(xc + a_off));
-                const int sum_av = STRATA_DP4A(0x01010101, av.x,
-                                   STRATA_DP4A(0x01010101, av.y,
-                                   STRATA_DP4A(0x01010101, av.z,
-                                   STRATA_DP4A(0x01010101, av.w, 0))));
-                int d4 = STRATA_DP4A(w0, av.x, 0);
-                d4 = STRATA_DP4A(w1, av.y, d4);
-                d4 = STRATA_DP4A(w2, av.z, d4);
-                d4 = STRATA_DP4A(w3, av.w, d4);
-                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
-                acc[m] = fmaf((float)(d4 - sum_av), ds * ad, acc[m]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < cnt) {
+                    const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
+                    const int4 av = __ldg(reinterpret_cast<const int4*>(xc + a_off));
+                    const int sum_av = STRATA_DP4A(0x01010101, av.x,
+                                       STRATA_DP4A(0x01010101, av.y,
+                                       STRATA_DP4A(0x01010101, av.z,
+                                       STRATA_DP4A(0x01010101, av.w, 0))));
+                    int d4 = STRATA_DP4A(w0, av.x, 0);
+                    d4 = STRATA_DP4A(w1, av.y, d4);
+                    d4 = STRATA_DP4A(w2, av.z, d4);
+                    d4 = STRATA_DP4A(w3, av.w, d4);
+                    const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                    acc[m] = fmaf((float)(d4 - sum_av), ds * ad, acc[m]);
+                }
             }
         }
     } else {
@@ -1410,19 +1492,25 @@ __device__ __forceinline__ void tier_row_grouped_dot(const uint8_t* row, int K,
             const int hi = (int)((wp >> 4) & 0x0F0F0F0Fu);
             const int a_off = (b << 8) + lane_aoff;
             const int blk32 = (b << 3) + blk_sub;
-            for (int m = 0; m < cnt; ++m) {
-                const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
-                const int2 av = __ldg(reinterpret_cast<const int2*>(xc + a_off));
-                const int av_even = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x6420u);
-                const int av_odd  = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x7531u);
-                const int sum_av4 = 4 * STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y, 0));
-                const int dot = STRATA_DP4A(lo, av_even, STRATA_DP4A(hi, av_odd, 0)) - sum_av4;
-                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
-                acc[m] = fmaf((float)dot, ds * ad, acc[m]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < cnt) {
+                    const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
+                    const int2 av = __ldg(reinterpret_cast<const int2*>(xc + a_off));
+                    const int av_even = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x6420u);
+                    const int av_odd  = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x7531u);
+                    const int sum_av4 = 4 * STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y, 0));
+                    const int dot = STRATA_DP4A(lo, av_even, STRATA_DP4A(hi, av_odd, 0)) - sum_av4;
+                    const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                    acc[m] = fmaf((float)dot, ds * ad, acc[m]);
+                }
             }
         }
     }
-    for (int m = 0; m < cnt; ++m) acc[m] = kq_warp_sum(acc[m]);
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < cnt) acc[m] = kq_warp_sum(acc[m]);
+    }
 }
 
 __global__ void __launch_bounds__(128, 4)
@@ -1444,9 +1532,12 @@ k_tier_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
     if (qt) tier_row_grouped_dot<true>(rowp, L, grouped_latent_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
     else    tier_row_grouped_dot<false>(rowp, L, grouped_latent_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
     if (lane == 0) {
-        for (int m = 0; m < grp.count; ++m) {
-            inter_out[(int64_t)(grp.tok_offset + m) * I + row] =
-                kq_f32_to_bf16(kq_clamped_relu2(acc[m], clamp_scale));
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < grp.count) {
+                inter_out[(int64_t)(grp.tok_offset + m) * I + row] =
+                    kq_f32_to_bf16(kq_clamped_relu2(acc[m], clamp_scale));
+            }
         }
     }
 }
@@ -1472,10 +1563,305 @@ k_tier_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     if (qt) tier_row_grouped_dot<true>(rowp, I, inter_act_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
     else    tier_row_grouped_dot<false>(rowp, I, inter_act_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
     if (lane == 0) {
-        for (int m = 0; m < grp.count; ++m) {
-            const int tok = task_tok[grp.tok_offset + m];
-            const float wt = task_wt[grp.tok_offset + m];
-            atomicAdd(&latent_accum[(int64_t)tok * L + row], wt * acc[m]);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < grp.count) {
+                const int tok = task_tok[grp.tok_offset + m];
+                const float wt = task_wt[grp.tok_offset + m];
+                atomicAdd(&latent_accum[(int64_t)tok * L + row], wt * acc[m]);
+            }
+        }
+    }
+}
+
+// Fast multi-row register-exact grouped kernels for small speculative verify windows (MAX_C = 2 or 4):
+// zero local stack, hoisted cnt==1 / cnt==2 fast paths, multi-row activation reuse, and direct task_tok
+// indexing on W1 (eliminates the separate k_gather_act_img kernel launch!).
+template <bool U9, int R, int MAX_C>
+__device__ __forceinline__ void tier_grouped_dot_mr(
+    const uint8_t* const (&wr)[R], int K,
+    const uint8_t* act_img, size_t col_bytes,
+    const int (&tids)[MAX_C], int cnt, int lane, float (&acc)[R][MAX_C]) {
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int m = 0; m < MAX_C; ++m) acc[r][m] = 0.0f;
+
+    if constexpr (!U9) {
+        const int nb = K >> 9;
+        const int sc_s = lane >> 3;
+        const int blk_sub = lane >> 1;
+        const int lane_aoff = lane << 4;
+        if (cnt == 1) {
+            const uint8_t* xc = act_img + (size_t)tids[0] * col_bytes;
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 9) + lane_aoff;
+                const int blk32 = (b << 4) + blk_sub;
+                const int4 av = __ldg(reinterpret_cast<const int4*>(xc + a_off));
+                const int sum_av = STRATA_DP4A(0x01010101, av.x,
+                                   STRATA_DP4A(0x01010101, av.y,
+                                   STRATA_DP4A(0x01010101, av.z,
+                                   STRATA_DP4A(0x01010101, av.w, 0))));
+                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 144u;
+                    const float ds = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 16) + lane);
+                    int d4 = STRATA_DP4A(tier_unpack4_2bit(wp & 0xFFu), av.x, 0);
+                    d4 = STRATA_DP4A(tier_unpack4_2bit((wp >> 8) & 0xFFu), av.y, d4);
+                    d4 = STRATA_DP4A(tier_unpack4_2bit((wp >> 16) & 0xFFu), av.z, d4);
+                    d4 = STRATA_DP4A(tier_unpack4_2bit(wp >> 24), av.w, d4);
+                    acc[r][0] = fmaf((float)(d4 - sum_av), ds * ad, acc[r][0]);
+                }
+            }
+        } else if (cnt == 2) {
+            const uint8_t* xc0 = act_img + (size_t)tids[0] * col_bytes;
+            const uint8_t* xc1 = act_img + (size_t)tids[1] * col_bytes;
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 9) + lane_aoff;
+                const int blk32 = (b << 4) + blk_sub;
+                const int4 av0 = __ldg(reinterpret_cast<const int4*>(xc0 + a_off));
+                const int s0 = STRATA_DP4A(0x01010101, av0.x, STRATA_DP4A(0x01010101, av0.y,
+                               STRATA_DP4A(0x01010101, av0.z, STRATA_DP4A(0x01010101, av0.w, 0))));
+                const float ad0 = __ldg(reinterpret_cast<const float*>(xc0 + K) + blk32);
+                const int4 av1 = __ldg(reinterpret_cast<const int4*>(xc1 + a_off));
+                const int s1 = STRATA_DP4A(0x01010101, av1.x, STRATA_DP4A(0x01010101, av1.y,
+                               STRATA_DP4A(0x01010101, av1.z, STRATA_DP4A(0x01010101, av1.w, 0))));
+                const float ad1 = __ldg(reinterpret_cast<const float*>(xc1 + K) + blk32);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 144u;
+                    const float ds = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 16) + lane);
+                    const int w0 = tier_unpack4_2bit(wp & 0xFFu);
+                    const int w1 = tier_unpack4_2bit((wp >> 8) & 0xFFu);
+                    const int w2 = tier_unpack4_2bit((wp >> 16) & 0xFFu);
+                    const int w3 = tier_unpack4_2bit(wp >> 24);
+                    int d0 = STRATA_DP4A(w0, av0.x, STRATA_DP4A(w1, av0.y, STRATA_DP4A(w2, av0.z, STRATA_DP4A(w3, av0.w, 0))));
+                    int d1 = STRATA_DP4A(w0, av1.x, STRATA_DP4A(w1, av1.y, STRATA_DP4A(w2, av1.z, STRATA_DP4A(w3, av1.w, 0))));
+                    acc[r][0] = fmaf((float)(d0 - s0), ds * ad0, acc[r][0]);
+                    acc[r][1] = fmaf((float)(d1 - s1), ds * ad1, acc[r][1]);
+                }
+            }
+        } else if constexpr (MAX_C > 2) {
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 9) + lane_aoff;
+                const int blk32 = (b << 4) + blk_sub;
+                int w0[R], w1[R], w2[R], w3[R];
+                float ds[R];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 144u;
+                    ds[r] = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 16) + lane);
+                    w0[r] = tier_unpack4_2bit(wp & 0xFFu);
+                    w1[r] = tier_unpack4_2bit((wp >> 8) & 0xFFu);
+                    w2[r] = tier_unpack4_2bit((wp >> 16) & 0xFFu);
+                    w3[r] = tier_unpack4_2bit(wp >> 24);
+                }
+                #pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    if (m < cnt) {
+                        const uint8_t* xc = act_img + (size_t)tids[m] * col_bytes;
+                        const int4 av = __ldg(reinterpret_cast<const int4*>(xc + a_off));
+                        const int sv = STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y,
+                                       STRATA_DP4A(0x01010101, av.z, STRATA_DP4A(0x01010101, av.w, 0))));
+                        const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            int d4 = STRATA_DP4A(w0[r], av.x, STRATA_DP4A(w1[r], av.y, STRATA_DP4A(w2[r], av.z, STRATA_DP4A(w3[r], av.w, 0))));
+                            acc[r][m] = fmaf((float)(d4 - sv), ds[r] * ad, acc[r][m]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const int nb = K >> 8;
+        const int sc_s = lane >> 4;
+        const int blk_sub = lane >> 2;
+        const int lane_aoff = lane << 3;
+        if (cnt == 1) {
+            const uint8_t* xc = act_img + (size_t)tids[0] * col_bytes;
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 8) + lane_aoff;
+                const int blk32 = (b << 3) + blk_sub;
+                const int2 av = __ldg(reinterpret_cast<const int2*>(xc + a_off));
+                const int ae = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x6420u);
+                const int ao = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x7531u);
+                const int s4 = 4 * STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y, 0));
+                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 136u;
+                    const float ds = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 8) + lane);
+                    const int dot = STRATA_DP4A((int)(wp & 0x0F0F0F0Fu), ae, STRATA_DP4A((int)((wp >> 4) & 0x0F0F0F0Fu), ao, 0)) - s4;
+                    acc[r][0] = fmaf((float)dot, ds * ad, acc[r][0]);
+                }
+            }
+        } else if (cnt == 2) {
+            const uint8_t* xc0 = act_img + (size_t)tids[0] * col_bytes;
+            const uint8_t* xc1 = act_img + (size_t)tids[1] * col_bytes;
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 8) + lane_aoff;
+                const int blk32 = (b << 3) + blk_sub;
+                const int2 av0 = __ldg(reinterpret_cast<const int2*>(xc0 + a_off));
+                const int ae0 = (int)__byte_perm((uint32_t)av0.x, (uint32_t)av0.y, 0x6420u);
+                const int ao0 = (int)__byte_perm((uint32_t)av0.x, (uint32_t)av0.y, 0x7531u);
+                const int s0 = 4 * STRATA_DP4A(0x01010101, av0.x, STRATA_DP4A(0x01010101, av0.y, 0));
+                const float ad0 = __ldg(reinterpret_cast<const float*>(xc0 + K) + blk32);
+                const int2 av1 = __ldg(reinterpret_cast<const int2*>(xc1 + a_off));
+                const int ae1 = (int)__byte_perm((uint32_t)av1.x, (uint32_t)av1.y, 0x6420u);
+                const int ao1 = (int)__byte_perm((uint32_t)av1.x, (uint32_t)av1.y, 0x7531u);
+                const int s1 = 4 * STRATA_DP4A(0x01010101, av1.x, STRATA_DP4A(0x01010101, av1.y, 0));
+                const float ad1 = __ldg(reinterpret_cast<const float*>(xc1 + K) + blk32);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 136u;
+                    const float ds = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 8) + lane);
+                    const int lo = (int)(wp & 0x0F0F0F0Fu), hi = (int)((wp >> 4) & 0x0F0F0F0Fu);
+                    const int d0 = STRATA_DP4A(lo, ae0, STRATA_DP4A(hi, ao0, 0)) - s0;
+                    const int d1 = STRATA_DP4A(lo, ae1, STRATA_DP4A(hi, ao1, 0)) - s1;
+                    acc[r][0] = fmaf((float)d0, ds * ad0, acc[r][0]);
+                    acc[r][1] = fmaf((float)d1, ds * ad1, acc[r][1]);
+                }
+            }
+        } else if constexpr (MAX_C > 2) {
+            #pragma unroll 1
+            for (int b = 0; b < nb; ++b) {
+                const int a_off = (b << 8) + lane_aoff;
+                const int blk32 = (b << 3) + blk_sub;
+                int lo[R], hi[R];
+                float ds[R];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* p = wr[r] + (size_t)b * 136u;
+                    ds[r] = __ldg(reinterpret_cast<const float*>(p) + sc_s);
+                    const uint32_t wp = __ldg(reinterpret_cast<const uint32_t*>(p + 8) + lane);
+                    lo[r] = (int)(wp & 0x0F0F0F0Fu);
+                    hi[r] = (int)((wp >> 4) & 0x0F0F0F0Fu);
+                }
+                #pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    if (m < cnt) {
+                        const uint8_t* xc = act_img + (size_t)tids[m] * col_bytes;
+                        const int2 av = __ldg(reinterpret_cast<const int2*>(xc + a_off));
+                        const int ae = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x6420u);
+                        const int ao = (int)__byte_perm((uint32_t)av.x, (uint32_t)av.y, 0x7531u);
+                        const int s4 = 4 * STRATA_DP4A(0x01010101, av.x, STRATA_DP4A(0x01010101, av.y, 0));
+                        const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            const int dot = STRATA_DP4A(lo[r], ae, STRATA_DP4A(hi[r], ao, 0)) - s4;
+                            acc[r][m] = fmaf((float)dot, ds[r] * ad, acc[r][m]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int m = 0; m < MAX_C; ++m)
+            if (m < cnt) acc[r][m] = kq_warp_sum(acc[r][m]);
+}
+
+template <int R, int MAX_C>
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w1_grouped_mr(const uint8_t* __restrict__ latent_act_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         const int32_t* __restrict__ task_tok,
+                         int n_groups,
+                         __nv_bfloat16* __restrict__ inter_out,
+                         int L, int I, size_t col_bytes, float clamp_scale) {
+    const int g = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp_id) * R;
+    if (g >= n_groups || row0 >= I) return;
+    const GpuExpertGroup grp = groups[g];
+    const uint8_t qt = grp.q1;
+    const size_t rb = qt ? (size_t)(L >> 8) * 136u : (size_t)(L >> 9) * 144u;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+        wr[r] = grp.w1_packed + (size_t)rr * rb;
+    }
+    int tids[MAX_C];
+    #pragma unroll
+    for (int m = 0; m < MAX_C; ++m) {
+        tids[m] = (m < grp.count) ? __ldg(task_tok + grp.tok_offset + m) : 0;
+    }
+    float acc[R][MAX_C];
+    if (qt) tier_grouped_dot_mr<true, R, MAX_C>(wr, L, latent_act_img, col_bytes, tids, grp.count, lane, acc);
+    else    tier_grouped_dot_mr<false, R, MAX_C>(wr, L, latent_act_img, col_bytes, tids, grp.count, lane, acc);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < I) {
+                #pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    if (m < grp.count) {
+                        inter_out[(int64_t)(grp.tok_offset + m) * I + row0 + r] =
+                            kq_f32_to_bf16(kq_clamped_relu2(acc[r][m], clamp_scale));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int R, int MAX_C>
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w2_grouped_mr(const uint8_t* __restrict__ inter_act_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         int n_groups,
+                         const int32_t* __restrict__ task_tok,
+                         const float* __restrict__ task_wt,
+                         float* __restrict__ latent_accum,
+                         int L, int I, size_t col_bytes) {
+    const int g = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp_id) * R;
+    if (g >= n_groups || row0 >= L) return;
+    const GpuExpertGroup grp = groups[g];
+    const uint8_t qt = grp.q2;
+    const size_t rb = qt ? (size_t)(I >> 8) * 136u : (size_t)(I >> 9) * 144u;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < L) ? (row0 + r) : (L - 1);
+        wr[r] = grp.w2_packed + (size_t)rr * rb;
+    }
+    int tids[MAX_C];
+    #pragma unroll
+    for (int m = 0; m < MAX_C; ++m) tids[m] = grp.tok_offset + m;
+    float acc[R][MAX_C];
+    if (qt) tier_grouped_dot_mr<true, R, MAX_C>(wr, I, inter_act_img, col_bytes, tids, grp.count, lane, acc);
+    else    tier_grouped_dot_mr<false, R, MAX_C>(wr, I, inter_act_img, col_bytes, tids, grp.count, lane, acc);
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < L) {
+                #pragma unroll
+                for (int m = 0; m < MAX_C; ++m) {
+                    if (m < grp.count) {
+                        const int idx = grp.tok_offset + m;
+                        atomicAdd(&latent_accum[(int64_t)task_tok[idx] * L + row0 + r], task_wt[idx] * acc[r][m]);
+                    }
+                }
+            }
         }
     }
 }
@@ -1618,6 +2004,106 @@ k_kquant_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
     }
 }
 
+// Compile-time exact-M Q6_K DP4A GEMV (M = 2, 3, 4): activation-first load + factored superblock scale d,
+// zero runtime `if (j < M)` branch, 0 spills. Sustains 93%+ peak GDDR BW on sm_86 (336 GB/s) & sm_120 (421 GB/s)!
+template <int M_EXACT, int R, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_q6k_gemv_exact(const uint8_t* __restrict__ W,
+                 const uint8_t* __restrict__ act_img,
+                 OutT* __restrict__ C,
+                 int N, int K, size_t col_bytes) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+
+    const int nsb = K >> 8;
+    const size_t rb = (size_t)nsb * 210u;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        wr[r] = W + (size_t)rr * rb;
+    }
+
+    float acc[R][M_EXACT];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < M_EXACT; ++j) acc[r][j] = 0.0f;
+
+    const int h   = lane >> 4;
+    const int u   = lane & 15;
+    const int n   = u >> 3;
+    const int up  = u & 7;
+    const int sub = up >> 2;
+    #pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 2) {
+        const int sb = sb0 + h;
+        if (sb < nsb) {
+            const size_t blk = (size_t)8 * sb + 4 * n;
+            float4 da[M_EXACT];
+            int aq0[M_EXACT], aq1[M_EXACT], aq2[M_EXACT], aq3[M_EXACT];
+            #pragma unroll
+            for (int j = 0; j < M_EXACT; ++j) {
+                const uint8_t* xc = act_img + (size_t)j * col_bytes;
+                da[j]  = __ldg(reinterpret_cast<const float4*>(xc + K + 4 * blk));
+                aq0[j] = __ldg(reinterpret_cast<const int*>(xc + 32 * (blk + 0) + 4 * up));
+                aq1[j] = __ldg(reinterpret_cast<const int*>(xc + 32 * (blk + 1) + 4 * up));
+                aq2[j] = __ldg(reinterpret_cast<const int*>(xc + 32 * (blk + 2) + 4 * up));
+                aq3[j] = __ldg(reinterpret_cast<const int*>(xc + 32 * (blk + 3) + 4 * up));
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* p = wr[r] + (size_t)210 * sb;
+                const uint32_t qla = ld_u32_a2(p + 64 * n + 4 * up);
+                const uint32_t qlb = ld_u32_a2(p + 64 * n + 32 + 4 * up);
+                const uint32_t qh  = ld_u32_a2(p + 128 + 32 * n + 4 * up);
+                const float d = ld_f16_f32(p + 208);
+                const int q0 = bias32_bytes((qla & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4));
+                const int q1 = bias32_bytes((qlb & 0x0F0F0F0Fu) | (((qh >> 2) & 0x03030303u) << 4));
+                const int q2 = bias32_bytes(((qla >> 4) & 0x0F0F0F0Fu) | (((qh >> 4) & 0x03030303u) << 4));
+                const int q3 = bias32_bytes(((qlb >> 4) & 0x0F0F0F0Fu) | (((qh >> 6) & 0x03030303u) << 4));
+                const int s0 = (int)(int8_t)__ldg(p + 192 + 8 * n + 0 + sub);
+                const int s1 = (int)(int8_t)__ldg(p + 192 + 8 * n + 2 + sub);
+                const int s2 = (int)(int8_t)__ldg(p + 192 + 8 * n + 4 + sub);
+                const int s3 = (int)(int8_t)__ldg(p + 192 + 8 * n + 6 + sub);
+                #pragma unroll
+                for (int j = 0; j < M_EXACT; ++j) {
+                    float s = 0.0f;
+                    s = fmaf((float)(s0 * STRATA_DP4A(q0, aq0[j], 0)), da[j].x, s);
+                    s = fmaf((float)(s1 * STRATA_DP4A(q1, aq1[j], 0)), da[j].y, s);
+                    s = fmaf((float)(s2 * STRATA_DP4A(q2, aq2[j], 0)), da[j].z, s);
+                    s = fmaf((float)(s3 * STRATA_DP4A(q3, aq3[j], 0)), da[j].w, s);
+                    acc[r][j] = fmaf(d, s, acc[r][j]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < M_EXACT; ++j) acc[r][j] = kq_warp_sum(acc[r][j]);
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                #pragma unroll
+                for (int j = 0; j < M_EXACT; ++j) {
+                    if constexpr (sizeof(OutT) == 4) {
+                        C[(int64_t)j * N + row] = acc[r][j];
+                    } else {
+                        C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <NcQuantType QT, typename OutT>
 void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
                           int M, int N, int K, cudaStream_t stream) {
@@ -1631,7 +2117,47 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
             const int blocks = (N + 1) / 2;
             k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
         }
+    } else if (M == 2) {
+        if constexpr (QT == NcQuantType::Q6_K) {
+            if (N >= 1024) {
+                const int blocks = (N + 7) / 8;
+                k_q6k_gemv_exact<2, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs);
+            } else {
+                const int blocks = (N + 3) / 4;
+                k_q6k_gemv_exact<2, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs);
+            }
+            return;
+        }
+        if constexpr (QT == NcQuantType::Q4_K || QT == NcQuantType::Q8_0) {
+            if (N >= 1024) {
+                const int blocks = (N + 7) / 8;
+                k_kquant_gemv<QT, 2, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 2, N, K, cs, dsz);
+                return;
+            }
+        }
+        const int blocks = (N + 3) / 4;
+        k_kquant_gemv<QT, 2, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 2, N, K, cs, dsz);
+    } else if (M == 3) {
+        if constexpr (QT == NcQuantType::Q6_K) {
+            if (N >= 1024) {
+                const int blocks = (N + 7) / 8;
+                k_q6k_gemv_exact<3, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs);
+            } else {
+                const int blocks = (N + 3) / 4;
+                k_q6k_gemv_exact<3, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs);
+            }
+            return;
+        }
+        const int blocks = (N + 3) / 4;
+        k_kquant_gemv<QT, 3, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 3, N, K, cs, dsz);
     } else if (M <= 4) {
+        if constexpr (QT == NcQuantType::Q6_K) {
+            if (M == 4) {
+                const int blocks = (N + 3) / 4;
+                k_q6k_gemv_exact<4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs);
+                return;
+            }
+        }
         const int blocks = (N + 3) / 4;
         k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else if (M <= 6) {
@@ -1661,10 +2187,36 @@ void launch_u27d_gemv_t(const NcLinearWeight& W, const uint8_t* act_img, OutT* C
             k_u27d_gemv<1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(
                 W.u27_q, W.u27_d, act_img, C, 1, N, K, cs);
         }
-    } else if (M <= 4) {
-        const int blocks = (N + 3) / 4;
-        k_u27d_gemv<4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
-            W.u27_q, W.u27_d, act_img, C, M, N, K, cs);
+    } else if (M == 2) {
+        if (N >= 512) {
+            const int blocks = (N + 7) / 8;
+            k_u27d_gemv_exact<2, 2, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        } else {
+            const int blocks = (N + 3) / 4;
+            k_u27d_gemv_exact<2, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        }
+    } else if (M == 3) {
+        if (N >= 512) {
+            const int blocks = (N + 7) / 8;
+            k_u27d_gemv_exact<3, 2, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        } else {
+            const int blocks = (N + 3) / 4;
+            k_u27d_gemv_exact<3, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        }
+    } else if (M == 4) {
+        if (N >= 512) {
+            const int blocks = (N + 7) / 8;
+            k_u27d_gemv_exact<4, 2, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        } else {
+            const int blocks = (N + 3) / 4;
+            k_u27d_gemv_exact<4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, N, K, cs);
+        }
     } else if (M <= 6) {
         const int blocks = (N + 3) / 4;
         k_u27d_gemv<6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
@@ -2164,14 +2716,25 @@ void nc_tier_experts_gpu_grouped(const uint8_t* latent_act_img,
                                  float* latent_accum,
                                  int latent_dim, int inter_dim, float clamp_scale,
                                  int down_hadamard_block, const float* d_down_hadamard_signs,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, int max_group_cnt) {
     if (n_groups <= 0 || total_tasks <= 0) return;
     const size_t l_cs = nc_act_img_col_bytes(latent_dim);
-    dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
-    k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_img, d_task_tok, grouped_latent_scratch, total_tasks, l_cs);
-    dim3 g1((inter_dim + 3) / 4, n_groups);
-    k_tier_moe_w1_grouped<<<g1, 128, 0, stream>>>(
-        grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, clamp_scale);
+    const size_t i_cs = nc_act_img_col_bytes(inter_dim);
+    if (max_group_cnt <= 2) {
+        dim3 g1((inter_dim + 15) / 16, n_groups);
+        k_tier_moe_w1_grouped_mr<4, 2><<<g1, 128, 0, stream>>>(
+            latent_act_img, d_groups, d_task_tok, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, clamp_scale);
+    } else if (max_group_cnt <= 4) {
+        dim3 g1((inter_dim + 7) / 8, n_groups);
+        k_tier_moe_w1_grouped_mr<2, 4><<<g1, 128, 0, stream>>>(
+            latent_act_img, d_groups, d_task_tok, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, clamp_scale);
+    } else {
+        dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
+        k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_img, d_task_tok, grouped_latent_scratch, total_tasks, l_cs);
+        dim3 g1((inter_dim + 3) / 4, n_groups);
+        k_tier_moe_w1_grouped<<<g1, 128, 0, stream>>>(
+            grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, clamp_scale);
+    }
     if (down_hadamard_block >= 32 && down_hadamard_block <= 1024 && (down_hadamard_block & 31) == 0 &&
         (inter_dim % down_hadamard_block) == 0 && d_down_hadamard_signs != nullptr) {
         nc_hadamard_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim,
@@ -2183,11 +2746,22 @@ void nc_tier_experts_gpu_grouped(const uint8_t* latent_act_img,
         }
         nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
     }
-    const size_t i_cs = nc_act_img_col_bytes(inter_dim);
-    dim3 g2((latent_dim + 3) / 4, n_groups);
-    k_tier_moe_w2_grouped<<<g2, 128, 0, stream>>>(
-        inter_act_scratch, d_groups, n_groups, d_task_tok, d_task_wt, latent_accum,
-        latent_dim, inter_dim, i_cs);
+    if (max_group_cnt <= 2) {
+        dim3 g2((latent_dim + 7) / 8, n_groups);
+        k_tier_moe_w2_grouped_mr<2, 2><<<g2, 128, 0, stream>>>(
+            inter_act_scratch, d_groups, n_groups, d_task_tok, d_task_wt, latent_accum,
+            latent_dim, inter_dim, i_cs);
+    } else if (max_group_cnt <= 4) {
+        dim3 g2((latent_dim + 7) / 8, n_groups);
+        k_tier_moe_w2_grouped_mr<2, 4><<<g2, 128, 0, stream>>>(
+            inter_act_scratch, d_groups, n_groups, d_task_tok, d_task_wt, latent_accum,
+            latent_dim, inter_dim, i_cs);
+    } else {
+        dim3 g2((latent_dim + 3) / 4, n_groups);
+        k_tier_moe_w2_grouped<<<g2, 128, 0, stream>>>(
+            inter_act_scratch, d_groups, n_groups, d_task_tok, d_task_wt, latent_accum,
+            latent_dim, inter_dim, i_cs);
+    }
 }
 
 void nc_kquant_experts_gpu_grouped(

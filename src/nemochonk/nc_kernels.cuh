@@ -481,7 +481,7 @@ void nc_tier_experts_gpu_grouped(const uint8_t* latent_act_img,
                                  float* latent_accum,
                                  int latent_dim, int inter_dim, float clamp_scale,
                                  int down_hadamard_block, const float* d_down_hadamard_signs,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream, int max_group_cnt = 8);
 // F32 -> Q8_1 activation image quantization (for tiered expert folded latent transform).
 void nc_quant_f32_to_act_img(const float* x, uint8_t* act_img, int M, int K, cudaStream_t stream);
 

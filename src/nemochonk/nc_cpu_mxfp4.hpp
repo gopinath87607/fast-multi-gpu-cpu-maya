@@ -252,6 +252,20 @@ void nc_t3_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
                                          const NcCpuActDeint128* act, int K, float out4[4]) noexcept;
 void nc_u9_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
                                          const NcCpuActDeint128* act, int K, float out4[4]) noexcept;
+void nc_t3_2d_gemv_2rows_2tok_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                              const NcCpuActDeint128* act0, const NcCpuActDeint128* act1,
+                                              int K, float out0[2], float out1[2]) noexcept;
+void nc_u9_2d_gemv_2rows_2tok_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                              const NcCpuActDeint128* act0, const NcCpuActDeint128* act1,
+                                              int K, float out0[2], float out1[2]) noexcept;
+void nc_t3_2d_gemv_2rows_3tok_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                              const NcCpuActDeint128* act0, const NcCpuActDeint128* act1,
+                                              const NcCpuActDeint128* act2,
+                                              int K, float out0[2], float out1[2], float out2[2]) noexcept;
+void nc_u9_2d_gemv_2rows_3tok_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                              const NcCpuActDeint128* act0, const NcCpuActDeint128* act1,
+                                              const NcCpuActDeint128* act2,
+                                              int K, float out0[2], float out1[2], float out2[2]) noexcept;
 void nc_t3_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,
                                             int cnt, int K, float* out_m) noexcept;
 void nc_u9_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,

@@ -1151,6 +1151,85 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
             return;
         }
+        if (cur_all_decoded_ && (I & 3) == 0) {
+            const int q_per_g = I >> 2;
+            const int total_q = n_groups * q_per_g;
+            const int q0 = (int)((int64_t)tid * total_q / cur_active_);
+            const int q1 = (int)((int64_t)(tid + 1) * total_q / cur_active_);
+            const size_t dg_per_H = static_cast<size_t>(H >> 7);
+            const NcCpuActDeint128* act_ptrs[NC_CPU_MAX_GROUP_TOKS];
+            float om[NC_CPU_MAX_GROUP_TOKS];
+            for (int q = q0; q < q1; ) {
+                const int g_i = q / q_per_g;
+                const int rq0 = q % q_per_g;
+                const int rq1 = std::min(q_per_g, rq0 + (q1 - q));
+                const auto& grp = cur_groups_[g_i];
+                const int cnt = grp.count;
+                const int ioff = grp_inter_off_[g_i];
+                const bool is_u9 = (grp.w1_qtype == NcQuantType::U9_2_D);
+                const size_t rb = is_u9 ? (static_cast<size_t>(H >> 8) * 136u)
+                                        : (static_cast<size_t>(H >> 9) * 144u);
+                const NcCpuActDeint128* base_ax = is_u9 ? deint_u9_x_.data() : deint_t3_x_.data();
+                const int r0 = rq0 << 2;
+                const int r1 = rq1 << 2;
+                if (cnt == 1) {
+                    const NcCpuActDeint128* ax = base_ax + static_cast<size_t>(grp.token_idx[0]) * dg_per_H;
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    if (is_u9) {
+                        for (int r = r0; r < r1; r += 4)
+                            nc_u9_2d_gemv_4rows_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax, H, dst + r);
+                    } else {
+                        for (int r = r0; r < r1; r += 4)
+                            nc_t3_2d_gemv_4rows_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax, H, dst + r);
+                    }
+                    nc_clamped_relu2_vec_avx2_impl(dst + r0, r1 - r0, cur_clamp_);
+                } else if (cnt == 2) {
+                    const NcCpuActDeint128* ax0 = base_ax + static_cast<size_t>(grp.token_idx[0]) * dg_per_H;
+                    const NcCpuActDeint128* ax1 = base_ax + static_cast<size_t>(grp.token_idx[1]) * dg_per_H;
+                    float* dst0 = inter_buf_.data() + static_cast<size_t>(ioff + 0) * I;
+                    float* dst1 = inter_buf_.data() + static_cast<size_t>(ioff + 1) * I;
+                    if (is_u9) {
+                        for (int r = r0; r < r1; r += 2)
+                            nc_u9_2d_gemv_2rows_2tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, H, dst0 + r, dst1 + r);
+                    } else {
+                        for (int r = r0; r < r1; r += 2)
+                            nc_t3_2d_gemv_2rows_2tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, H, dst0 + r, dst1 + r);
+                    }
+                    nc_clamped_relu2_vec_avx2_impl(dst0 + r0, r1 - r0, cur_clamp_);
+                    nc_clamped_relu2_vec_avx2_impl(dst1 + r0, r1 - r0, cur_clamp_);
+                } else if (cnt == 3) {
+                    const NcCpuActDeint128* ax0 = base_ax + static_cast<size_t>(grp.token_idx[0]) * dg_per_H;
+                    const NcCpuActDeint128* ax1 = base_ax + static_cast<size_t>(grp.token_idx[1]) * dg_per_H;
+                    const NcCpuActDeint128* ax2 = base_ax + static_cast<size_t>(grp.token_idx[2]) * dg_per_H;
+                    float* dst0 = inter_buf_.data() + static_cast<size_t>(ioff + 0) * I;
+                    float* dst1 = inter_buf_.data() + static_cast<size_t>(ioff + 1) * I;
+                    float* dst2 = inter_buf_.data() + static_cast<size_t>(ioff + 2) * I;
+                    if (is_u9) {
+                        for (int r = r0; r < r1; r += 2)
+                            nc_u9_2d_gemv_2rows_3tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, ax2, H, dst0 + r, dst1 + r, dst2 + r);
+                    } else {
+                        for (int r = r0; r < r1; r += 2)
+                            nc_t3_2d_gemv_2rows_3tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, ax2, H, dst0 + r, dst1 + r, dst2 + r);
+                    }
+                    nc_clamped_relu2_vec_avx2_impl(dst0 + r0, r1 - r0, cur_clamp_);
+                    nc_clamped_relu2_vec_avx2_impl(dst1 + r0, r1 - r0, cur_clamp_);
+                    nc_clamped_relu2_vec_avx2_impl(dst2 + r0, r1 - r0, cur_clamp_);
+                } else {
+                    for (int m = 0; m < cnt; ++m) act_ptrs[m] = base_ax + static_cast<size_t>(grp.token_idx[m]) * dg_per_H;
+                    for (int r = r0; r < r1; ++r) {
+                        if (is_u9) nc_u9_2d_row_multi_tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                        else       nc_t3_2d_row_multi_tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                        for (int m = 0; m < cnt; ++m) inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
+                    }
+                    for (int m = 0; m < cnt; ++m) {
+                        nc_clamped_relu2_vec_avx2_impl(inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                                       r1 - r0, cur_clamp_);
+                    }
+                }
+                q += (rq1 - rq0);
+            }
+            return;
+        }
 #endif
         if (cur_direct_t1_) {
             if (use_mxfp4_q8_ && (I & 31) == 0) {
@@ -1654,6 +1733,51 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             nc_t3_2d_row_multi_tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, p1, 1, I, &v);
                             dst[r] += v * wt;
                         }
+                    }
+                } else if (cnt == 2) {
+                    const NcCpuActDeint128* ax0 = deint_inter_.data() + static_cast<size_t>(ioff + 0) * dg_per_I;
+                    const NcCpuActDeint128* ax1 = deint_inter_.data() + static_cast<size_t>(ioff + 1) * dg_per_I;
+                    float* dst0 = cur_out_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                    float* dst1 = cur_out_ + static_cast<size_t>(grp.token_idx[1]) * H;
+                    const float w0 = grp.weight[0], w1 = grp.weight[1];
+                    int r = r0;
+                    for (; r + 1 < r1; r += 2) {
+                        float o0[2], o1[2];
+                        if (is_u9) nc_u9_2d_gemv_2rows_2tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, I, o0, o1);
+                        else       nc_t3_2d_gemv_2rows_2tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, I, o0, o1);
+                        dst0[r + 0] += o0[0] * w0; dst0[r + 1] += o0[1] * w0;
+                        dst1[r + 0] += o1[0] * w1; dst1[r + 1] += o1[1] * w1;
+                    }
+                    if (r < r1) {
+                        const NcCpuActDeint128* p2[2] = { ax0, ax1 };
+                        float om[2];
+                        if (is_u9) nc_u9_2d_row_multi_tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, p2, 2, I, om);
+                        else       nc_t3_2d_row_multi_tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, p2, 2, I, om);
+                        dst0[r] += om[0] * w0; dst1[r] += om[1] * w1;
+                    }
+                } else if (cnt == 3) {
+                    const NcCpuActDeint128* ax0 = deint_inter_.data() + static_cast<size_t>(ioff + 0) * dg_per_I;
+                    const NcCpuActDeint128* ax1 = deint_inter_.data() + static_cast<size_t>(ioff + 1) * dg_per_I;
+                    const NcCpuActDeint128* ax2 = deint_inter_.data() + static_cast<size_t>(ioff + 2) * dg_per_I;
+                    float* dst0 = cur_out_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                    float* dst1 = cur_out_ + static_cast<size_t>(grp.token_idx[1]) * H;
+                    float* dst2 = cur_out_ + static_cast<size_t>(grp.token_idx[2]) * H;
+                    const float w0 = grp.weight[0], w1 = grp.weight[1], w2 = grp.weight[2];
+                    int r = r0;
+                    for (; r + 1 < r1; r += 2) {
+                        float o0[2], o1[2], o2[2];
+                        if (is_u9) nc_u9_2d_gemv_2rows_3tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, ax2, I, o0, o1, o2);
+                        else       nc_t3_2d_gemv_2rows_3tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, ax2, I, o0, o1, o2);
+                        dst0[r + 0] += o0[0] * w0; dst0[r + 1] += o0[1] * w0;
+                        dst1[r + 0] += o1[0] * w1; dst1[r + 1] += o1[1] * w1;
+                        dst2[r + 0] += o2[0] * w2; dst2[r + 1] += o2[1] * w2;
+                    }
+                    if (r < r1) {
+                        const NcCpuActDeint128* p3[3] = { ax0, ax1, ax2 };
+                        float om[3];
+                        if (is_u9) nc_u9_2d_row_multi_tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, p3, 3, I, om);
+                        else       nc_t3_2d_row_multi_tok_deint_avx2_impl(grp.w2_packed + static_cast<size_t>(r) * rb, p3, 3, I, om);
+                        dst0[r] += om[0] * w0; dst1[r] += om[1] * w1; dst2[r] += om[2] * w2;
                     }
                 } else {
                     const NcCpuActDeint128* act_ptrs[NC_CPU_MAX_GROUP_TOKS];
@@ -2160,7 +2284,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     }();
     const bool want_ht = (ht_mode > 0) ? true
                        : (ht_mode < 0) ? false
-                       : (any_decoded ? (total_toks >= 32) : (n_tokens <= ht_tmax));
+                       : (any_decoded ? true : (n_tokens <= ht_tmax));
     const bool need_ht = want_ht || (prefill_threads_ >= num_threads_);
     const int active = need_ht ? num_threads_ : prefill_threads_;
     const int n_ht = num_threads_ - prefill_threads_;

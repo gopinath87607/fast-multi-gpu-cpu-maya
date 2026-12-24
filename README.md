@@ -352,20 +352,14 @@ tiered GPU DP4A kernels at `84–89%` peak BW), and a **zero-shuffle de-interlea
 (2,072-tensor) `--mtp-dir` layout (`--mtp 1 --mtp-dir /mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1`); its 512 MXFP4 experts
 **share the last GPU's tiered T3 slot-major lend/borrow arena** as one extra per-slot layer (`t3_per_layer` slots, host copies
 for overflow/restore, tail slots lent/restored with T3 tail, `+5.58 GiB` host arena = `120.57 GiB` total). `1M` MTP requires the
-12 GB RTX 3060 last (`2,3,1,0` / `10,16,11,15`, optional `nemochonk-ternary-flash-422b-1m-mtp.json`); `2,3,0,1` OOMs at `1M` MTP
+12 GB RTX 3060 last (`2,3,1,0` / `13,15,11,13`, optional `nemochonk-ternary-flash-422b-1m-mtp.json`); `2,3,0,1` OOMs at `1M` MTP
 (`cudaMalloc(2260 MiB)` on 8 GB RTX 5060 GPU 1). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware **`2,3,0,1` / `10,16,15,11`** — 1 cross-NUMA hop, RTX 5060 hosting the
 `Q6_K` LM head): **`3,876/18,432` (21.0%)** VRAM slots at `--ctx 8192` plain (**`2,626/18,432` / 14.2%** at `1M` FP8 KV
 with suffix, **2.58×** prior `1,017`), **`125.9 tok/s`** `pp 512`, **`23.55 tok/s`** greedy chat decode (`90.9%` VRAM hit,
 `8.0×` over initial `2.95 tok/s` CPU-only), **`30.16 tok/s`** verbatim suffix copy (`89.0%` accept, `5.87 tok/step`), and
 with **`STRATA_NC_PIN_HOST=1`** (RAM-pinned direct promo DMA) **`19.34–20.27 tok/s`** cold/promo `--bench --tg 16`
-(**+52–60%** over unpinned) and **`19.59 tok/s`** at `1M` context (`57.3 ms` borrow restore, **-33%**). With native MTP depth 1
-(`--mtp 1 --mtp-dir /mnt/nvme/T-NemoChonk-Flash-422B-MTP --spec auto`, new topology `2,3,1,0` / `10,16,11,15`): 8K bench
-**`56.30 / 116.78 tok/s`** `pp 128/512`, **`19.40 / 19.55 tok/s`** `tg 16`, `53.9% / 52.4%` VRAM hit, `7/9` (`77.8%`,
-`1.78 tok/step`) accepted, `3,586/18,944` (18.9%) VRAM expert slots including 62 MTP slots on GPU 0, and **0-byte diff** vs
-MTP-off greedy output after an `823`-token borrowing prefill (`--spec mtp` accepted `8/9`, `1.89 tok/step`); 1M MTP
-`PIN_HOST=1`: `2,352/18,944` (12.4%) VRAM slots (36 MTP slots on GPU 0), `120.57 GiB` host, coherent `[THINK]` generation at
-**`19.86 tok/s`** (`7/7` accepted, `52.4%` hit, `115.7–174.7s` load warm/cold). **Standalone GGUF MTP variants**
+(**+52–60%** over unpinned) and **`19.59 tok/s`** at `1M` context (`57.3 ms` borrow restore, **-33%**). With **Wave 7 native MTP optimizations** (exact-M `U27_5` & `Q6_K` DP4A GEMV at `90–94%` GDDR peak, multi-row small-count `k_tier_moe_*_grouped_mr` `2.1–2.5×` faster, 2-row × 2/3-tok deint128 AVX2 CPU kernels + static Phase 0 + 52-thread HT wake `1.46×` faster, FP8-B32 MTP dense weights, full-262K `MXFP4-B32` draft head `STRATA_NC_DRAFT_HEAD_Q4=1` cutting `d=1` draft `6.85 → 4.42 ms`, per-GPU budgeted `T>1` Aged-LFU promotions, and rebalanced `2,3,1,0` / **`13,15,11,13`** split; 0 register spills across `sm_75;80;86;89;90;120`), `nemochonk-ternary-flash-422b-1m-mtp.json` (`1M` ctx, `PIN_HOST=1`, `--mtp 1 --mtp-depth 1 --spec auto`, `120.57 GiB` host, `2,221/18,944` 8-slot HTTP VRAM experts) reaches **`29.02 tok/s`** (`d=1`) / **`30.97 tok/s`** (`d=2`, `+46.3%` vs `21.17` baseline) on CLI `1M` greedy code, **`28.43 tok/s`** (`+43.2%` vs `19.86`) on CLI `1M` stochastic `--reasoning max --temp 1.0`, and **`29.92` (cold) / `31.38 tok/s` (warm greedy code) / `25.47 tok/s` (stochastic reasoning) / `34.34 tok/s` (suffix repeat)** on live 8-slot HTTP+SSE serving (`swap=0`, `7.60s` clean `SIGTERM`). **Standalone GGUF MTP variants**
 (`BF16` 23.08 GB, `Q8_0` 12.26 GB, `Q4_K` 6.49 GB) are also supported via `--mtp-dir <file.gguf>` and generated with
 [`tools/nc/convert_mtp_gguf.py`](tools/nc/convert_mtp_gguf.py) (stacked expert stacks `mtp_layers.0.ffn_up_exps.weight` /
 `ffn_down_exps.weight`); on the same 4-GPU rig all three validated with `15/16` accepted (`93.8%`, `1.94 tok/step`) and

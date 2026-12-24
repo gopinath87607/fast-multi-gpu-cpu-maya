@@ -44,7 +44,7 @@
     "--top-k",
     "0",
     "--splits",
-    "10,16,11,15",
+    "13,15,11,13",
     "--eprof",
     "1"
   ],
@@ -70,7 +70,8 @@
     "STRATA_NC_PIN_HOST": "1",
     "STRATA_NC_MIX_T": "4096",
     "STRATA_NC_PIPE_CHUNK": "4096",
-    "STRATA_NC_NUMA_INTERLEAVE": "2"
+    "STRATA_NC_NUMA_INTERLEAVE": "2",
+    "STRATA_NC_DRAFT_HEAD_Q4": "1"
   },
   "lib_dirs": [
     "/usr/local/cuda-13.2/lib64",

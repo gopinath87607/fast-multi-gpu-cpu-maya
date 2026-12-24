@@ -309,12 +309,13 @@ Implemented format features:
   - GDP (`[q,k,v,g]`) and DSA (`[q,k,v]`) input projections use folded stacking; redundant Q8 epilogues are skipped
     whenever the downstream linear applies Hadamard folding; `graph_dsa_shared_t1` captures all 12 DSA+MoE shared
     blocks in CUDA Graphs (eliminating another 72 ungraphed launches/tok).
-- **Coalesced 5-bit `U27_5` dense linears**: at load, dense `U27_1` linears (`(K & 255) == 0`) are pre-decoded into
+- **Coalesced 5-bit `U27_5` dense linears & exact-M `Q6_K` GEMV**: at load, dense `U27_1` linears (`(K & 255) == 0`) are pre-decoded into
   coalesced 256-weight 5-bit blocks (**`U27_5`**, `160 B / 256w` = `128 B` lo4 `[uint32×32]` + `32 B` hi1 `[uint8×32]`,
   exact 32 B sector aligned, `u = code + 13 ∈ [0..26]`) with `fp16` block scales, saving **4.61 GiB VRAM** across the
   4 GPUs and **37.5% dense bandwidth** vs int8 pre-decode. DP4A GEMV (`M <= 16`, `IMUL 0x02040810u` bit-5 expansion,
-  `int2`/`__byte_perm` activation reuse, `R=2, WPB=4` for `M=1, N>=512`) sustains **87–93% peak GDDR bandwidth**
-  (`400–415 GB/s` on RTX 5060, `309–329 GB/s` on RTX 3060); `M > 16` uses dequant-GEMM while `Q6_K`/`F16`/`F32`
+  `int2`/`__byte_perm` activation reuse, `R=2, WPB=4` for `M=1, N>=512`, plus **Wave 7 compile-time exact-M `k_u27d_gemv_exact<2|3|4, 2>`**
+  and **`k_q6k_gemv_exact<2|3|4, 2|1>`** with activation-first loads and factored superblock scale) sustains **87–94% peak GDDR bandwidth**
+  at `M=1..3` (`U27_5` GDP `w_fused_in`: `M=2` `0.660 → 0.341 ms` / `324.9 GB/s` 1.94× and `M=3` `0.824 → 0.353 ms` / `314.4 GB/s` 2.33× on RTX 3060, `416.9 GB/s` on RTX 5060; `Q6_K` `[262144, 5632]` LM head: `M=2` `4.651 → 3.604 ms` / `336.0 GB/s` and `M=3` `6.216 → 3.623 ms` / `334.3 GB/s` 1.72× on RTX 3060, `421.7 GB/s` on RTX 5060); `M > 16` uses dequant-GEMM while `Q6_K`/`F16`/`F32`
   keep tiled GEMV (`M <= 16`) so `borrow_deq` works without a permanent `deq_scratch` buffer.
 - **Tiered routed experts & Two-Pool Size-Classed VRAM Expert Cache**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2`
   experts per projection with separate `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors
@@ -333,15 +334,35 @@ Implemented format features:
     T3 tail slots) for prefill workspace and restores asynchronously (`57.3 ms` pinned vs `86.1 ms` unpinned, **-33%**).
   - **128 B-coalesced Tiered GPU MoE kernels**: `T = 1` batched DP4A (`k_tier_moe_w1_batched` `R=4`,
     `k_tier_moe_w2_batched` `R=2`, fused `nc_hadamard_bf16_to_act_img` between `w1` and `w2`, `d_moe_lat_q8` kept
-    outside the phase-aliased workspace arena) and `T > 1` grouped DP4A (`NC_TIER_GPU_TASK_CAP = 8192`) sustain
-    **84–89% peak GDDR bandwidth** (`398 GB/s` on RTX 5060, `301 GB/s` on RTX 3060).
+    outside the phase-aliased workspace arena) and `T > 1` grouped DP4A (`NC_TIER_GPU_TASK_CAP = 8192`), plus **Wave 7
+    multi-row small-count grouped kernels (`k_tier_moe_w1/w2_grouped_mr<R, MAX_C>` for `max_group_cnt <= 2, 4`)** that
+    read `latent_act_img` directly via `d_task_tok` (eliminating `k_gather_act_img` + unrolling `m=0..7` for 0 local stack
+    across all 6 SMs) cut `T=2` grouped GPU MoE **2.1–2.5×** (`0.572 → 0.258 ms` on RTX 3060; `0.410 → 0.165 ms` on RTX 5060)
+    and sustain **84–89% peak GDDR bandwidth** (`375–398 GB/s` on RTX 5060, `258–301 GB/s` on RTX 3060).
   - **Zero-Shuffle De-Interleaved AVX2 CPU path**: `NcCpuActDeint128` (stride-4 for `T3_2_D`, stride-2 for `U9_2_D`)
     replaces Port-5 shuffle-heavy unpacking with 1 AVX2 load + 3 shifts + 4 ANDs per 128 weights and 4-row-at-a-time
-    GEMV, paired with AVX2 FWHT (`nc_hadamard_transform_f32_inplace_avx2_impl`), static row-partitioned `T = 1`
-    Phase 0/1, always-parallel block-1024 Phase 2, 1-to-1 52-thread hardware pinning (`26` phys + `26` HT, reserving
-    cores `0,28` and `14,42` for CUDA/OS), cacheline-padded barrier, and active-phase spin fix (eliminating mid-call
-    futex sleeps). Cuts single-expert `T3_2_D` CPU latency **2.1×** (`303 → 126–147 µs`, `60–73 GB/s` multi-expert)
-    and reduces decode `cpu_wait` to **`6.54 ms`**.
+    GEMV (`T=1`) plus **Wave 7 2-row × 2/3-token deint128 AVX2 kernels (`nc_{t3,u9}_2d_gemv_2rows_{2,3}tok_deint_avx2_impl`)**
+    with static zero-atomic Phase 0 partitioning and full 52-thread HT wake (`want_ht=true` for decoded experts),
+    paired with AVX2 FWHT (`nc_hadamard_transform_f32_inplace_avx2_impl`), always-parallel block-1024 Phase 2, 1-to-1
+    52-thread hardware pinning (`26` phys + `26` HT, reserving cores `0,28` and `14,42` for CUDA/OS), cacheline-padded
+    barrier, and active-phase spin fix (eliminating mid-call futex sleeps). Cuts single-expert `T3_2_D` CPU latency
+    **2.1×** (`303 → 126–147 µs`), cuts `T=2` 10-expert verify CPU MoE **1.46×** (`1.135 → 0.777 ms/layer`, **`79.7–80.6 GB/s`**
+    dual-Xeon DDR4), and reduces `T=1` decode `cpu_wait` to **`6.54 ms`** (`T=2` verify `cpu` `44.5 → 11.8–21.9 ms`).
+  - **Wave 7 MTP verify & draft acceleration (0 spills across `sm_75;80;86;89;90;120`)**:
+    - **Tiered `T > 1` Aged-LFU promotion fix + per-GPU budget**: enabled dynamic Aged-LFU promotions during `T < 32`
+      speculative verify (previously disabled when `tiered_experts && T > 1`), with a per-GPU budget (`2/GPU/step`
+      when `PIN_HOST=1`, `1/GPU/step` unpinned) and 4-step per-layer cooldown to prevent PCIe/DDR4 contention with
+      52-thread CPU MoE workers.
+    - **FP8-B32 safetensors MTP dense weights (`STRATA_NC_MTP_DENSE_FP8=1` default on GGUF)**: quantizes BF16 MTP dense
+      weights on GPU 0 to `FP8_B32` (halving ~530 MiB to `+265 MiB` free VRAM + 2× faster MTP dense GEMV; target verify
+      stays exact).
+    - **Full-vocab 262K MXFP4-B32 draft head (`STRATA_NC_DRAFT_HEAD_Q4=1`, `STRATA_NC_MTP_SHORTLIST_K=0` default)**:
+      dequants GGUF `Q6_K` `output.weight` in 16K-row strips to `MXFP4-B32` (`748.0 MiB` on GPU 0) for lossless full-vocab
+      Tekken v15 drafting (Tekken v15 distributes ASCII/code tokens evenly across 0..229K, so full 262K preserves exact
+      acceptance while cutting `d=1` draft `6.85 → 4.42 ms/st` and `d=2` draft `13.54 → 9.19 ms/st`).
+    - **Rebalanced `1M` MTP split (`2,3,1,0` / `13,15,11,13`)**: moves 2 late skewed blocks off GPU 0 onto RTX 5060 GPU 2,
+      raising GPU 0 slots (`48 → 66` w/ `Q4=0`, `51` w/ `Q4=1`) and MTP slots (`38 → 52` / `41`) while balancing GDP layers
+      across `448 GB/s` 5060s and `360 GB/s` 3060s.
   - **Text-only checkpoint + native external MTP head**: vision weights are absent in this GGUF (`--vision 0`). The text MTP
     head is extracted from `mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp@c01ffa8780a21de45346f751bc9891bbb5cd7842`
     (Mistral's original draft head) with `tools/nc/convert_mlx_mtp.py`: only 40 MTP source tensors are range-fetched, dense
@@ -388,8 +409,8 @@ Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
 (`3→0`) and placing the `1.13 GiB` `Q6_K` LM head on the `448 GB/s` RTX 5060 GPU 1 for `-0.72 ms/tok` (`3.63 → 2.91 ms`),
 `--kv-fp8 1`, `--chunk 4096`, `--promote 4`, `--borrow 1`, `--eprof 1`, `--vision 0 --mtp 0`, suffix lookup enabled,
 and **`STRATA_NC_PIN_HOST=1`** for zero-copy pinned promo DMA; set `STRATA_NC_PIN_HOST=0` for faster `~27–30s` CLI
-starts). Optional MTP profile: `nemochonk-ternary-flash-422b-1m-mtp.json` (same model/env, **`--mtp 1 --mtp-dir
-/mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1`**, topology **`2,3,1,0`** / split **`10,16,11,15`** so the 12 GB RTX 3060
+starts). Optional MTP profile: `nemochonk-ternary-flash-422b-1m-mtp.json` (same model/env + **`STRATA_NC_DRAFT_HEAD_Q4=1`**, **`--mtp 1 --mtp-dir
+/mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1`**, topology **`2,3,1,0`** / rebalanced split **`13,15,11,13`** so the 12 GB RTX 3060
 is last, host experts **`120.57 GiB`**); the default config stays MTP off for faster startup and lower RAM. Measured
 post-optimization validation on the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, all three shards
 SHA-256 verified):
@@ -427,12 +448,21 @@ SHA-256 verified):
       `2,3,1,0` / `10,16,11,15`): load `171.92s` (`PIN_HOST=0` `62.81s`), **`3,586/18,944` (18.9%)** VRAM experts
       (includes 62 MTP slots on GPU 0), host `120.57 GiB`, `pp 56.30 / 116.78 tok/s`, `tg 19.40 / 19.55 tok/s`, VRAM hit
       `53.9% / 52.4%`, promos `0 / 6`, speculation `7/9` (`77.8%`, `1.78 tok/step`).
-    - `1M` MTP (`--ctx 1048576 --spec auto --lookup-max-t 16 --spec-max 15 --reasoning max --temp 0 --gen 16`,
-      `PIN_HOST=1`, `2,3,1,0` / `10,16,11,15`, prompt `"Say hello in one sentence."`): loads in `115.7–174.7s`
-      (`PIN_HOST=1`, warm/cold shards), **`2,352/18,944` (12.4%)** VRAM experts (`36` MTP slots on GPU 0; GPU 0
-      `9 U9 + 36 T3`, `borrow=2.26 GiB / 33 tail`), host `120.57 GiB`, coherent `[THINK]` generation, VRAM hit `52.4%`
-      (`2901/5540`), `7/7` (`100%`, `2.00 tok/step`) accepted, `draft=9.13 ms`, `verify=84.08 ms`, `pp 15.41 tok/s`,
-      **`tg 19.86 tok/s`**.
+    - `1M` MTP (**Wave 7 validated**, `nemochonk-ternary-flash-422b-1m-mtp.json`, `2,3,1,0` / `13,15,11,13`, `PIN_HOST=1`,
+      `STRATA_NC_DRAFT_HEAD_Q4=1`, `--spec auto --lookup-max-t 16 --spec-max 15`, `120.57 GiB` host, `2,276/18,944` CLI /
+      `2,221/18,944` 8-slot HTTP VRAM experts, 0 register spills across all 6 SMs `75;80;86;89;90;120`, `nc_unit_test` PASS
+      on both `sm_86` and `sm_120`):
+      - **CLI `1M` greedy code (`--gen 128`, Python LRU)**: `d=1` (`Q4=0`): **`29.02 tok/s`** (`+37.4%` vs `21.12` baseline;
+        `draft=5.99 ms`, `verify=57.98 ms` vs `79.59`, `92.4%` accept = `1.92 tok/step`, `pp 16.83` vs `9.16`); `d=2` (`Q4=1`):
+        **`30.97 tok/s`** (`+46.3%` vs `21.17` baseline; `draft=9.19 ms`, `verify=72.58 ms` vs `102.03`, `79.6%` accept = `2.59 tok/step`).
+      - **CLI `1M` production stochastic reasoning (`--temp 1.0 --min-p 0.005 --reasoning max --gen 128`)**: `d=1` (`Q4=1`):
+        **`28.43 tok/s`** (`+43.2%` vs prior `19.86 tok/s`; `draft=4.42 ms`, `verify=61.30 ms`, `82.4%` accept = `1.92 tok/step`;
+        beats `d=2` stochastic `21.00 tok/s` by **+35.4%**, so production config keeps `--mtp-depth 1`).
+      - **Live HTTP+SSE (`serve/server.py`, `slots=8`, `kv_pool=1048576`, `swap=0`, `7.60s` clean `SIGTERM`)**:
+        - Cold greedy code (`256` tok, `temp=0`, `reasoning=none`): **`29.92 tok/s`** (`hit=52.0%`, `spec=92.5%`, `1.95 tok/step`)
+        - Warm greedy code (`256` tok, `temp=0`, `reasoning=none`): **`31.38 tok/s`** (`hit=63.4%`, `spec=89.4%`, `1.97 tok/step`)
+        - Production stochastic reasoning (`256` tok, `temp=1.0`, `min_p=0.005`, `reasoning=max`): **`25.47 tok/s`** (`25.94 tok/s` client, `spec=70.6%`)
+        - Verbatim suffix repeat (`31` tok, `temp=0`, `finish=stop`): **`30.67 tok/s`** server / **`34.34 tok/s`** client (`100.0%` accept).
 - **Production benchmark (`--ctx 8192 --bench --pp 128,512 --tg 16`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`)**:
 
 | Config / Mode | VRAM slots | `pp 128` | `pp 512` | `tg 16` (`pp 128` / `pp 512`) | VRAM Hit% (`pp 128` / `pp 512`) | Promos |
