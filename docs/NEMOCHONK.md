@@ -353,6 +353,27 @@ Implemented format features:
     (`cudaMalloc(2260 MiB) failed on GPU 1`). MTP adds **`+5.58 GiB`** host experts (`120.57 GiB` total), and its per-slot
     footprint trades some target T3 slots on the MTP GPU (`16 U9 + 62 T3 + 62 MTP` at 8K `spec_T=16` vs `16 U9 + 74 T3` with
     MTP host-resident only).
+  - **Standalone GGUF MTP variants (`BF16` / `Q8_0` / `Q4_K`)**: `tools/nc/convert_mtp_gguf.py` converts the safetensors
+    MTP head into standalone GGUF files (`general.type=mtp`, non-expert tensor names preserved, routed experts stacked as
+    `mtp_layers.0.ffn_up_exps.weight` `ne=(1536,7168,512)` and `mtp_layers.0.ffn_down_exps.weight` `ne=(7168,1536,512)`;
+    Q8_0/Q4_K quantized with `ggml_quantize_chunk`). `--mtp-dir` auto-detects a `.gguf` file/directory and preserves
+    safetensors directory loading; BF16 routed experts have native CPU AVX2 and GPU batched/grouped kernels
+    (`ExpertFmt::BF16`), while Q8_0/Q4_K use the K-quant expert paths. All three share the last GPU's tiered T3 borrow arena
+    with their format-specific per-slot stride (`BF16 44,040,192 B`, `Q8_0 23,396,352 B`, `Q4_K 12,386,304 B`, plus target T3
+    layers). Artifacts: `T-NemoChonk-Flash-422B-MTP-{BF16,Q8_0,Q4_K}.gguf` in HF repo `gopi87/T-NemoChonk-Flash-422B-MTP`
+    (sizes `23.08 / 12.26 / 6.49 GB`; SHA-256 in `SHA256SUMS`).
+  - **GGUF MTP validation (`--ctx 8192 --chunk 4096 --promote 4 --borrow 1 --kv-fp8 1 --dense-fp8 0 --head-fp8 0
+    --vision 0 --reasoning none --temp 0 --mtp 1 --mtp-depth 1 --spec mtp --gen 32`, `2,3,1,0` / `10,16,11,15`,
+    `PIN_HOST=0`)**: all three variants accepted `15/16` (`93.8%`, `1.94 tok/step`) with coherent identical greedy output
+    `"Here's a short Python function that adds two numbers: ..."`:
+    - `BF16`: GPU 0 `17 U9 + 44 T3` (`2.27 GiB / 23 tail`), `3,490/18,944` (18.4%), host `135.99 GiB`,
+      `draft=20.85 ms`, `verify=77.17 ms`, `pp 19.27`, `tg 17.15 tok/s`.
+    - `Q8_0`: GPU 0 `17 U9 + 58 T3` (`2.23 GiB / 28 tail`), `3,644/18,944` (19.2%), host `126.14 GiB`,
+      `draft=8.93 ms`, `verify=77.11 ms`, `pp 16.64`, `tg 21.34 tok/s`.
+    - `Q4_K`: GPU 0 `18 U9 + 67 T3` (`2.21 GiB / 32 tail`), `3,753/18,944` (19.8%), host `120.89 GiB`,
+      `draft=8.91 ms`, `verify=78.94 ms`, `pp 14.04`, `tg 21.12 tok/s`.
+    - Post-fix plain `--spec none` checks were also coherent for all three variants (Q4_K/Q8_0 had exposed the
+      `gl.d_act_q8` head re-quantize bug fixed in `ac0e87a2b`).
 
 Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
 `/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware GPU order

@@ -365,7 +365,12 @@ with **`STRATA_NC_PIN_HOST=1`** (RAM-pinned direct promo DMA) **`19.34–20.27 t
 `1.78 tok/step`) accepted, `3,586/18,944` (18.9%) VRAM expert slots including 62 MTP slots on GPU 0, and **0-byte diff** vs
 MTP-off greedy output after an `823`-token borrowing prefill (`--spec mtp` accepted `8/9`, `1.89 tok/step`); 1M MTP
 `PIN_HOST=1`: `2,352/18,944` (12.4%) VRAM slots (36 MTP slots on GPU 0), `120.57 GiB` host, coherent `[THINK]` generation at
-**`19.86 tok/s`** (`7/7` accepted, `52.4%` hit, `115.7–174.7s` load warm/cold). The checkpoint
+**`19.86 tok/s`** (`7/7` accepted, `52.4%` hit, `115.7–174.7s` load warm/cold). **Standalone GGUF MTP variants**
+(`BF16` 23.08 GB, `Q8_0` 12.26 GB, `Q4_K` 6.49 GB) are also supported via `--mtp-dir <file.gguf>` and generated with
+[`tools/nc/convert_mtp_gguf.py`](tools/nc/convert_mtp_gguf.py) (stacked expert stacks `mtp_layers.0.ffn_up_exps.weight` /
+`ffn_down_exps.weight`); on the same 4-GPU rig all three validated with `15/16` accepted (`93.8%`, `1.94 tok/step`) and
+coherent identical 32-token output, and Q4_K/Q8_0 plain `--spec none` decode is coherent after the `gl.d_act_q8` head
+re-quantize fix (`ac0e87a2b`). Benchmarks & optimization by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). The checkpoint
 is by **TernaryNet**, derived from **Mistral AI**'s `NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem
 Open-Weight License; benchmarks & optimization in this repo are by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
 [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See
