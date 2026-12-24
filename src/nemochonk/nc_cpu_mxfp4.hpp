@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    BF16  = 5, // Raw BF16 expert weights (MTP GGUF BF16 variant)
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -160,6 +161,7 @@ private:
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
+    bool has_bf16_groups_ = false;
     bool use_mxfp4_q8_ = false;
     bool cur_blk128_q8_ = false;
     bool cur_total_bias_q8_ = false;

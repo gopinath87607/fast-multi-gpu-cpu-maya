@@ -92,6 +92,18 @@ static inline float bf16_round_f32(float x) noexcept {
     return x;
 }
 
+static inline float bf16_dot_row_f32(const uint8_t* row, const float* x, int K) noexcept {
+    const uint16_t* w = reinterpret_cast<const uint16_t*>(row);
+    float acc = 0.0f;
+    for (int i = 0; i < K; ++i) {
+        uint32_t u = static_cast<uint32_t>(w[i]) << 16;
+        float wf;
+        std::memcpy(&wf, &u, sizeof(float));
+        acc = std::fma(wf, x[i], acc);
+    }
+    return acc;
+}
+
 static inline float clamped_relu2_scalar(float x, float clamp_scale) noexcept {
     if (x <= 0.0f) return 0.0f;
     float c = clamp_scale * std::tanh(x / clamp_scale);
@@ -1210,7 +1222,18 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::BF16) {
+                const size_t row_bytes = static_cast<size_t>(H) * 2u;
+                for (int m = 0; m < cnt; ++m) {
+                    const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                    for (int r = r0; r < r1; ++r) {
+                        dst[r] = clamped_relu2_scalar(
+                            bf16_dot_row_f32(grp.w1_packed + static_cast<size_t>(r) * row_bytes, x, H),
+                            cur_clamp_);
+                    }
+                }
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (use_mxfp4_q8_) {
                     const size_t kq_per_H = static_cast<size_t>(H >> 5);
                     if (cnt == 1) {
@@ -1642,7 +1665,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::BF16) {
+                const size_t row_bytes = static_cast<size_t>(I) * 2u;
+                for (int m = 0; m < cnt; ++m) {
+                    const float* x = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                    float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H;
+                    const float wt = grp.weight[m];
+                    for (int r = r0; r < r1; ++r) {
+                        dst[r] += bf16_dot_row_f32(grp.w2_packed + static_cast<size_t>(r) * row_bytes, x, I) * wt;
+                    }
+                }
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (use_mxfp4_q8_) {
                     const size_t kq_per_I = static_cast<size_t>(I >> 5);
                     if (cnt == 1) {
@@ -1806,6 +1839,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     bool dec_uniform_had = true;
     has_sk_groups_ = false;
     has_kq_groups_ = false;
+    has_bf16_groups_ = false;
     grp_tok_owner_.clear();
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
@@ -1826,6 +1860,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
             all_decoded = false;
             all_kq = false;
             if (groups[g].fmt == ExpertFmt::MXFP4) any_mxfp4 = true;
+            else if (groups[g].fmt == ExpertFmt::BF16) has_bf16_groups_ = true;
             else has_sk_groups_ = true;
         }
     }
@@ -1931,8 +1966,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const int active = need_ht ? num_threads_ : prefill_threads_;
     const int n_ht = num_threads_ - prefill_threads_;
     cur_active_ = std::max(1, active);
-    cur_direct_t1_ = (!has_kq_groups_ && !has_sk_groups_ && n_tokens == 1 && total_toks == n_groups &&
-                      (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
+    cur_direct_t1_ = (!has_kq_groups_ && !has_sk_groups_ && !has_bf16_groups_ && n_tokens == 1 &&
+                      total_toks == n_groups && (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
     cur_direct_t1_decoded_ = (cur_all_decoded_ && n_tokens == 1 && total_toks == n_groups &&
                               (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
     const bool direct_out = cur_direct_t1_ || cur_direct_t1_decoded_ || cur_all_kq_;

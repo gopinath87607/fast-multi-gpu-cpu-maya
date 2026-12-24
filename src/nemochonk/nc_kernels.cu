@@ -6654,4 +6654,155 @@ void nc_hadamard_transform_f32_inplace(float* x, int M, int K, int block_size,
         x, x, M, K, block_size, d_signs);
 }
 
+
+// ---- Native BF16 routed experts (standalone MTP GGUF BF16 variant) ----
+__global__ void __launch_bounds__(128, 4) k_bf16_moe_w1_batched(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const uint8_t* const* __restrict__ w1_ptrs,
+    const int32_t* __restrict__ tok_idx,
+    __nv_bfloat16* __restrict__ inter_out,
+    int n_tasks, int L, int I, float clamp_scale) {
+    const int task = blockIdx.y;
+    if (task >= n_tasks) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= I) return;
+    const int tok = tok_idx[task];
+    const __nv_bfloat16* wr = reinterpret_cast<const __nv_bfloat16*>(w1_ptrs[task]) + (size_t)row * L;
+    const __nv_bfloat16* xr = latent_in + (size_t)tok * L;
+    float acc = 0.0f;
+    for (int k = lane; k < L; k += 32) {
+        acc = fmaf(nc_bf16_to_f32_dev(wr[k]), nc_bf16_to_f32_dev(xr[k]), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        inter_out[(size_t)task * I + row] =
+            nc_f32_to_bf16_dev(d_clamped_relu2(acc, clamp_scale, 1.0f / clamp_scale));
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_bf16_moe_w2_batched(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const uint8_t* const* __restrict__ w2_ptrs,
+    const int32_t* __restrict__ tok_idx,
+    const float* __restrict__ weights,
+    float* __restrict__ latent_accum,
+    int n_tasks, int L, int I) {
+    const int task = blockIdx.y;
+    if (task >= n_tasks) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= L) return;
+    const __nv_bfloat16* wr = reinterpret_cast<const __nv_bfloat16*>(w2_ptrs[task]) + (size_t)row * I;
+    const __nv_bfloat16* xr = inter_in + (size_t)task * I;
+    float acc = 0.0f;
+    for (int k = lane; k < I; k += 32) {
+        acc = fmaf(nc_bf16_to_f32_dev(wr[k]), nc_bf16_to_f32_dev(xr[k]), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        const int tok = tok_idx[task];
+        atomicAdd(&latent_accum[(size_t)tok * L + row], acc * weights[task]);
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_bf16_moe_w1_grouped(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    __nv_bfloat16* __restrict__ inter_out,
+    int n_groups, int L, int I, float clamp_scale) {
+    const int g = blockIdx.y;
+    if (g >= n_groups) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= I) return;
+    const GpuExpertGroup grp = groups[g];
+    const __nv_bfloat16* wr = reinterpret_cast<const __nv_bfloat16*>(grp.w1_packed) + (size_t)row * L;
+    const int cnt = grp.count;
+    for (int m = 0; m < cnt; ++m) {
+        const int tok = group_tok_ids[grp.tok_offset + m];
+        const __nv_bfloat16* xr = latent_in + (size_t)tok * L;
+        float acc = 0.0f;
+        for (int k = lane; k < L; k += 32) {
+            acc = fmaf(nc_bf16_to_f32_dev(wr[k]), nc_bf16_to_f32_dev(xr[k]), acc);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            inter_out[(size_t)(grp.tok_offset + m) * I + row] =
+                nc_f32_to_bf16_dev(d_clamped_relu2(acc, clamp_scale, 1.0f / clamp_scale));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_bf16_moe_w2_grouped(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    float* __restrict__ latent_accum,
+    int n_groups, int L, int I) {
+    const int g = blockIdx.y;
+    if (g >= n_groups) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= L) return;
+    const GpuExpertGroup grp = groups[g];
+    const __nv_bfloat16* wr = reinterpret_cast<const __nv_bfloat16*>(grp.w2_packed) + (size_t)row * I;
+    const int cnt = grp.count;
+    for (int m = 0; m < cnt; ++m) {
+        const __nv_bfloat16* xr = inter_in + (size_t)(grp.tok_offset + m) * I;
+        float acc = 0.0f;
+        for (int k = lane; k < I; k += 32) {
+            acc = fmaf(nc_bf16_to_f32_dev(wr[k]), nc_bf16_to_f32_dev(xr[k]), acc);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) {
+            const int tok = group_tok_ids[grp.tok_offset + m];
+            atomicAdd(&latent_accum[(size_t)tok * L + row], acc * group_weights[grp.tok_offset + m]);
+        }
+    }
+}
+
+void nc_bf16_experts_gpu_batched(
+    const __nv_bfloat16* latent_in,
+    const uint8_t* const* d_w1_ptrs,
+    const uint8_t* const* d_w2_ptrs,
+    const int32_t* d_tok_idx,
+    const float* d_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream) {
+    if (n_tasks <= 0) return;
+    dim3 g1((inter_dim + 3) / 4, n_tasks);
+    k_bf16_moe_w1_batched<<<g1, 128, 0, stream>>>(
+        latent_in, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, clamp_scale);
+    dim3 g2((latent_dim + 3) / 4, n_tasks);
+    k_bf16_moe_w2_batched<<<g2, 128, 0, stream>>>(
+        inter_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim);
+}
+
+void nc_bf16_experts_gpu_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream) {
+    if (n_groups <= 0 || total_tasks <= 0) return;
+    dim3 g1((inter_dim + 3) / 4, n_groups);
+    k_bf16_moe_w1_grouped<<<g1, 128, 0, stream>>>(
+        latent_in, d_groups, d_group_tok_ids, inter_scratch, n_groups, latent_dim, inter_dim, clamp_scale);
+    dim3 g2((latent_dim + 3) / 4, n_groups);
+    k_bf16_moe_w2_grouped<<<g2, 128, 0, stream>>>(
+        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, n_groups, latent_dim, inter_dim);
+}
+
 }  // namespace strata::nemochonk
