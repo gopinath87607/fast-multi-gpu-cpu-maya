@@ -7386,6 +7386,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         const int max_t3_layer = is_tiered_gpu ? std::max(0, cfg_.num_experts - max_u9_layer) : 0;
+        // External MTP head uses standard MXFP4 experts: share the tiered T3 slot-major borrow arena
+        // as one extra per-slot layer, extending the stride and workspace borrow math by its bytes.
+        const bool gpu_has_mtp_layer = is_tiered_gpu && impl_->mtp.loaded && impl_->mtp.gpu_slot == gi &&
+                                       impl_->mtp.moe.eb.total() > 0;
+        const size_t mtp_eb_bytes = gpu_has_mtp_layer ? impl_->mtp.moe.eb.total() : 0u;
+        const size_t sum_t3_ext = sum_t3 + mtp_eb_bytes;
 
         size_t deq_need = 0;
         const size_t max_q = std::max(g.max_fp8_elems, g.max_deq_elems);
@@ -7428,10 +7434,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             ? std::min(free_b - reserve_b - g.prefill_layout.total_bytes, cap_b) : 0;
         int cand_tail_k = 0;
         if (is_tiered_gpu) {
-            const size_t full_need = (size_t)max_u9_layer * sum_u9 + (size_t)max_t3_layer * sum_t3;
-            const int t3_max_borrow = (sum_t3 > 0) ? std::min(max_t3_layer, (int)(avail_after_perm / sum_t3)) : 0;
-            cand_tail_k = (opts.borrow && Tmax > g.perm_T && sum_t3 > 0 && avail_no_borrow < full_need)
-                ? compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_t3, t3_max_borrow) : 0;
+            const size_t full_need = (size_t)max_u9_layer * sum_u9 + (size_t)max_t3_layer * sum_t3_ext;
+            const int t3_max_borrow = (sum_t3_ext > 0) ? std::min(max_t3_layer, (int)(avail_after_perm / sum_t3_ext)) : 0;
+            cand_tail_k = (opts.borrow && Tmax > g.perm_T && sum_t3_ext > 0 && avail_no_borrow < full_need)
+                ? compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_t3_ext, t3_max_borrow) : 0;
         } else {
             int slots_if_borrow = (sum_eb > 0) ? std::min(cfg_.num_experts, (int)(avail_after_perm / sum_eb)) : 0;
             int slots_no_borrow = (sum_eb > 0) ? std::min(cfg_.num_experts, (int)(avail_no_borrow / sum_eb))  : 0;
@@ -7482,17 +7488,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }();
             size_t min_t3_bytes = 0;
             if (cand_tail_k > 0) {
-                const size_t need_tail = (g.prefill_layout.total_bytes + 256u + sum_t3 - 1u) / sum_t3;
-                const size_t keep_min = (avail_b >= (need_tail + 2u) * sum_t3) ? 2u : 1u;
-                min_t3_bytes = (need_tail + keep_min) * sum_t3;
+                const size_t need_tail = (g.prefill_layout.total_bytes + 256u + sum_t3_ext - 1u) / sum_t3_ext;
+                const size_t keep_min = (avail_b >= (need_tail + 2u) * sum_t3_ext) ? 2u : 1u;
+                min_t3_bytes = (need_tail + keep_min) * sum_t3_ext;
             }
             const size_t max_u9_bytes = (avail_b > min_t3_bytes) ? (avail_b - min_t3_bytes) : 0u;
             const size_t target_u9_bytes = std::min(max_u9_bytes, (size_t)((double)avail_b * u9_frac));
             u9_per_layer = std::min(max_u9_layer, (int)(target_u9_bytes / sum_u9));
             const size_t rem_t3 = (avail_b > (size_t)u9_per_layer * sum_u9)
                 ? (avail_b - (size_t)u9_per_layer * sum_u9) : 0u;
-            t3_per_layer = std::min(max_t3_layer, (int)(rem_t3 / sum_t3));
-            const size_t leftover = rem_t3 - (size_t)t3_per_layer * sum_t3;
+            t3_per_layer = std::min(max_t3_layer, (int)(rem_t3 / sum_t3_ext));
+            const size_t leftover = rem_t3 - (size_t)t3_per_layer * sum_t3_ext;
             if (leftover >= sum_u9 && u9_per_layer < max_u9_layer) {
                 u9_per_layer = std::min(max_u9_layer, u9_per_layer + (int)(leftover / sum_u9));
             }
@@ -7501,21 +7507,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(g.d_u9_arena = g.dev_alloc<uint8_t>((size_t)u9_per_layer * sum_u9, err))) return false;
             }
             if (cand_tail_k > 0 && t3_per_layer >= 2) {
-                int real_tail_k = compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_t3, t3_per_layer);
+                int real_tail_k = compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_t3_ext, t3_per_layer);
                 if (real_tail_k > 0) {
                     g.borrow_active = true;
                     g.borrow_is_tiered_t3 = true;
                     g.borrow_tail_k = real_tail_k;
                     g.keep_slots = t3_per_layer - real_tail_k;
-                    g.expert_slot_stride = sum_t3;
-                    g.borrow_bytes = (size_t)real_tail_k * sum_t3;
-                    if (!(g.d_expert_arena = g.dev_alloc<uint8_t>((size_t)t3_per_layer * sum_t3, err))) return false;
+                    g.expert_slot_stride = sum_t3_ext;
+                    g.borrow_bytes = (size_t)real_tail_k * sum_t3_ext;
+                    if (!(g.d_expert_arena = g.dev_alloc<uint8_t>((size_t)t3_per_layer * sum_t3_ext, err))) return false;
                     placement_.borrow_tail_slots[(size_t)gi] = real_tail_k;
                     placement_.borrow_gib[(size_t)gi] = (double)g.borrow_bytes / (1024.0 * 1024.0 * 1024.0);
                 }
             }
             if (!g.borrow_active && t3_per_layer > 0) {
-                if (!(g.d_expert_arena = g.dev_alloc<uint8_t>((size_t)t3_per_layer * sum_t3, err))) return false;
+                if (!(g.d_expert_arena = g.dev_alloc<uint8_t>((size_t)t3_per_layer * sum_t3_ext, err))) return false;
             }
         } else {
             if (!gpu_moes.empty() && sum_eb > 0) {
@@ -7550,14 +7556,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             size_t pre_u9_stride = 0;
             int keep_arg = g.borrow_active ? g.keep_slots : INT_MAX;
             int req_slots = slots_per_layer;
-            if (is_tiered_gpu) {
+            const bool mtp_non_tiered = (mp == &impl_->mtp.moe);
+            const bool tiered_mp = is_tiered_gpu && !mtp_non_tiered;
+            if (tiered_mp) {
                 req_slots = t3_per_layer;
                 pre_pool = (g.d_expert_arena && t3_per_layer > 0) ? (g.d_expert_arena + layer_t3_off) : nullptr;
-                pre_stride = (pre_pool != nullptr) ? sum_t3 : 0;
+                pre_stride = (pre_pool != nullptr) ? sum_t3_ext : 0;
                 pre_u9_pool = (g.d_u9_arena && u9_per_layer > 0) ? (g.d_u9_arena + layer_u9_off) : nullptr;
                 pre_u9_stride = (pre_u9_pool != nullptr) ? sum_u9 : 0;
                 layer_u9_off += mp->eb_u9.total();
                 layer_t3_off += mp->eb_t3.total();
+            } else if (mtp_non_tiered && is_tiered_gpu) {
+                // External MTP MXFP4 experts share the tiered T3 slot-major borrow arena as an
+                // extra per-slot layer. Lending the arena tail therefore lends both T3 and MTP
+                // slots for prefill workspace; borrow_end_all restores them for decode.
+                req_slots = t3_per_layer;
+                pre_pool = (g.d_expert_arena && t3_per_layer > 0) ? (g.d_expert_arena + layer_t3_off) : nullptr;
+                pre_stride = (pre_pool != nullptr) ? sum_t3_ext : 0;
+                layer_t3_off += mp->eb.total();
             } else {
                 pre_pool = (g.borrow_active && slots_per_layer > 0) ? (g.d_expert_arena + layer_off) : nullptr;
                 pre_stride = g.borrow_active ? sum_eb : 0;
@@ -7566,9 +7582,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             bool ok = use_gguf_exp
                 ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, req_slots, opts.promote_thresh, err,
                                                       peer_arg, peer_sl_arg, keep_arg, pre_pool, pre_stride,
-                                                      is_tiered_gpu ? u9_per_layer : 0, pre_u9_pool, pre_u9_stride,
-                                                      is_tiered_gpu)
-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err,
+                                                      tiered_mp ? u9_per_layer : 0, pre_u9_pool, pre_u9_stride,
+                                                      tiered_mp)
+                : impl_->load_moe_experts_placed(g, *mp, cfg_, req_slots, opts.promote_thresh, err,
                                                  peer_arg, peer_sl_arg, keep_arg, pre_pool, pre_stride);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {

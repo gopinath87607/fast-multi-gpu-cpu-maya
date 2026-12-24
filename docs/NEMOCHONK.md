@@ -291,7 +291,8 @@ Implemented format features:
 - **Wide residual & GDP semantics**: raw `wres_*` logits/retention vectors (`wide_residual_prebaked=false`),
   safetensors-style head-before-updates GDP layout (`gdp_hh_outer=false`), and prebaked negative
   `ssm_a = -exp(A_log)` without a `.weight` suffix; tensor names `wres_shortcut_read`, `ffn_shortcut_norm`,
-  `ffn_routed_down/up`, `output_wres_read` are mapped automatically. Vision and MTP are absent in this file.
+  `ffn_routed_down/up`, `output_wres_read` are mapped automatically. Vision weights are absent in this file; the text MTP head is
+  supported as a separate `--mtp-dir` artifact (see below).
 - **Prism Hadamard folding & kernel fusion**: all 544 folded dense/expert weights (`W_f = W * diag(signs) * H_block`)
   receive the matching activation-side transform `H_block(signs .* x)`. Per-weight block sizes (`512`/`1024`) and
   the six explicit sign vectors (`1536..22528`) come from `prism.hadamard.*`.
@@ -334,8 +335,24 @@ Implemented format features:
     cores `0,28` and `14,42` for CUDA/OS), cacheline-padded barrier, and active-phase spin fix (eliminating mid-call
     futex sleeps). Cuts single-expert `T3_2_D` CPU latency **2.1×** (`303 → 126–147 µs`, `60–73 GB/s` multi-expert)
     and reduces decode `cpu_wait` to **`6.54 ms`**.
-  - **Text-only checkpoint**: vision and MTP weights are absent in this GGUF (`--vision 0 --mtp 0`); `--mtp-dir` is
-    wired if compatible Flash-422B (`H=5632`) MTP safetensors are provided separately.
+  - **Text-only checkpoint + native external MTP head**: vision weights are absent in this GGUF (`--vision 0`). The text MTP
+    head is extracted from `mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp@c01ffa8780a21de45346f751bc9891bbb5cd7842`
+    (Mistral's original draft head) with `tools/nc/convert_mlx_mtp.py`: only 40 MTP source tensors are range-fetched, dense
+    affine-8 group-64 weights are dequantized to BF16, and `switch_mlp` native MXFP4 is split into 512 per-expert raw tensors
+    (`mtp_layers.0.experts.{e}.w1/w2.weight[_scale]`), producing a standalone `6.52 GB` / `2,072`-tensor `--mtp-dir` directory
+    at `/mnt/nvme/T-NemoChonk-Flash-422B-MTP` (reproduce with `python3 tools/nc/convert_mlx_mtp.py
+    /mnt/nvme/T-NemoChonk-Flash-422B-MTP`, needing `requests` + `numpy`). Run with `--mtp 1 --mtp-dir
+    /mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1 --spec auto` (or `--spec mtp`); without it keep `--mtp 0`.
+  - **MTP experts share the tiered T3 lend/borrow arena**: on the last GPU, the MTP head's 512 MXFP4 experts are treated as one
+    extra per-slot layer in that GPU's tiered T3 slot-major arena (`stride = sum_t3 + 11,698,176 B`, `t3_per_layer` slots). They
+    receive the same `.nc_eprof` hot preload and `--promote 4` Aged-LFU promotion as MXFP4 experts, keep host copies for
+    overflow/restore, and their tail slots are lent alongside T3 tail slots for the prefill workspace (`compute_borrow_tail_k`
+    and pool sizing use the extended stride); `borrow_end_all` restores both T3 and MTP tail experts asynchronously afterward.
+    Because the MTP head runs on the last GPU and `1M` prefill needs the workspace there, use topology **`2,3,1,0` /
+    `10,16,11,15`** (12 GB RTX 3060 GPU 0 last): the old `2,3,0,1` order puts 8 GB RTX 5060 last and OOMs at `1M` MTP
+    (`cudaMalloc(2260 MiB) failed on GPU 1`). MTP adds **`+5.58 GiB`** host experts (`120.57 GiB` total), and its per-slot
+    footprint trades some target T3 slots on the MTP GPU (`16 U9 + 62 T3 + 62 MTP` at 8K `spec_T=16` vs `16 U9 + 74 T3` with
+    MTP host-resident only).
 
 Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
 `/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware GPU order
@@ -343,8 +360,11 @@ Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
 (`3→0`) and placing the `1.13 GiB` `Q6_K` LM head on the `448 GB/s` RTX 5060 GPU 1 for `-0.72 ms/tok` (`3.63 → 2.91 ms`),
 `--kv-fp8 1`, `--chunk 4096`, `--promote 4`, `--borrow 1`, `--eprof 1`, `--vision 0 --mtp 0`, suffix lookup enabled,
 and **`STRATA_NC_PIN_HOST=1`** for zero-copy pinned promo DMA; set `STRATA_NC_PIN_HOST=0` for faster `~27–30s` CLI
-starts). Measured post-optimization validation on the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM,
-all three shards SHA-256 verified):
+starts). Optional MTP profile: `nemochonk-ternary-flash-422b-1m-mtp.json` (same model/env, **`--mtp 1 --mtp-dir
+/mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1`**, topology **`2,3,1,0`** / split **`10,16,11,15`** so the 12 GB RTX 3060
+is last, host experts **`120.57 GiB`**); the default config stays MTP off for faster startup and lower RAM. Measured
+post-optimization validation on the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, all three shards
+SHA-256 verified):
 
 - **Load/footprint (`2,3,0,1` / `10,16,15,11`)**: loads in **`27–30 s`** (`PIN_HOST=0`) or **`54–68 s`** (`PIN_HOST=1`,
   direct pinned PCIe DMA); host expert arena **`114.99 GiB`** (`57.49 + 57.49 GiB` NUMA-interleaved), dense/head weights
@@ -370,6 +390,21 @@ all three shards SHA-256 verified):
   - Full `1M`-context production config (`nemochonk-ternary-flash-422b-1m.json`, `--ctx 1048576 --reasoning max
     --spec auto`): coherent `[THINK]` generation at **`16.75 tok/s`** (`PIN_HOST=0`, `2,626` slots, `27.19s` load) and
     **`19.59 tok/s`** (`PIN_HOST=1`, `2,602` slots, `54.41s` load, **+81.6%** over prior `10.79 tok/s`).
+  - **Native MTP + shared lend/borrow validation (`--mtp 1 --mtp-dir ... --mtp-depth 1`)**:
+    - Greedy losslessness: `823`-token prompt prefill (exercising tail lending/restore) + greedy `--temp 0` output
+      (`53` bytes / `18` tokens, EOS-terminated) produced **0-byte diff** vs MTP-off (`--spec none`) on the same
+      `2,3,1,0` / `10,16,11,15` topology; `--spec mtp` accepted `8/9` (`88.9%`, `1.89 tok/step`, `tg 21.28` vs `17.90`
+      plain) with `17 U9 + 66 T3 + 66 MTP` slots on GPU 0 and `borrow=2.26 GiB / 33 tail`.
+    - 8K bench (`--ctx 8192 --spec auto --lookup-max-t 16 --spec-max 15 --bench --pp 128,512 --tg 16`, `PIN_HOST=1`,
+      `2,3,1,0` / `10,16,11,15`): load `171.92s` (`PIN_HOST=0` `62.81s`), **`3,586/18,944` (18.9%)** VRAM experts
+      (includes 62 MTP slots on GPU 0), host `120.57 GiB`, `pp 56.30 / 116.78 tok/s`, `tg 19.40 / 19.55 tok/s`, VRAM hit
+      `53.9% / 52.4%`, promos `0 / 6`, speculation `7/9` (`77.8%`, `1.78 tok/step`).
+    - `1M` MTP (`--ctx 1048576 --spec auto --lookup-max-t 16 --spec-max 15 --reasoning max --temp 0 --gen 16`,
+      `PIN_HOST=1`, `2,3,1,0` / `10,16,11,15`, prompt `"Say hello in one sentence."`): loads in `115.7–174.7s`
+      (`PIN_HOST=1`, warm/cold shards), **`2,352/18,944` (12.4%)** VRAM experts (`36` MTP slots on GPU 0; GPU 0
+      `9 U9 + 36 T3`, `borrow=2.26 GiB / 33 tail`), host `120.57 GiB`, coherent `[THINK]` generation, VRAM hit `52.4%`
+      (`2901/5540`), `7/7` (`100%`, `2.00 tok/step`) accepted, `draft=9.13 ms`, `verify=84.08 ms`, `pp 15.41 tok/s`,
+      **`tg 19.86 tok/s`**.
 - **Production benchmark (`--ctx 8192 --bench --pp 128,512 --tg 16`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`)**:
 
 | Config / Mode | VRAM slots | `pp 128` | `pp 512` | `tg 16` (`pp 128` / `pp 512`) | VRAM Hit% (`pp 128` / `pp 512`) | Promos |

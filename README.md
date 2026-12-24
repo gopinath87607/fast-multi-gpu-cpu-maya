@@ -339,26 +339,39 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
 ### Run TernaryNet T-NemoChonk-Flash-422B-A24B-Preview-GGUF (`mistral-large5`, 105 GB)
 
 Native GGUF loading and VRAM-cached inference for [`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
-(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only — keep `--vision 0 --mtp 0`; `--mtp-dir` is
-wired if compatible Flash-422B MTP safetensors are provided separately): raw wide-residual logits/retention,
+(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only — keep `--vision 0`): raw wide-residual logits/retention,
 head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (fused GPU FWHT + Q8 kernels and
 AVX2 FWHT), coalesced 5-bit **`U27_5`** dense linears (`160 B/256w`, **-4.61 GiB VRAM / -37.5% dense BW**, `87–93%`
 peak GDDR BW), folded GDP/DSA input stacking + `graph_dsa_shared_t1` CUDA Graph, borrowable `d_had_scratch` +
 `borrow_deq` (`+1.50 GiB` VRAM freed), **two-pool size-classed VRAM expert cache** (separate `U9_2_D` + borrowable-tail
 `T3_2_D` pools, `.nc_eprof` hot preload, `--promote 4` class-aware Aged-LFU, `--borrow 1` T3-tail lending, 128 B-coalesced
 tiered GPU DP4A kernels at `84–89%` peak BW), and a **zero-shuffle de-interleaved 4-row AVX2 CPU path** (`NcCpuActDeint128`,
-1-to-1 52-thread pinning, `114.99 GiB` NUMA-interleaved host arena). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
+1-to-1 52-thread pinning, `114.99 GiB` NUMA-interleaved host arena). **Native external MTP head support**:
+[`tools/nc/convert_mlx_mtp.py`](tools/nc/convert_mlx_mtp.py) extracts Mistral's original Flash-422B draft head from
+`mlx-community/NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp@c01ffa8780a21de45346f751bc9891bbb5cd7842` into a standalone `6.52 GB`
+(2,072-tensor) `--mtp-dir` layout (`--mtp 1 --mtp-dir /mnt/nvme/T-NemoChonk-Flash-422B-MTP --mtp-depth 1`); its 512 MXFP4 experts
+**share the last GPU's tiered T3 slot-major lend/borrow arena** as one extra per-slot layer (`t3_per_layer` slots, host copies
+for overflow/restore, tail slots lent/restored with T3 tail, `+5.58 GiB` host arena = `120.57 GiB` total). `1M` MTP requires the
+12 GB RTX 3060 last (`2,3,1,0` / `10,16,11,15`, optional `nemochonk-ternary-flash-422b-1m-mtp.json`); `2,3,0,1` OOMs at `1M` MTP
+(`cudaMalloc(2260 MiB)` on 8 GB RTX 5060 GPU 1). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware **`2,3,0,1` / `10,16,15,11`** — 1 cross-NUMA hop, RTX 5060 hosting the
 `Q6_K` LM head): **`3,876/18,432` (21.0%)** VRAM slots at `--ctx 8192` plain (**`2,626/18,432` / 14.2%** at `1M` FP8 KV
 with suffix, **2.58×** prior `1,017`), **`125.9 tok/s`** `pp 512`, **`23.55 tok/s`** greedy chat decode (`90.9%` VRAM hit,
 `8.0×` over initial `2.95 tok/s` CPU-only), **`30.16 tok/s`** verbatim suffix copy (`89.0%` accept, `5.87 tok/step`), and
 with **`STRATA_NC_PIN_HOST=1`** (RAM-pinned direct promo DMA) **`19.34–20.27 tok/s`** cold/promo `--bench --tg 16`
-(**+52–60%** over unpinned) and **`19.59 tok/s`** at `1M` context (`57.3 ms` borrow restore, **-33%**). The checkpoint
+(**+52–60%** over unpinned) and **`19.59 tok/s`** at `1M` context (`57.3 ms` borrow restore, **-33%**). With native MTP depth 1
+(`--mtp 1 --mtp-dir /mnt/nvme/T-NemoChonk-Flash-422B-MTP --spec auto`, new topology `2,3,1,0` / `10,16,11,15`): 8K bench
+**`56.30 / 116.78 tok/s`** `pp 128/512`, **`19.40 / 19.55 tok/s`** `tg 16`, `53.9% / 52.4%` VRAM hit, `7/9` (`77.8%`,
+`1.78 tok/step`) accepted, `3,586/18,944` (18.9%) VRAM expert slots including 62 MTP slots on GPU 0, and **0-byte diff** vs
+MTP-off greedy output after an `823`-token borrowing prefill (`--spec mtp` accepted `8/9`, `1.89 tok/step`); 1M MTP
+`PIN_HOST=1`: `2,352/18,944` (12.4%) VRAM slots (36 MTP slots on GPU 0), `120.57 GiB` host, coherent `[THINK]` generation at
+**`19.86 tok/s`** (`7/7` accepted, `52.4%` hit, `115.7–174.7s` load warm/cold). The checkpoint
 is by **TernaryNet**, derived from **Mistral AI**'s `NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem
 Open-Weight License; benchmarks & optimization in this repo are by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
 [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See
 [docs/NEMOCHONK.md](docs/NEMOCHONK.md#ternarynet-t-nemochonk-flash-422b-a24b-preview-gguf-mistral-large5-105-gb) for
-details and `nemochonk-ternary-flash-422b-1m.json`:
+details, `nemochonk-ternary-flash-422b-1m.json` (default MTP off), and `nemochonk-ternary-flash-422b-1m-mtp.json` (optional
+native MTP depth 1):
 
 ```bash
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
