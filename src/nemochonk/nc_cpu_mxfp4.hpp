@@ -28,6 +28,17 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
+// 160-byte (32B-aligned) de-interleaved Q8_1 block for 128 activations with shared scale d and total sum s.
+// Stride-4 layout (T3_2_D): qs[k*32 + b] = q[4*b + k] for k in 0..3, b in 0..31.
+// Stride-2 layout (U9_2_D): qs[0..31]=q[2*b], qs[32..63]=q[2*b+1],
+//                           qs[64..95]=q[64+2*b], qs[96..127]=q[64+2*b+1].
+struct alignas(32) NcCpuActDeint128 {
+    int8_t qs[128];
+    float d;
+    float s;
+    float pad[6];
+};
+
 inline constexpr int NC_CPU_MAX_GROUP_TOKS = 16;
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..16) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
@@ -127,12 +138,15 @@ private:
     std::condition_variable idle_cv_;
     std::atomic<int> idle_sleepers_{0};
     void wake_idle();
-    int spin_us_ = 800;
+    int spin_us_ = 2000;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
-    std::atomic<int> done_count_{0};
+    struct alignas(64) WorkerSlot {
+        std::atomic<uint64_t> done_epoch{0};
+    };
+    std::vector<WorkerSlot> worker_done_;
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;
@@ -149,16 +163,23 @@ private:
     bool use_mxfp4_q8_ = false;
     bool cur_blk128_q8_ = false;
     bool cur_total_bias_q8_ = false;
+    bool cur_all_kq_ = false;
+    bool cur_all_decoded_ = false;
+    bool cur_direct_t1_decoded_ = false;
+    int  cur_phase2_chunk_ = 0;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
+    std::vector<NcCpuActDeint128> deint_t3_x_;
+    std::vector<NcCpuActDeint128> deint_u9_x_;
+    std::vector<NcCpuActDeint128> deint_inter_;
     std::vector<int> grp_inter_off_;
     std::vector<int> grp_tok_owner_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
     std::vector<uint8_t> tls_touched_;
-    std::atomic<int> phase_{0};
+    std::atomic<int> phase_{-1};
     std::atomic<int> next_work_{0};
     int cur_active_ = 1;
     bool cur_direct_t1_ = false;
@@ -222,6 +243,17 @@ void nc_t3_2d_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* co
                                       int cnt, int K, float* out_m, bool total_bias) noexcept;
 void nc_u9_2d_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                       int cnt, int K, float* out_m, bool total_bias) noexcept;
+void nc_quant_f32_to_deint128_s4_avx2_impl(const float* x, NcCpuActDeint128* out, int K) noexcept;
+void nc_quant_f32_to_deint128_s2_avx2_impl(const float* x, NcCpuActDeint128* out, int K) noexcept;
+void nc_t3_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                         const NcCpuActDeint128* act, int K, float out4[4]) noexcept;
+void nc_u9_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                         const NcCpuActDeint128* act, int K, float out4[4]) noexcept;
+void nc_t3_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,
+                                            int cnt, int K, float* out_m) noexcept;
+void nc_u9_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,
+                                            int cnt, int K, float* out_m) noexcept;
+void nc_hadamard_transform_f32_inplace_avx2_impl(float* x, int K, int block, const float* signs) noexcept;
 void nc_ternary_convert_rows_avx2_impl(NcQuantType raw_qt, const uint8_t* raw_rows, const float* row_scales,
                                        uint8_t* dst_rows, int nrows, int K) noexcept;
 void nc_clamped_relu2_vec_avx2_impl(float* y, int n, float clamp_scale) noexcept;

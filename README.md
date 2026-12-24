@@ -339,20 +339,23 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
 ### Run TernaryNet T-NemoChonk-Flash-422B-A24B-Preview-GGUF (`mistral-large5`, 105 GB)
 
 Native GGUF loading and VRAM-cached inference for [`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
-(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only — keep `--vision 0 --mtp 0`): raw wide-residual
-logits/retention, head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (activation-side
-FWHT), pre-decoded `U27_1` dense linears (`int8` codes + `fp16` scales, DP4A GEMV `M<=16` / dequant-GEMM `M>16`), and
-tiered `T3_2`/`U9_2` routed experts (465 + 47 per MoE layer) pre-decoded at load into `T3_2_D` (`144 B/512w`) and
-`U9_2_D` (`136 B/256w`) in a `114.99 GiB` NUMA-interleaved host arena with AVX2 decoded kernels (`blk128` Q8/total-bias,
-group cap `16`, deferred vectorized `clamped_relu2`) **plus tiered GPU VRAM expert cache** (`.nc_eprof` hot-slot
-preload, `--promote 4` Aged-LFU, `--borrow 1` prefill tail lending, `T=1` batched and `T>1` grouped DP4A GPU kernels
-with down-exps BF16 Hadamard `B=1024`). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
-`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `2,1,0,3` / `11,10,14,17`): **`1,901/18,432` (10.3%)** VRAM slots at `--ctx 8192`
-plain (**`1,017/18,432` / 5.5%** at `1M` FP8 KV with suffix), **`37.36–43.20` / `79.67 tok/s`** `pp 128/512`,
-**`14.54 tok/s`** greedy chat decode (`75.9%` VRAM hit, up from `2.95 tok/s` CPU-only), and **`18.88 tok/s`** verbatim
-suffix copy (`91.3%` accept, `4.00 tok/step`). The checkpoint is by **TernaryNet**, derived from **Mistral AI**'s
-`NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem Open-Weight License; benchmarks & optimization in this
-repo are by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
+(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only — keep `--vision 0 --mtp 0`; `--mtp-dir` is
+wired if compatible Flash-422B MTP safetensors are provided separately): raw wide-residual logits/retention,
+head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (fused GPU FWHT + Q8 kernels and
+AVX2 FWHT), coalesced 5-bit **`U27_5`** dense linears (`160 B/256w`, **-4.61 GiB VRAM / -37.5% dense BW**, `87–93%`
+peak GDDR BW), folded GDP/DSA input stacking + `graph_dsa_shared_t1` CUDA Graph, borrowable `d_had_scratch` +
+`borrow_deq` (`+1.50 GiB` VRAM freed), **two-pool size-classed VRAM expert cache** (separate `U9_2_D` + borrowable-tail
+`T3_2_D` pools, `.nc_eprof` hot preload, `--promote 4` class-aware Aged-LFU, `--borrow 1` T3-tail lending, 128 B-coalesced
+tiered GPU DP4A kernels at `84–89%` peak BW), and a **zero-shuffle de-interleaved 4-row AVX2 CPU path** (`NcCpuActDeint128`,
+1-to-1 52-thread pinning, `114.99 GiB` NUMA-interleaved host arena). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware **`2,3,0,1` / `10,16,15,11`** — 1 cross-NUMA hop, RTX 5060 hosting the
+`Q6_K` LM head): **`3,876/18,432` (21.0%)** VRAM slots at `--ctx 8192` plain (**`2,626/18,432` / 14.2%** at `1M` FP8 KV
+with suffix, **2.58×** prior `1,017`), **`125.9 tok/s`** `pp 512`, **`23.55 tok/s`** greedy chat decode (`90.9%` VRAM hit,
+`8.0×` over initial `2.95 tok/s` CPU-only), **`30.16 tok/s`** verbatim suffix copy (`89.0%` accept, `5.87 tok/step`), and
+with **`STRATA_NC_PIN_HOST=1`** (RAM-pinned direct promo DMA) **`19.34–20.27 tok/s`** cold/promo `--bench --tg 16`
+(**+52–60%** over unpinned) and **`19.59 tok/s`** at `1M` context (`57.3 ms` borrow restore, **-33%**). The checkpoint
+is by **TernaryNet**, derived from **Mistral AI**'s `NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem
+Open-Weight License; benchmarks & optimization in this repo are by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
 [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See
 [docs/NEMOCHONK.md](docs/NEMOCHONK.md#ternarynet-t-nemochonk-flash-422b-a24b-preview-gguf-mistral-large5-105-gb) for
 details and `nemochonk-ternary-flash-422b-1m.json`:

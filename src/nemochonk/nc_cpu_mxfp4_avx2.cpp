@@ -922,6 +922,481 @@ void nc_u9_2d_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* co
     }
 }
 
+// ============================================================================
+// Zero-Shuffle De-Interleaved AVX2 Kernels for T3_2_D (stride-4) & U9_2_D (stride-2)
+// Eliminates all Port-5 shuffle/unpack bottlenecks: 1 load + 3 shifts + 4 ANDs per 128w!
+// ============================================================================
+void nc_quant_f32_to_deint128_s4_avx2_impl(const float* x, NcCpuActDeint128* out, int K) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int ng = K >> 7;
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 vmax127 = _mm256_set1_ps(127.0f);
+    const __m256 vmin127 = _mm256_set1_ps(-127.0f);
+    const __m256i sh4 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+    for (int g = 0; g < ng; ++g) {
+        const float* xg = x + (g << 7);
+        __m256 mx0 = _mm256_setzero_ps(), mx1 = _mm256_setzero_ps();
+        for (int j = 0; j < 16; j += 2) {
+            mx0 = _mm256_max_ps(mx0, _mm256_and_ps(_mm256_loadu_ps(xg + (j << 3)), absmask));
+            mx1 = _mm256_max_ps(mx1, _mm256_and_ps(_mm256_loadu_ps(xg + ((j + 1) << 3)), absmask));
+        }
+        __m256 mx = _mm256_max_ps(mx0, mx1);
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+        m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0x4E));
+        m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0xB1));
+        const float amax = _mm_cvtss_f32(m128);
+        if (amax < 1e-30f) {
+            out[g].d = 0.0f;
+            out[g].s = 0.0f;
+            const __m256i z = _mm256_setzero_si256();
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 0),  z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 32), z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 64), z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 96), z);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const __m256 vid = _mm256_set1_ps(127.0f / amax);
+        __m256i q[4];
+        __m256i sum_v = _mm256_setzero_si256();
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* xb = xg + (j << 5);
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 0),  vid))));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 8),  vid))));
+            __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 16), vid))));
+            __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 24), vid))));
+            sum_v = _mm256_add_epi32(sum_v, _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
+            __m128i p01 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i p23 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            __m128i p45 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1));
+            __m128i p67 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1));
+            q[j] = _mm256_set_m128i(_mm_packs_epi16(p45, p67), _mm_packs_epi16(p01, p23));
+        }
+        const __m256i s0 = _mm256_shuffle_epi8(q[0], sh4);
+        const __m256i s1 = _mm256_shuffle_epi8(q[1], sh4);
+        const __m256i s2 = _mm256_shuffle_epi8(q[2], sh4);
+        const __m256i s3 = _mm256_shuffle_epi8(q[3], sh4);
+        const __m256i a0 = _mm256_permute2x128_si256(s0, s2, 0x20);
+        const __m256i a1 = _mm256_permute2x128_si256(s0, s2, 0x31);
+        const __m256i a2 = _mm256_permute2x128_si256(s1, s3, 0x20);
+        const __m256i a3 = _mm256_permute2x128_si256(s1, s3, 0x31);
+        const __m256i t0 = _mm256_unpacklo_epi32(a0, a1);
+        const __m256i t1 = _mm256_unpackhi_epi32(a0, a1);
+        const __m256i t2 = _mm256_unpacklo_epi32(a2, a3);
+        const __m256i t3 = _mm256_unpackhi_epi32(a2, a3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 0),  _mm256_unpacklo_epi64(t0, t2));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 32), _mm256_unpackhi_epi64(t0, t2));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 64), _mm256_unpacklo_epi64(t1, t3));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 96), _mm256_unpackhi_epi64(t1, t3));
+        out[g].d = d;
+        out[g].s = d * (float)hsum256_epi32_avx2(sum_v);
+    }
+#else
+    (void)x; (void)out; (void)K;
+#endif
+}
+
+void nc_quant_f32_to_deint128_s2_avx2_impl(const float* x, NcCpuActDeint128* out, int K) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int ng = K >> 7;
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 vmax127 = _mm256_set1_ps(127.0f);
+    const __m256 vmin127 = _mm256_set1_ps(-127.0f);
+    const __m256i sh2 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15));
+    for (int g = 0; g < ng; ++g) {
+        const float* xg = x + (g << 7);
+        __m256 mx0 = _mm256_setzero_ps(), mx1 = _mm256_setzero_ps();
+        for (int j = 0; j < 16; j += 2) {
+            mx0 = _mm256_max_ps(mx0, _mm256_and_ps(_mm256_loadu_ps(xg + (j << 3)), absmask));
+            mx1 = _mm256_max_ps(mx1, _mm256_and_ps(_mm256_loadu_ps(xg + ((j + 1) << 3)), absmask));
+        }
+        __m256 mx = _mm256_max_ps(mx0, mx1);
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+        m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0x4E));
+        m128 = _mm_max_ps(m128, _mm_shuffle_ps(m128, m128, 0xB1));
+        const float amax = _mm_cvtss_f32(m128);
+        if (amax < 1e-30f) {
+            out[g].d = 0.0f;
+            out[g].s = 0.0f;
+            const __m256i z = _mm256_setzero_si256();
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 0),  z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 32), z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 64), z);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out[g].qs + 96), z);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const __m256 vid = _mm256_set1_ps(127.0f / amax);
+        __m256i q[4];
+        __m256i sum_v = _mm256_setzero_si256();
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* xb = xg + (j << 5);
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 0),  vid))));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 8),  vid))));
+            __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 16), vid))));
+            __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(vmax127, _mm256_max_ps(vmin127, _mm256_mul_ps(_mm256_loadu_ps(xb + 24), vid))));
+            sum_v = _mm256_add_epi32(sum_v, _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
+            __m128i p01 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i p23 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            __m128i p45 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1));
+            __m128i p67 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1));
+            q[j] = _mm256_set_m128i(_mm_packs_epi16(p45, p67), _mm_packs_epi16(p01, p23));
+        }
+        auto deint2_pair = [&](__m256i qa, __m256i qb, int8_t* dst) {
+            const __m256i sa = _mm256_shuffle_epi8(qa, sh2);
+            const __m256i sb = _mm256_shuffle_epi8(qb, sh2);
+            const __m256i p0 = _mm256_permute2x128_si256(sa, sb, 0x20);
+            const __m256i p1 = _mm256_permute2x128_si256(sa, sb, 0x31);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 0),  _mm256_unpacklo_epi64(p0, p1));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + 32), _mm256_unpackhi_epi64(p0, p1));
+        };
+        deint2_pair(q[0], q[1], out[g].qs + 0);
+        deint2_pair(q[2], q[3], out[g].qs + 64);
+        out[g].d = d;
+        out[g].s = d * (float)hsum256_epi32_avx2(sum_v);
+    }
+#else
+    (void)x; (void)out; (void)K;
+#endif
+}
+
+void nc_t3_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                         const NcCpuActDeint128* act, int K, float out4[4]) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nb = K >> 9;
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const uint8_t* r0 = base;
+    const uint8_t* r1 = r0 + row_stride;
+    const uint8_t* r2 = r1 + row_stride;
+    const uint8_t* r3 = r2 + row_stride;
+    __m256 f0 = _mm256_setzero_ps(), f1 = _mm256_setzero_ps();
+    __m256 f2 = _mm256_setzero_ps(), f3 = _mm256_setzero_ps();
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const size_t off = (size_t)i * 144u;
+        if (i + 2 < nb) {
+            const size_t pf = off + 288u;
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r1 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r2 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r3 + pf), _MM_HINT_T0);
+        }
+        const uint8_t* p0 = r0 + off;
+        const uint8_t* p1 = r1 + off;
+        const uint8_t* p2 = r2 + off;
+        const uint8_t* p3 = r3 + off;
+        float sc0[4], sc1[4], sc2[4], sc3[4];
+        std::memcpy(sc0, p0, 16);
+        std::memcpy(sc1, p1, 16);
+        std::memcpy(sc2, p2, 16);
+        std::memcpy(sc3, p3, 16);
+        for (int s = 0; s < 4; ++s) {
+            const NcCpuActDeint128& ab = act[i * 4 + s];
+            const __m256i ax0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 0));
+            const __m256i ax1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 32));
+            const __m256i ax2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 64));
+            const __m256i ax3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 96));
+            const float ad = ab.d;
+            const float as = ab.s;
+            const size_t coff = 16u + (size_t)s * 32u;
+            auto do_row = [&](const uint8_t* pr, float ds, __m256& fsum, float& bias) {
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr + coff));
+                __m256i p16 = _mm256_maddubs_epi16(_mm256_and_si256(raw, m03), ax0);
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw, 2), m03), ax1));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw, 4), m03), ax2));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw, 6), m03), ax3));
+                const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                fsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds * ad), fsum);
+                bias += ds * as;
+            };
+            do_row(p0, sc0[s], f0, b0);
+            do_row(p1, sc1[s], f1, b1);
+            do_row(p2, sc2[s], f2, b2);
+            do_row(p3, sc3[s], f3, b3);
+        }
+    }
+    out4[0] = hsum256_ps_avx2(f0) - b0;
+    out4[1] = hsum256_ps_avx2(f1) - b1;
+    out4[2] = hsum256_ps_avx2(f2) - b2;
+    out4[3] = hsum256_ps_avx2(f3) - b3;
+#else
+    (void)base; (void)row_stride; (void)act; (void)K;
+    out4[0] = out4[1] = out4[2] = out4[3] = 0.0f;
+#endif
+}
+
+void nc_u9_2d_gemv_4rows_deint_avx2_impl(const uint8_t* base, size_t row_stride,
+                                         const NcCpuActDeint128* act, int K, float out4[4]) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nb = K >> 8;
+    const __m256i m0F = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const uint8_t* r0 = base;
+    const uint8_t* r1 = r0 + row_stride;
+    const uint8_t* r2 = r1 + row_stride;
+    const uint8_t* r3 = r2 + row_stride;
+    __m256 f0 = _mm256_setzero_ps(), f1 = _mm256_setzero_ps();
+    __m256 f2 = _mm256_setzero_ps(), f3 = _mm256_setzero_ps();
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const size_t off = (size_t)i * 136u;
+        if (i + 2 < nb) {
+            const size_t pf = off + 272u;
+            _mm_prefetch(reinterpret_cast<const char*>(r0 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r1 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r2 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(r3 + pf), _MM_HINT_T0);
+        }
+        const uint8_t* p0 = r0 + off;
+        const uint8_t* p1 = r1 + off;
+        const uint8_t* p2 = r2 + off;
+        const uint8_t* p3 = r3 + off;
+        float sc0[2], sc1[2], sc2[2], sc3[2];
+        std::memcpy(sc0, p0, 8);
+        std::memcpy(sc1, p1, 8);
+        std::memcpy(sc2, p2, 8);
+        std::memcpy(sc3, p3, 8);
+        for (int s = 0; s < 2; ++s) {
+            const NcCpuActDeint128& ab = act[i * 2 + s];
+            const __m256i ax0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 0));
+            const __m256i ax1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 32));
+            const __m256i ax2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 64));
+            const __m256i ax3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 96));
+            const float ad = ab.d;
+            const float as4 = 4.0f * ab.s;
+            const size_t coff = 8u + (size_t)s * 64u;
+            auto do_row = [&](const uint8_t* pr, float ds, __m256& fsum, float& bias) {
+                const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr + coff));
+                const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr + coff + 32));
+                __m256i p16 = _mm256_maddubs_epi16(_mm256_and_si256(raw0, m0F), ax0);
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw0, 4), m0F), ax1));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(raw1, m0F), ax2));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(raw1, 4), m0F), ax3));
+                const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                fsum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds * ad), fsum);
+                bias += ds * as4;
+            };
+            do_row(p0, sc0[s], f0, b0);
+            do_row(p1, sc1[s], f1, b1);
+            do_row(p2, sc2[s], f2, b2);
+            do_row(p3, sc3[s], f3, b3);
+        }
+    }
+    out4[0] = hsum256_ps_avx2(f0) - b0;
+    out4[1] = hsum256_ps_avx2(f1) - b1;
+    out4[2] = hsum256_ps_avx2(f2) - b2;
+    out4[3] = hsum256_ps_avx2(f3) - b3;
+#else
+    (void)base; (void)row_stride; (void)act; (void)K;
+    out4[0] = out4[1] = out4[2] = out4[3] = 0.0f;
+#endif
+}
+
+template <int CNT>
+inline void t3_2d_row_deint_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nb = K >> 9;
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 fsum[CNT];
+    float bias[CNT];
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) { fsum[m] = _mm256_setzero_ps(); bias[m] = 0.0f; }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* p = row + (size_t)i * 144u;
+        float sc[4];
+        std::memcpy(sc, p, 16);
+        const uint8_t* codes = p + 16;
+        for (int s = 0; s < 4; ++s) {
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 32 * s));
+            const __m256i w0 = _mm256_and_si256(raw, m03);
+            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(raw, 2), m03);
+            const __m256i w2 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m03);
+            const __m256i w3 = _mm256_and_si256(_mm256_srli_epi16(raw, 6), m03);
+            const float ds = sc[s];
+            const int gi = i * 4 + s;
+            #pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                const NcCpuActDeint128& ab = act_ptrs[m][gi];
+                __m256i p16 = _mm256_maddubs_epi16(w0, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 0)));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w1, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 32))));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w2, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 64))));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w3, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 96))));
+                const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                fsum[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds * ab.d), fsum[m]);
+                bias[m] += ds * ab.s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) out_m[m] = hsum256_ps_avx2(fsum[m]) - bias[m];
+#else
+    (void)row; (void)act_ptrs; (void)K;
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+template <int CNT>
+inline void u9_2d_row_deint_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nb = K >> 8;
+    const __m256i m0F = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 fsum[CNT];
+    float bias[CNT];
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) { fsum[m] = _mm256_setzero_ps(); bias[m] = 0.0f; }
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* p = row + (size_t)i * 136u;
+        float sc[2];
+        std::memcpy(sc, p, 8);
+        const uint8_t* codes = p + 8;
+        for (int s = 0; s < 2; ++s) {
+            const __m256i raw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 64 * s));
+            const __m256i raw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + 64 * s + 32));
+            const __m256i w0 = _mm256_and_si256(raw0, m0F);
+            const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(raw0, 4), m0F);
+            const __m256i w2 = _mm256_and_si256(raw1, m0F);
+            const __m256i w3 = _mm256_and_si256(_mm256_srli_epi16(raw1, 4), m0F);
+            const float ds = sc[s];
+            const float ds4 = 4.0f * ds;
+            const int gi = i * 2 + s;
+            #pragma unroll
+            for (int m = 0; m < CNT; ++m) {
+                const NcCpuActDeint128& ab = act_ptrs[m][gi];
+                __m256i p16 = _mm256_maddubs_epi16(w0, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 0)));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w1, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 32))));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w2, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 64))));
+                p16 = _mm256_add_epi16(p16, _mm256_maddubs_epi16(w3, _mm256_load_si256(reinterpret_cast<const __m256i*>(ab.qs + 96))));
+                const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                fsum[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(ds * ab.d), fsum[m]);
+                bias[m] += ds4 * ab.s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) out_m[m] = hsum256_ps_avx2(fsum[m]) - bias[m];
+#else
+    (void)row; (void)act_ptrs; (void)K;
+    #pragma unroll
+    for (int m = 0; m < CNT; ++m) out_m[m] = 0.0f;
+#endif
+}
+
+void nc_t3_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,
+                                            int cnt, int K, float* out_m) noexcept {
+    switch (cnt) {
+        case 1: t3_2d_row_deint_impl<1>(row, act_ptrs, K, out_m); return;
+        case 2: t3_2d_row_deint_impl<2>(row, act_ptrs, K, out_m); return;
+        case 3: t3_2d_row_deint_impl<3>(row, act_ptrs, K, out_m); return;
+        case 4: t3_2d_row_deint_impl<4>(row, act_ptrs, K, out_m); return;
+        case 5: t3_2d_row_deint_impl<5>(row, act_ptrs, K, out_m); return;
+        case 6: t3_2d_row_deint_impl<6>(row, act_ptrs, K, out_m); return;
+        case 7: t3_2d_row_deint_impl<7>(row, act_ptrs, K, out_m); return;
+        case 8: t3_2d_row_deint_impl<8>(row, act_ptrs, K, out_m); return;
+        case 9: t3_2d_row_deint_impl<9>(row, act_ptrs, K, out_m); return;
+        case 10: t3_2d_row_deint_impl<10>(row, act_ptrs, K, out_m); return;
+        case 11: t3_2d_row_deint_impl<11>(row, act_ptrs, K, out_m); return;
+        case 12: t3_2d_row_deint_impl<12>(row, act_ptrs, K, out_m); return;
+        case 13: t3_2d_row_deint_impl<13>(row, act_ptrs, K, out_m); return;
+        case 14: t3_2d_row_deint_impl<14>(row, act_ptrs, K, out_m); return;
+        case 15: t3_2d_row_deint_impl<15>(row, act_ptrs, K, out_m); return;
+        case 16: t3_2d_row_deint_impl<16>(row, act_ptrs, K, out_m); return;
+        default:
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActDeint128* p1[1] = { act_ptrs[m] };
+                float v = 0.0f;
+                t3_2d_row_deint_impl<1>(row, p1, K, &v);
+                out_m[m] = v;
+            }
+            return;
+    }
+}
+
+void nc_u9_2d_row_multi_tok_deint_avx2_impl(const uint8_t* row, const NcCpuActDeint128* const* act_ptrs,
+                                            int cnt, int K, float* out_m) noexcept {
+    switch (cnt) {
+        case 1: u9_2d_row_deint_impl<1>(row, act_ptrs, K, out_m); return;
+        case 2: u9_2d_row_deint_impl<2>(row, act_ptrs, K, out_m); return;
+        case 3: u9_2d_row_deint_impl<3>(row, act_ptrs, K, out_m); return;
+        case 4: u9_2d_row_deint_impl<4>(row, act_ptrs, K, out_m); return;
+        case 5: u9_2d_row_deint_impl<5>(row, act_ptrs, K, out_m); return;
+        case 6: u9_2d_row_deint_impl<6>(row, act_ptrs, K, out_m); return;
+        case 7: u9_2d_row_deint_impl<7>(row, act_ptrs, K, out_m); return;
+        case 8: u9_2d_row_deint_impl<8>(row, act_ptrs, K, out_m); return;
+        case 9: u9_2d_row_deint_impl<9>(row, act_ptrs, K, out_m); return;
+        case 10: u9_2d_row_deint_impl<10>(row, act_ptrs, K, out_m); return;
+        case 11: u9_2d_row_deint_impl<11>(row, act_ptrs, K, out_m); return;
+        case 12: u9_2d_row_deint_impl<12>(row, act_ptrs, K, out_m); return;
+        case 13: u9_2d_row_deint_impl<13>(row, act_ptrs, K, out_m); return;
+        case 14: u9_2d_row_deint_impl<14>(row, act_ptrs, K, out_m); return;
+        case 15: u9_2d_row_deint_impl<15>(row, act_ptrs, K, out_m); return;
+        case 16: u9_2d_row_deint_impl<16>(row, act_ptrs, K, out_m); return;
+        default:
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActDeint128* p1[1] = { act_ptrs[m] };
+                float v = 0.0f;
+                u9_2d_row_deint_impl<1>(row, p1, K, &v);
+                out_m[m] = v;
+            }
+            return;
+    }
+}
+
+void nc_hadamard_transform_f32_inplace_avx2_impl(float* x, int K, int block, const float* signs) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    if (!x || K <= 0 || block < 8 || (block & (block - 1)) != 0 || (K % block) != 0) return;
+    const __m256 vscale = _mm256_set1_ps(1.0f / std::sqrt((float)block));
+    for (int base = 0; base < K; base += block) {
+        float* p = x + base;
+        // Stages len = 1, 2, 4 + sign multiply fused in a single register pass!
+        for (int i = 0; i < block; i += 8) {
+            __m256 v = _mm256_loadu_ps(p + i);
+            if (signs) v = _mm256_mul_ps(v, _mm256_loadu_ps(signs + base + i));
+            {
+                __m256 sw = _mm256_permute_ps(v, 0xB1);
+                v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xAA);
+            }
+            {
+                __m256 sw = _mm256_permute_ps(v, 0x4E);
+                v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xCC);
+            }
+            {
+                __m256 sw = _mm256_permute2f128_ps(v, v, 0x01);
+                v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xF0);
+            }
+            if (block == 8) v = _mm256_mul_ps(v, vscale);
+            _mm256_storeu_ps(p + i, v);
+        }
+        for (int len = 8; len < block; len <<= 1) {
+            const bool last = ((len << 1) == block);
+            for (int i = 0; i < block; i += 2 * len) {
+                for (int j = 0; j < len; j += 8) {
+                    __m256 u = _mm256_loadu_ps(p + i + j);
+                    __m256 v = _mm256_loadu_ps(p + i + j + len);
+                    __m256 a = _mm256_add_ps(u, v);
+                    __m256 d = _mm256_sub_ps(u, v);
+                    if (last) {
+                        a = _mm256_mul_ps(a, vscale);
+                        d = _mm256_mul_ps(d, vscale);
+                    }
+                    _mm256_storeu_ps(p + i + j, a);
+                    _mm256_storeu_ps(p + i + j + len, d);
+                }
+            }
+        }
+    }
+#else
+    (void)x; (void)K; (void)block; (void)signs;
+#endif
+}
+
 void nc_ternary_convert_rows_avx2_impl(NcQuantType raw_qt, const uint8_t* raw_rows, const float* row_scales,
                                        uint8_t* dst_rows, int nrows, int K) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))

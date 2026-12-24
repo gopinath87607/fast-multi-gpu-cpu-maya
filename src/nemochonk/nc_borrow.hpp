@@ -59,6 +59,7 @@ struct NcWorkspaceLayout {
     size_t moe_lat_q8 = 0, moe_glat_q8 = 0, moe_inter_q8 = 0;
     size_t final_h = 0, mtp_concat = 0, mtp_x = 0, mtp_res = 0;
     size_t fp8_deq = 0;
+    size_t had_scratch = 0;
 
     size_t moe_task_cap = 0;
     size_t total_bytes = 0;
@@ -71,7 +72,8 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
                                                      bool is_last_gpu,
                                                      bool with_mtp,
                                                      size_t deq_elems,
-                                                     size_t stream_bytes = 0) {
+                                                     size_t stream_bytes = 0,
+                                                     size_t had_elems = 0) {
     NcWorkspaceLayout l;
     size_t off = 0;
     auto take = [&](size_t bytes) -> size_t {
@@ -219,6 +221,9 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
     }
     if (deq_elems > 0) {
         l.fp8_deq = take(deq_elems * 2u);
+    }
+    if (had_elems > 0) {
+        l.had_scratch = take(had_elems * 2u);
     }
 
     l.total_bytes = off;

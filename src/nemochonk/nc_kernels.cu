@@ -1087,6 +1087,33 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
         fused, o0, d0, o1, d1, o2, d2, o3, d3, T);
 }
 
+__global__ void k_split_3_bf16(const __nv_bfloat16* __restrict__ fused,
+                               __nv_bfloat16* __restrict__ o0, int d0,
+                               __nv_bfloat16* __restrict__ o1, int d1,
+                               __nv_bfloat16* __restrict__ o2, int d2, int T) {
+    const int tot = d0 + d1 + d2;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)T * tot) return;
+    int t = (int)(idx / tot);
+    int c = (int)(idx - (int64_t)t * tot);
+    __nv_bfloat16 v = fused[idx];
+    if (c < d0) { o0[(int64_t)t * d0 + c] = v; return; }
+    c -= d0;
+    if (c < d1) { o1[(int64_t)t * d1 + c] = v; return; }
+    c -= d1;
+    o2[(int64_t)t * d2 + c] = v;
+}
+
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream) {
+    int64_t total = (int64_t)T * (d0 + d1 + d2);
+    k_split_3_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        fused, o0, d0, o1, d1, o2, d2, T);
+}
+
 __global__ void k_split_2_bf16(const __nv_bfloat16* __restrict__ fused,
                                __nv_bfloat16* __restrict__ o0, int d0,
                                __nv_bfloat16* __restrict__ o1, int d1, int T) {
@@ -6547,26 +6574,59 @@ __global__ void k_hadamard_transform(const InT* __restrict__ x, OutT* __restrict
     const int bi  = rb - row * nblk;
     const size_t base = (size_t)row * (size_t)K + (size_t)bi * (size_t)block;
     __shared__ float s[1024];
-    for (int i = threadIdx.x; i < block; i += blockDim.x) {
-        float v;
-        if constexpr (sizeof(InT) == 2) v = nc_bf16_to_f32_dev(x[base + i]);
-        else v = x[base + i];
-        if (signs) v *= signs[(size_t)bi * (size_t)block + (size_t)i];
-        s[i] = v;
-    }
-    __syncthreads();
-    for (int len = 1; len < block; len <<= 1) {
-        const int half = block >> 1;
-        for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
-            const int i = idx + (idx / len) * len;
-            const float u = s[i];
-            const float v = s[i + len];
-            s[i]       = u + v;
-            s[i + len] = u - v;
+    if (block >= 32 && (block & 31) == 0 && (blockDim.x & 31) == 0) {
+        const int warp_id = threadIdx.x >> 5;
+        const int lane    = threadIdx.x & 31;
+        const int nwarps  = blockDim.x >> 5;
+        const int nsub    = block >> 5;
+        for (int sub = warp_id; sub < nsub; sub += nwarps) {
+            const int pos = (sub << 5) + lane;
+            float v;
+            if constexpr (sizeof(InT) == 2) v = nc_bf16_to_f32_dev(x[base + pos]);
+            else v = x[base + pos];
+            if (signs) v *= signs[(size_t)bi * (size_t)block + (size_t)pos];
+            #pragma unroll
+            for (int len = 1; len < 32; len <<= 1) {
+                const float o = __shfl_xor_sync(0xFFFFFFFFu, v, len);
+                v = (lane & len) ? (o - v) : (v + o);
+            }
+            s[pos] = v;
         }
         __syncthreads();
+        const int half = block >> 1;
+        for (int len = 32; len < block; len <<= 1) {
+            const int mask = ~(len - 1);
+            for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
+                const int i = idx + (idx & mask);
+                const float u = s[i];
+                const float v = s[i + len];
+                s[i]       = u + v;
+                s[i + len] = u - v;
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int i = threadIdx.x; i < block; i += blockDim.x) {
+            float v;
+            if constexpr (sizeof(InT) == 2) v = nc_bf16_to_f32_dev(x[base + i]);
+            else v = x[base + i];
+            if (signs) v *= signs[(size_t)bi * (size_t)block + (size_t)i];
+            s[i] = v;
+        }
+        __syncthreads();
+        for (int len = 1; len < block; len <<= 1) {
+            const int half = block >> 1;
+            for (int idx = threadIdx.x; idx < half; idx += blockDim.x) {
+                const int i = idx + (idx / len) * len;
+                const float u = s[i];
+                const float v = s[i + len];
+                s[i]       = u + v;
+                s[i + len] = u - v;
+            }
+            __syncthreads();
+        }
     }
-    const float scale = 1.0f / sqrtf((float)block);
+    const float scale = rsqrtf((float)block);
     for (int i = threadIdx.x; i < block; i += blockDim.x) {
         const float v = s[i] * scale;
         if constexpr (sizeof(OutT) == 2) out[base + i] = nc_f32_to_bf16_dev(v);

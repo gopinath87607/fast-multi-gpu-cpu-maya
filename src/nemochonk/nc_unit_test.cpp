@@ -4059,12 +4059,11 @@ static bool test_ternarynet_quant_and_hadamard() {
             nc_quant_f32_to_q8_1_cpu(xtmp.data(), acts.data() + (size_t)m * (K / 32), K);
         }
 
-        uint8_t *dRaw = nullptr, *dD = nullptr, *dAct = nullptr;
-        int8_t* dQ = nullptr;
+        uint8_t *dRaw = nullptr, *dQ = nullptr, *dD = nullptr, *dAct = nullptr;
         __nv_bfloat16 *dA = nullptr, *dC = nullptr, *dDeq = nullptr, *dScratch = nullptr;
         float* dSigns = nullptr;
         cudaMalloc(&dRaw, wraw.size());
-        cudaMalloc(&dQ, (size_t)N * K);
+        cudaMalloc(&dQ, (size_t)N * nblk * 80u);
         cudaMalloc(&dD, (size_t)N * nblk * 2);
         cudaMalloc(&dA, xb.size() * 2);
         cudaMalloc(&dC, (size_t)M * N * 2);
@@ -4355,6 +4354,85 @@ static bool test_ternarynet_quant_and_hadamard() {
         cudaFree(d_ptrs1); cudaFree(d_ptrs2); cudaFree(d_q1); cudaFree(d_q2); cudaFree(d_tok); cudaFree(d_wt);
         cudaFree(d_x); cudaFree(d_inter); cudaFree(d_lat_act); cudaFree(d_inter_act); cudaFree(d_acc);
         ok &= tok;
+    }
+
+    // 7. CPU pool zero-shuffle de-interleaved T3_2_D/U9_2_D + AVX2 FWHT (T=1 static 4-row & T=3 grouped) vs scalar ref.
+    {
+        const int L = 1024, I = 2048;
+        const float clamp_scale = 16.0f;
+        const NcQuantType raws[2] = { NcQuantType::T3_2, NcQuantType::U9_2 };
+        const NcQuantType decs[2] = { NcQuantType::T3_2_D, NcQuantType::U9_2_D };
+        std::vector<uint8_t> raw1[2], raw2[2], dec1[2], dec2[2];
+        for (int ti = 0; ti < 2; ++ti) {
+            raw1[ti].resize((size_t)I * nc_qtype_row_bytes(raws[ti], L));
+            raw2[ti].resize((size_t)L * nc_qtype_row_bytes(raws[ti], I));
+            for (auto& b : raw1[ti]) b = (uint8_t)(rng() & 0xFFu);
+            for (auto& b : raw2[ti]) b = (uint8_t)(rng() & 0xFFu);
+            dec1[ti].resize((size_t)I * nc_qtype_row_bytes(decs[ti], L));
+            dec2[ti].resize((size_t)L * nc_qtype_row_bytes(decs[ti], I));
+            nc_ternary_convert_rows_cpu(raws[ti], raw1[ti].data(), nullptr, dec1[ti].data(), I, L);
+            nc_ternary_convert_rows_cpu(raws[ti], raw2[ti].data(), nullptr, dec2[ti].data(), L, I);
+        }
+        std::vector<float> signsI((size_t)I);
+        for (int i = 0; i < I; ++i) signsI[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
+        CpuMxfp4Pool pool(4, -1);
+        for (int T : {1, 3}) {
+            std::vector<float> x_all((size_t)T * L);
+            for (auto& v : x_all) v = ur(rng);
+            std::vector<float> out_pool((size_t)T * L, 0.0f), out_ref((size_t)T * L, 0.0f);
+            CpuExpertGroup grps[2];
+            for (int g = 0; g < 2; ++g) {
+                grps[g].fmt = ExpertFmt::KQUANT;
+                grps[g].w1_qtype = decs[g];
+                grps[g].w2_qtype = decs[g];
+                grps[g].w1_packed = dec1[g].data();
+                grps[g].w2_packed = dec2[g].data();
+                grps[g].w2_hadamard_block = 1024;
+                grps[g].w2_hadamard_signs = signsI.data();
+                grps[g].count = T;
+                for (int t = 0; t < T; ++t) {
+                    grps[g].token_idx[t] = t;
+                    grps[g].weight[t] = (g == 0 ? 0.6f : 0.4f) * (1.0f - 0.1f * t);
+                }
+            }
+            pool.run_groups(grps, 2, x_all.data(), out_pool.data(), T, L, I, clamp_scale);
+            // Reference using blk128 Q8_1 + scalar FWHT + original row dot
+            std::vector<NcCpuActQ8_1> xq((size_t)T * (L / 32));
+            for (int t = 0; t < T; ++t) nc_quant_f32_to_q8_1_blk128_total_cpu(x_all.data() + (size_t)t * L, xq.data() + (size_t)t * (L / 32), L);
+            for (int g = 0; g < 2; ++g) {
+                const size_t rb1 = nc_qtype_row_bytes(decs[g], L);
+                const size_t rb2 = nc_qtype_row_bytes(decs[g], I);
+                for (int t = 0; t < T; ++t) {
+                    std::vector<float> inter((size_t)I);
+                    const NcCpuActQ8_1* px[1] = { xq.data() + (size_t)t * (L / 32) };
+                    for (int r = 0; r < I; ++r) {
+                        nc_kquant_row_multi_tok_cpu(decs[g], dec1[g].data() + (size_t)r * rb1, px, 1, L, &inter[(size_t)r], true);
+                    }
+                    nc_clamped_relu2_vec(inter.data(), I, clamp_scale);
+                    nc_hadamard_transform_f32_inplace_cpu(inter.data(), I, 1024, signsI.data());
+                    std::vector<NcCpuActQ8_1> iq((size_t)(I / 32));
+                    nc_quant_f32_to_q8_1_blk128_total_cpu(inter.data(), iq.data(), I);
+                    const NcCpuActQ8_1* pi[1] = { iq.data() };
+                    for (int r = 0; r < L; ++r) {
+                        float v = 0.0f;
+                        nc_kquant_row_multi_tok_cpu(decs[g], dec2[g].data() + (size_t)r * rb2, pi, 1, I, &v, true);
+                        out_ref[(size_t)t * L + r] += v * grps[g].weight[t];
+                    }
+                }
+            }
+            double maxerr = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < out_pool.size(); ++i) {
+                maxerr = std::max(maxerr, (double)std::fabs(out_pool[i] - out_ref[i]));
+                dot += (double)out_pool[i] * out_ref[i];
+                na += (double)out_pool[i] * out_pool[i];
+                nb += (double)out_ref[i] * out_ref[i];
+            }
+            const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+            const bool tok_c = (cos > 0.999999 && maxerr < 1e-4);
+            std::printf("[%s] TernaryNet CPU zero-shuffle deint128 + AVX2 FWHT pool T=%d (cos=%.7f maxerr=%.2e)\n",
+                        tok_c ? "PASS" : "FAIL", T, cos, maxerr);
+            ok &= tok_c;
+        }
     }
     return ok;
 }

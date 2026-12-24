@@ -40,7 +40,7 @@
     "--top-k",
     "0",
     "--splits",
-    "11,10,14,17",
+    "10,16,15,11",
     "--eprof",
     "1"
   ],
@@ -48,9 +48,9 @@
   "model_name": "T-NemoChonk-Flash-422B-A24B-Preview-GGUF",
   "gpu": [
     2,
-    1,
+    3,
     0,
-    3
+    1
   ],
   "host": "0.0.0.0",
   "port": 8080,
@@ -63,7 +63,7 @@
     "STRATA_NC_DECODE_BURST": "8",
     "STRATA_NC_BATCH_MTP": "0",
     "STRATA_NC_MOE_TASK_CAP": "8192",
-    "STRATA_NC_PIN_HOST": "0",
+    "STRATA_NC_PIN_HOST": "1",
     "STRATA_NC_MIX_T": "4096",
     "STRATA_NC_PIPE_CHUNK": "4096",
     "STRATA_NC_NUMA_INTERLEAVE": "2"

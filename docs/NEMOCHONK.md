@@ -292,72 +292,98 @@ Implemented format features:
   safetensors-style head-before-updates GDP layout (`gdp_hh_outer=false`), and prebaked negative
   `ssm_a = -exp(A_log)` without a `.weight` suffix; tensor names `wres_shortcut_read`, `ffn_shortcut_norm`,
   `ffn_routed_down/up`, `output_wres_read` are mapped automatically. Vision and MTP are absent in this file.
-- **Prism Hadamard folding**: all 544 folded dense/expert weights (`W_f = W * diag(signs) * H_block`) receive the
-  matching activation-side transform `H_block(signs .* x)` — CUDA `nc_hadamard_transform_bf16` /
-  `nc_hadamard_transform_f32_inplace` for dense linears and the routed latent input, CPU FWHT for the routed
-  intermediate activation before expert `down_exps`. Per-weight block sizes (`512`/`1024`) and the six explicit
-  sign vectors (`1536..22528`) come from `prism.hadamard.*`.
-- **Tiered routed experts & VRAM expert cache**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2` experts per
-  projection with separate `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors
+- **Prism Hadamard folding & kernel fusion**: all 544 folded dense/expert weights (`W_f = W * diag(signs) * H_block`)
+  receive the matching activation-side transform `H_block(signs .* x)`. Per-weight block sizes (`512`/`1024`) and
+  the six explicit sign vectors (`1536..22528`) come from `prism.hadamard.*`.
+  - GPU FWHT (`k_hadamard_transform`) uses warp-shuffle butterflies for the first 5 stages (`len = 1..16`), and
+    fused `nc_hadamard_bf16_to_act_img` / `nc_hadamard_bf16_to_f32_and_act_img` kernels fuse `bf16_to_f32` +
+    sign-folded FWHT + Q8 activation quantization directly (eliminating 72 launches/tok and BF16 scratch round-trips).
+  - GDP (`[q,k,v,g]`) and DSA (`[q,k,v]`) input projections use folded stacking; redundant Q8 epilogues are skipped
+    whenever the downstream linear applies Hadamard folding; `graph_dsa_shared_t1` captures all 12 DSA+MoE shared
+    blocks in CUDA Graphs (eliminating another 72 ungraphed launches/tok).
+- **Coalesced 5-bit `U27_5` dense linears**: at load, dense `U27_1` linears (`(K & 255) == 0`) are pre-decoded into
+  coalesced 256-weight 5-bit blocks (**`U27_5`**, `160 B / 256w` = `128 B` lo4 `[uint32×32]` + `32 B` hi1 `[uint8×32]`,
+  exact 32 B sector aligned, `u = code + 13 ∈ [0..26]`) with `fp16` block scales, saving **4.61 GiB VRAM** across the
+  4 GPUs and **37.5% dense bandwidth** vs int8 pre-decode. DP4A GEMV (`M <= 16`, `IMUL 0x02040810u` bit-5 expansion,
+  `int2`/`__byte_perm` activation reuse, `R=2, WPB=4` for `M=1, N>=512`) sustains **87–93% peak GDDR bandwidth**
+  (`400–415 GB/s` on RTX 5060, `309–329 GB/s` on RTX 3060); `M > 16` uses dequant-GEMM while `Q6_K`/`F16`/`F32`
+  keep tiled GEMV (`M <= 16`) so `borrow_deq` works without a permanent `deq_scratch` buffer.
+- **Tiered routed experts & Two-Pool Size-Classed VRAM Expert Cache**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2`
+  experts per projection with separate `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors
   (`[7168,465]`, `[1536,465]`, ...).
-  - **Pre-decoded host formats (`T3_2_D` / `U9_2_D`)**: at load, raw expert rows are converted with their
-    per-row scales folded in into **`T3_2_D`** (`144 B / 512` weights = `16 B` fp32 folded block scales +
-    `128 B` 2-bit codes) and **`U9_2_D`** (`136 B / 256` weights = `8 B` fp32 folded block scales + `128 B`
-    4-bit codes), growing the NUMA-interleaved host arena from `86.78` to **`114.99 GiB`** (`57.49 + 57.49 GiB`).
-  - **CPU decoded AVX2 path**: AVX2 decoded `T3_2_D`/`U9_2_D` multi-token row kernels with shared `blk128` Q8
-    activation quantization and optional total-bias layout, HT enable/disable policy for prefill/verify vs decode,
-    group cap `16` (`NC_CPU_MAX_GROUP_TOKS`), direct row-partitioned phase 1, and deferred vectorized
-    `clamped_relu2`.
-  - **GPU dense `U27_1` pre-decoding**: dense `U27_1` linears are pre-decoded at load into signed `int8` codes +
-    `fp16` block scales (`nc_u27_1_decode_to_i8`), running DP4A GEMV (`M <= 16`) and dequant-GEMM (`M > 16`);
-    large-head prefill/verify row counts `> 16` continue using 16-row GEMV tiles to avoid dequantizing the
-    2.4 GB `Q6_K` LM head.
-  - **VRAM expert cache, `.nc_eprof`, Aged-LFU & Lend/Borrow**: tiered experts now populate per-GPU VRAM expert
-    slots preloaded in `.nc_eprof` hot order (`--eprof 1`), with Aged-LFU promotion (`--promote 4`) and
-    `--borrow 1` lending MoE tail slots (`1.68–1.80 GiB` / `14–27` tail slots per GPU) for prefill workspace and
-    restoring them afterward.
-  - **Tiered GPU kernels**: `T = 1` batched DP4A (`nc_tier_experts_gpu_batched`) using precomputed folded latent
-    Q8 (`d_moe_lat_q8`, allocated outside the phase-aliased workspace arena so mixer scratch cannot overwrite it)
-    and `T > 1` grouped DP4A (`nc_tier_experts_gpu_grouped`, up to `NC_TIER_GPU_TASK_CAP = 8192` tasks) with
-    down-exps BF16 Hadamard (`B = 1024`).
-  - **Text-only checkpoint**: vision and MTP weights are absent in this GGUF; keep `--vision 0 --mtp 0`.
+  - **Pre-decoded host formats (`T3_2_D` / `U9_2_D`)**: at load, raw expert rows are converted with per-row scales
+    folded in into **`T3_2_D`** (`144 B / 512` weights = `16 B` fp32 folded block scales + `128 B` 2-bit codes,
+    `6.2 MiB/expert`) and **`U9_2_D`** (`136 B / 256` weights = `8 B` fp32 folded block scales + `128 B` 4-bit codes,
+    `11.7 MiB/expert`), stored in a **`114.99 GiB`** NUMA-interleaved host arena (`57.49 + 57.49 GiB`).
+  - **Two-Pool Size-Classed VRAM Expert Cache, `.nc_eprof`, Aged-LFU & Lend/Borrow**: instead of reserving `11.7 MiB`
+    per slot for every expert, each MoE layer partitions VRAM into a permanent **`U9_2_D`** pool + a larger
+    borrowable-tail **`T3_2_D`** pool (`STRATA_NC_TIER_U9_FRAC`, default `0.30`, automatically capped to preserve
+    borrow + keep slots), with class-aware `.nc_eprof` hot preloading (`--eprof 1`) and class-aware Aged-LFU promotion
+    (`--promote 4`). Together with `U27_5` (`+4.61 GiB`), borrowable `d_had_scratch` (`+0.72 GiB`), and `borrow_deq` at
+    `spec_T <= 16` (`+0.78 GiB`), this **more than doubles** resident VRAM slots (`1,901 → 3,876/18,432` = **21.0%**
+    at 8K plain; `1,017 → 2,626/18,432` = **14.2%** at `1M`!). `--borrow 1` lends `2.01–2.06 GiB/GPU` (`58/29/32/51`
+    T3 tail slots) for prefill workspace and restores asynchronously (`57.3 ms` pinned vs `86.1 ms` unpinned, **-33%**).
+  - **128 B-coalesced Tiered GPU MoE kernels**: `T = 1` batched DP4A (`k_tier_moe_w1_batched` `R=4`,
+    `k_tier_moe_w2_batched` `R=2`, fused `nc_hadamard_bf16_to_act_img` between `w1` and `w2`, `d_moe_lat_q8` kept
+    outside the phase-aliased workspace arena) and `T > 1` grouped DP4A (`NC_TIER_GPU_TASK_CAP = 8192`) sustain
+    **84–89% peak GDDR bandwidth** (`398 GB/s` on RTX 5060, `301 GB/s` on RTX 3060).
+  - **Zero-Shuffle De-Interleaved AVX2 CPU path**: `NcCpuActDeint128` (stride-4 for `T3_2_D`, stride-2 for `U9_2_D`)
+    replaces Port-5 shuffle-heavy unpacking with 1 AVX2 load + 3 shifts + 4 ANDs per 128 weights and 4-row-at-a-time
+    GEMV, paired with AVX2 FWHT (`nc_hadamard_transform_f32_inplace_avx2_impl`), static row-partitioned `T = 1`
+    Phase 0/1, always-parallel block-1024 Phase 2, 1-to-1 52-thread hardware pinning (`26` phys + `26` HT, reserving
+    cores `0,28` and `14,42` for CUDA/OS), cacheline-padded barrier, and active-phase spin fix (eliminating mid-call
+    futex sleeps). Cuts single-expert `T3_2_D` CPU latency **2.1×** (`303 → 126–147 µs`, `60–73 GB/s` multi-expert)
+    and reduces decode `cpu_wait` to **`6.54 ms`**.
+  - **Text-only checkpoint**: vision and MTP weights are absent in this GGUF (`--vision 0 --mtp 0`); `--mtp-dir` is
+    wired if compatible Flash-422B (`H=5632`) MTP safetensors are provided separately.
 
 Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
-`/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, 4-GPU split `11,10,14,17`,
-GPU order `2,1,0,3` placing both 8 GB RTX 5060s on blocks `0..10 / 11..20` and both 12 GB RTX 3060s on blocks
-`21..34 / 35..51`, `--kv-fp8 1`, `--chunk 4096`, `--promote 4`, `--borrow 1`, `--eprof 1`, `--vision 0 --mtp 0`,
-suffix lookup enabled). Measured post-optimization validation on the 4-GPU rig
-(`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, all three shards SHA-256 verified):
+`/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, topology-aware GPU order
+**`2,3,0,1`** with split **`10,16,15,11`** — keeping PHB NUMA pairs adjacent so cross-socket hops drop from 2 to **1**
+(`3→0`) and placing the `1.13 GiB` `Q6_K` LM head on the `448 GB/s` RTX 5060 GPU 1 for `-0.72 ms/tok` (`3.63 → 2.91 ms`),
+`--kv-fp8 1`, `--chunk 4096`, `--promote 4`, `--borrow 1`, `--eprof 1`, `--vision 0 --mtp 0`, suffix lookup enabled,
+and **`STRATA_NC_PIN_HOST=1`** for zero-copy pinned promo DMA; set `STRATA_NC_PIN_HOST=0` for faster `~27–30s` CLI
+starts). Measured post-optimization validation on the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM,
+all three shards SHA-256 verified):
 
-- **Load/footprint**: loads cleanly in **~29–36 s** (up from ~15.8 s due to host `T3_2_D`/`U9_2_D` conversion
-  and GPU slot preload, with the 105 GB checkpoint in host page cache); host expert arena **`114.99 GiB`**
-  (`57.49 + 57.49 GiB` NUMA-interleaved), dense/head weights **`2.47–5.61 GiB/GPU`** (pre-decoded `U27_1` + `Q6_K`),
-  FP8 KV @ `1M` **`1.27 / 1.91 / 1.91 / 2.55 GiB`** on the four GPUs. VRAM expert slots:
-  - `--ctx 8192`, `--spec none`: `60 / 51 / 59 / 44` slots/MoE = **`1,901 / 18,432` (10.3%)**
-  - `--ctx 8192`, `--spec auto` (`spec_T=16`): `53 / 47 / 55 / 40` slots/MoE = **`1,739 / 18,432` (9.4%)**
-  - `--ctx 1048576` (`1M`), `--spec auto` (`spec_T=16`): `33 / 24 / 39 / 18` slots/MoE = **`1,017 / 18,432` (5.5%)**
-  Full `nc_unit_test` passes (`ALL UNIT TESTS: PASS`), including `T3_2_D`/`U9_2_D` host conversion, decoded AVX2
-  multi-token dot & total-bias layout, GPU Hadamard (`B=512,1024`), pre-decoded `U27_1` DP4A GEMV (`M=1,4,16`)
-  and dequant-GEMM (`M=17`), and tiered GPU batched/grouped MoE + down Hadamard (`B=1024`) tests.
-- **Generation smoke & 1M fit**:
+- **Load/footprint (`2,3,0,1` / `10,16,15,11`)**: loads in **`27–30 s`** (`PIN_HOST=0`) or **`54–68 s`** (`PIN_HOST=1`,
+  direct pinned PCIe DMA); host expert arena **`114.99 GiB`** (`57.49 + 57.49 GiB` NUMA-interleaved), dense/head weights
+  **`1.83 / 2.59 / 2.40 / 3.16 GiB`** (`U27_5` + `Q6_K`), FP8 KV @ `1M` **`1.27 / 2.55 / 2.55 / 1.27 GiB`**. Two-pool
+  VRAM expert slots (`[U9 + T3]`):
+  - `--ctx 8192`, `--spec none`: `130 / 106 / 113 / 83` = **`3,876 / 18,432` (21.0%)** unpinned (`3,844` / `20.9%` pinned)
+  - `--ctx 8192`, `--spec auto` (`spec_T=16`): `126 / 102 / 110 / 79` = **`3,743 / 18,432` (20.3%)** unpinned (`3,716` / `20.2%` pinned)
+  - `--ctx 1048576` (`1M`), `--spec auto` (`spec_T=16`): `93 / 70 / 76 / 56` = **`2,626 / 18,432` (14.2%)** unpinned (`2,602` / `14.1%` pinned — **2.58×** the prior `1,017` slots!)
+  Full `nc_unit_test` passes (`ALL UNIT TESTS: PASS`), including `T3_2_D`/`U9_2_D` conversion, zero-shuffle `deint128`
+  AVX2 + AVX2 FWHT pool (`cos=1.0000000`), GPU Hadamard (`B=512,1024`), `U27_5` 5-bit DP4A GEMV (`M=1,4,16`) and
+  dequant-GEMM (`M=17`), and tiered GPU batched/grouped MoE + down Hadamard (`B=1024`).
+- **Generation smoke, verbatim suffix, & 1M fit**:
   - Plain greedy (`--ctx 8192 --spec none --temp 0 --gen 68`, Python-function prompt): coherent code output at
-    **14.54 tok/s** decode (`14.81 tok/s` prefill on 15 tok, **75.9%** VRAM hit `18,304/24,120`, 173 promos) —
-    **4.9×** faster than the initial 2.95 tok/s CPU-only port.
-  - Verbatim suffix repeat (`--ctx 8192 --spec auto --lookup-max-t 16 --spec-max 15 --temp 0`): exact verbatim
-    copy at **18.88 tok/s** decode (**91.3%** accept, **4.00 tok/step**, **57.0%** VRAM hit, `23.19 tok/s` prefill)
-    — **4.0×** faster than the initial 4.73 tok/s CPU-only suffix run.
-  - Full `1M`-context production config (`nemochonk-ternary-flash-422b-1m.json` args, `--ctx 1048576`,
-    `--reasoning max`, `--spec auto`): loads in **29.27 s** with `1,017/18,432` (5.5%) VRAM slots and `--borrow 1`
-    active across all 4 GPUs, generating coherently at **10.79 tok/s** (**52.2%** VRAM hit, 100% suffix accept on
-    2 drafted tokens).
+    **`23.55 tok/s`** unpinned (`90.9%` VRAM hit `21,929/24,120`, 11 promos; steady-state `[prof-64]`: `42.35 ms/tok` =
+    **`23.61 tok/s`**, `gpu=(6.14,12.20,11.37,7.70)ms`, `cpu_wait=6.54ms`, `bridge=2.03ms`, `head=2.91ms`,
+    `borrow=86.1ms`) and **`23.37 tok/s`** pinned (`88.3%` hit, 57 promos, **`borrow=57.3ms`** `-33%`) — **+62%** over
+    prior VRAM cache (`14.54 tok/s`) and **8.0×** over the initial `2.95 tok/s` CPU-only port. (Exact `T=1` decode reads
+    `~12.24 GiB/tok` across `2×448 + 2×360 GB/s` GDDR, giving a `~32.0 tok/s` theoretical / `~28.8 tok/s` 90%-sustained
+    hardware ceiling on this 4-GPU rig.)
+  - Verbatim suffix copy (`--ctx 8192 --spec auto --lookup-max-t 16 --spec-max 15 --temp 0`, `PIN_HOST=1`): exact
+    verbatim 3× paragraph repeat at **`30.16 tok/s`** (`94 tok in 3.083s`, `89.0%` accept, **`5.87 tok/step`**,
+    `66.6%` VRAM hit, `31.02 tok/s` prefill); short 31-tok repeat smoke hits **`23.70 tok/s`** (`4.00 tok/step`).
+  - Full `1M`-context production config (`nemochonk-ternary-flash-422b-1m.json`, `--ctx 1048576 --reasoning max
+    --spec auto`): coherent `[THINK]` generation at **`16.75 tok/s`** (`PIN_HOST=0`, `2,626` slots, `27.19s` load) and
+    **`19.59 tok/s`** (`PIN_HOST=1`, `2,602` slots, `54.41s` load, **+81.6%** over prior `10.79 tok/s`).
 - **Production benchmark (`--ctx 8192 --bench --pp 128,512 --tg 16`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`)**:
 
-| Mode | VRAM slots | `pp 128` | `pp 512` | `tg 16` (`pp 128` / `pp 512`) | VRAM Hit% (`pp 128` / `pp 512`) | Promos |
+| Config / Mode | VRAM slots | `pp 128` | `pp 512` | `tg 16` (`pp 128` / `pp 512`) | VRAM Hit% (`pp 128` / `pp 512`) | Promos |
 |---|---:|---:|---:|---:|---:|---:|
-| Initial CPU-only baseline (`--promote 0 --borrow 0`, suffix) | `0 / 18,432` (0%) | `17.32 tok/s` | `21.20 tok/s` | `2.95 tok/s` | `0%` | `0` |
-| **Plain (`--spec none`, `--promote 4 --borrow 1 --eprof 1`)** | **`1,901 / 18,432` (10.3%)** | **`37.36 tok/s`** | **`79.67 tok/s`** | **`9.30` / `11.41 tok/s`** | **`58.6%` / `69.4%`** | `404` / `272` |
-| **Suffix (`--spec auto --lookup-max-t 16 --spec-max 15`)** | **`1,739 / 18,432` (9.4%)** | **`43.20 tok/s`** | **`79.65 tok/s`** | **`9.33` / `10.93 tok/s`** | **`56.9%` / `67.4%`** | `405` / `264` |
+| Initial CPU-only (`--promote 0 --borrow 0`, suffix) | `0 / 18,432` (0%) | `17.32 tok/s` | `21.20 tok/s` | `2.95 tok/s` | `0%` | `0` |
+| Prior VRAM cache (`79fb31737`, `2,1,0,3`, `PIN_HOST=0`) Plain | `1,901 / 18,432` (10.3%) | `37.36 tok/s` | `79.67 tok/s` | `9.30` / `11.41 tok/s` | `58.6%` / `69.4%` | `404` / `272` |
+| Prior VRAM cache (`79fb31737`, `2,1,0,3`, `PIN_HOST=0`) Suffix | `1,739 / 18,432` (9.4%) | `43.20 tok/s` | `79.65 tok/s` | `9.33` / `10.93 tok/s` | `56.9%` / `67.4%` | `405` / `264` |
+| **New (`2,3,0,1`, `PIN_HOST=0`) Plain (`--spec none`)** | **`3,876 / 18,432` (21.0%)** | **`58.21 tok/s`** | **`125.14 tok/s`** | `12.41` / `13.35 tok/s` | **`70.1%` / `79.1%`** | `360` / `320` |
+| **New (`2,3,0,1`, `PIN_HOST=0`) Suffix (`--spec auto`)** | **`3,743 / 18,432` (20.3%)** | **`58.36 tok/s`** | **`123.77 tok/s`** | `12.16` / `13.60 tok/s` | **`69.2%` / `79.0%`** | `371` / `313` |
+| **New (`2,3,0,1`, `PIN_HOST=1` RAM-pinned) Plain** | **`3,844 / 18,432` (20.9%)** | `40.82 tok/s` | **`125.92 tok/s`** | **`19.34` / `20.24 tok/s`** | `69.6%` / `78.9%` | `363` / `320` |
+| **New (`2,3,0,1`, `PIN_HOST=1` RAM-pinned) Suffix** | **`3,716 / 18,432` (20.2%)** | `51.45 tok/s` | **`124.61 tok/s`** | **`19.44` / `20.27 tok/s`** | `68.5%` / `78.9%` | `372` / `308` |
 
-  (Do not assume the TTGAI MXFP4 Flash timings above apply directly to this 2-bit ternary checkpoint.)
+  (RAM-pinning eliminates synchronous `6–11 MB` `std::memcpy` staging during heavy Aged-LFU promotions, giving
+  **+52–60%** faster cold/promo decode and **-33%** faster borrow restore; do not assume the TTGAI MXFP4 Flash
+  timings above apply directly to this 2-bit ternary checkpoint.)
 
 Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya

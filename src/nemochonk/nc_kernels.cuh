@@ -119,6 +119,12 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o3, int d3,
                      int T, cudaStream_t stream);
 
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream);
+
 void nc_split_2_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0,
                      __nv_bfloat16* o1, int d1,
@@ -151,9 +157,10 @@ struct NcLinearWeight {
     // All folded dense weights are U27_1; expert stacks are handled by the CPU/GPU expert paths.
     int            hadamard_block   = 0;      // 0 = not folded
     const float*   d_hadamard_signs = nullptr; // [K] +/-1 on device (same GPU as weight)
-    __nv_bfloat16* had_scratch       = nullptr; // [max_M, K] per-GPU transform scratch
-    // Optional pre-decoded GPU U27_1 weights (for fast DP4A GEMV / simpler dequant; raw may be null then):
-    int8_t*        u27_q             = nullptr; // signed int8 code [-13..13], [N, K] row-major
+    __nv_bfloat16* had_scratch       = nullptr; // [max_M, K] per-GPU transform scratch (fallback/tests)
+    __nv_bfloat16** had_scratch_pp   = nullptr; // indirect ptr to GpuCtx::d_had_scratch (supports borrow)
+    // Optional pre-decoded GPU U27_1 weights (5-bit packed 80 B/128w + fp16 scales; 37.5% smaller than int8!):
+    uint8_t*       u27_q             = nullptr; // [N, K/128 * 80]: 64B lo4 + 16B hi1 per 128w (u = code + 13)
     uint8_t*       u27_d             = nullptr; // fp16 block scales (2 bytes each), [N, K/128]
 };
 
@@ -163,6 +170,12 @@ void nc_hadamard_transform_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int 
                                 int block_size, const float* d_signs, cudaStream_t stream);
 void nc_hadamard_transform_f32_inplace(float* x, int M, int K, int block_size,
                                        const float* d_signs, cudaStream_t stream);
+// Fused BF16 Prism Hadamard transform + Q8_1 activation image quantization (zero global BF16 round-trip).
+void nc_hadamard_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img, int M, int K,
+                                 int block_size, const float* d_signs, cudaStream_t stream);
+// Fused BF16 Prism Hadamard transform outputting BOTH F32 (for CPU router D2H) and Q8_1 ActImg (for GPU MoE).
+void nc_hadamard_bf16_to_f32_and_act_img(const __nv_bfloat16* x, float* f32_out, uint8_t* act_img,
+                                         int M, int K, int block_size, const float* d_signs, cudaStream_t stream);
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,
@@ -186,13 +199,13 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
                        int64_t total_elems, cudaStream_t stream);
-// Decode raw U27_1 blocks (80B / 128 weights) into signed int8 codes + fp16 block scales on GPU.
-void nc_u27_1_decode_to_i8(const uint8_t* raw, int8_t* q, uint8_t* scale_half,
+// Decode raw U27_1 blocks (80B / 128 weights) into packed 5-bit codes (80B/128w) + fp16 block scales on GPU.
+void nc_u27_1_decode_to_i8(const uint8_t* raw, uint8_t* q, uint8_t* scale_half,
                            int64_t nblocks, cudaStream_t stream);
-// Dequant pre-decoded U27_1 int8 codes + fp16 scales into BF16/F16 for prefill GEMM.
-void nc_dequant_u27d_to_bf16(const int8_t* q, const uint8_t* scale_half, __nv_bfloat16* dst,
+// Dequant pre-decoded 5-bit U27_1 codes + fp16 scales into BF16/F16 for prefill GEMM.
+void nc_dequant_u27d_to_bf16(const uint8_t* q, const uint8_t* scale_half, __nv_bfloat16* dst,
                              int64_t total_elems, cudaStream_t stream);
-void nc_dequant_u27d_to_f16(const int8_t* q, const uint8_t* scale_half, __half* dst,
+void nc_dequant_u27d_to_f16(const uint8_t* q, const uint8_t* scale_half, __half* dst,
                             int64_t total_elems, cudaStream_t stream);
 
 void nc_kquant_linear(cublasHandle_t handle,
