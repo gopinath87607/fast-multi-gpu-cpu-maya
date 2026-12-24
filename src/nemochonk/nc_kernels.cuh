@@ -152,6 +152,9 @@ struct NcLinearWeight {
     int            hadamard_block   = 0;      // 0 = not folded
     const float*   d_hadamard_signs = nullptr; // [K] +/-1 on device (same GPU as weight)
     __nv_bfloat16* had_scratch       = nullptr; // [max_M, K] per-GPU transform scratch
+    // Optional pre-decoded GPU U27_1 weights (for fast DP4A GEMV / simpler dequant; raw may be null then):
+    int8_t*        u27_q             = nullptr; // signed int8 code [-13..13], [N, K] row-major
+    uint8_t*       u27_d             = nullptr; // fp16 block scales (2 bytes each), [N, K/128]
 };
 
 // Block-normalized Sylvester-Walsh-Hadamard input transform: y = H_block(signs .* x), F32 -> BF16 or in-place F32.
@@ -183,6 +186,14 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
                        int64_t total_elems, cudaStream_t stream);
+// Decode raw U27_1 blocks (80B / 128 weights) into signed int8 codes + fp16 block scales on GPU.
+void nc_u27_1_decode_to_i8(const uint8_t* raw, int8_t* q, uint8_t* scale_half,
+                           int64_t nblocks, cudaStream_t stream);
+// Dequant pre-decoded U27_1 int8 codes + fp16 scales into BF16/F16 for prefill GEMM.
+void nc_dequant_u27d_to_bf16(const int8_t* q, const uint8_t* scale_half, __nv_bfloat16* dst,
+                             int64_t total_elems, cudaStream_t stream);
+void nc_dequant_u27d_to_f16(const int8_t* q, const uint8_t* scale_half, __half* dst,
+                            int64_t total_elems, cudaStream_t stream);
 
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
@@ -349,6 +360,8 @@ struct GpuExpertGroup {
     const uint8_t* w2_scale;
     int32_t tok_offset;
     int32_t count;        // 1..8 tokens in this group
+    uint8_t q1 = 0;       // tiered TernaryNet host qtype selector: 0=T3_2_D, 1=U9_2_D
+    uint8_t q2 = 0;
 };
 
 void nc_mxfp4_experts_gpu_grouped(
@@ -387,6 +400,32 @@ void nc_mxfp4_experts_gpu_tc(
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream,
     int tc_mode_override = -1);
+
+// Tiered TernaryNet pre-decoded experts (T3_2_D / U9_2_D) batched GPU decode path.
+void nc_tier_experts_gpu_batched(const __nv_bfloat16* latent_in, int n_tokens,
+                                 const uint8_t* const* d_w1_ptrs,
+                                 const uint8_t* const* d_w2_ptrs,
+                                 const uint8_t* d_q1, const uint8_t* d_q2,
+                                 const int32_t* d_tok_idx, const float* d_weights,
+                                 __nv_bfloat16* inter_scratch,
+                                 uint8_t* latent_act_scratch, uint8_t* inter_act_scratch,
+                                 float* latent_accum,
+                                 int n_tasks, int latent_dim, int inter_dim,
+                                 float clamp_scale, cudaStream_t stream,
+                                 int down_hadamard_block = 0,
+                                 const float* d_down_hadamard_signs = nullptr,
+                                 const uint8_t* latent_act_pre = nullptr);
+void nc_tier_experts_gpu_grouped(const uint8_t* latent_act_img,
+                                 const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+                                 const int32_t* d_task_tok, const float* d_task_wt,
+                                 __nv_bfloat16* inter_scratch,
+                                 uint8_t* grouped_latent_scratch, uint8_t* inter_act_scratch,
+                                 float* latent_accum,
+                                 int latent_dim, int inter_dim, float clamp_scale,
+                                 int down_hadamard_block, const float* d_down_hadamard_signs,
+                                 cudaStream_t stream);
+// F32 -> Q8_1 activation image quantization (for tiered expert folded latent transform).
+void nc_quant_f32_to_act_img(const float* x, uint8_t* act_img, int M, int K, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

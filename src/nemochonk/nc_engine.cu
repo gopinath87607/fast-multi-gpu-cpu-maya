@@ -108,7 +108,8 @@ struct HostExpertSlice {
     // Tiered expert stacks: stack row indices and raw byte sizes for parallel file loading.
     int stack_row1 = -1;
     int stack_row2 = -1;
-    size_t raw1 = 0, raw2 = 0;
+    size_t raw1 = 0, raw2 = 0;   // on-disk raw byte sizes (for stack slicing)
+    size_t dec1 = 0, dec2 = 0;   // pre-decoded host arena byte sizes
 };
 
 #if !defined(_WIN32)
@@ -594,6 +595,8 @@ struct alignas(16) GpuTaskPacket {
     const uint8_t* s2_ptrs[MAX_K];
     int32_t        tok_idx[MAX_K];
     float          weights[MAX_K];
+    uint8_t        q1[MAX_K];
+    uint8_t        q2[MAX_K];
 };
 
 struct GpuCtx {
@@ -1774,7 +1777,22 @@ struct NcEngine::Impl {
                             mp->slot_to_expert[(size_t)s] = re;
                             mp->expert_to_slot[(size_t)re] = s;
                             mp->slot_last_use[(size_t)s] = ++mp->lru_clock;
-                            if (mp->host_arena.cuda_pinned && g.copy_stream != nullptr) {
+                            if (mp->tiered_experts) {
+                                uint8_t* dst = mp->gpu_slot_base(s, mp->eb);
+                                const auto& sl = mp->slices[(size_t)re];
+                                ce = cudaMemcpy(dst, mp->host_arena.get() + sl.w1_off, sl.dec1,
+                                                cudaMemcpyHostToDevice);
+                                if (ce != cudaSuccess) {
+                                    gerr[(size_t)gi] = std::string("CUDA error in borrow_end_all(tiered w1): ") + cudaGetErrorString(ce);
+                                    return;
+                                }
+                                ce = cudaMemcpy(dst + mp->eb.w1_packed, mp->host_arena.get() + sl.w2_off, sl.dec2,
+                                                cudaMemcpyHostToDevice);
+                                if (ce != cudaSuccess) {
+                                    gerr[(size_t)gi] = std::string("CUDA error in borrow_end_all(tiered w2): ") + cudaGetErrorString(ce);
+                                    return;
+                                }
+                            } else if (mp->host_arena.cuda_pinned && g.copy_stream != nullptr) {
                                 ce = cudaMemcpyAsync(mp->gpu_slot_base(s, mp->eb), mp->host_w1_p(re),
                                                      mp->eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
                                 if (ce != cudaSuccess) {
@@ -3227,6 +3245,25 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool upload_u27_decoded(GpuCtx& g, const uint8_t* raw_host, size_t raw_bytes,
+                            int N, int K, NcLinearWeight& out, std::string& err) {
+        const size_t elems = (size_t)N * (size_t)K;
+        const size_t nblk = elems / 128u;
+        out.qtype = NcQuantType::U27_1;
+        out.raw = nullptr;
+        out.u27_q = g.dev_alloc<int8_t>(elems, err);
+        if (!out.u27_q) return false;
+        out.u27_d = g.dev_alloc<uint8_t>(nblk * 2u, err);
+        if (!out.u27_d) return false;
+        uint8_t* tmp = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&tmp, raw_bytes));
+        NC_CUDA_CHECK(cudaMemcpyAsync(tmp, raw_host, raw_bytes, cudaMemcpyHostToDevice, g.stream));
+        nc_u27_1_decode_to_i8(tmp, out.u27_q, out.u27_d, (int64_t)nblk, g.stream);
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+        NC_CUDA_CHECK(cudaFree(tmp));
+        return true;
+    }
+
     bool gguf_upload_linear(GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
                             std::string& err, bool track_prefill_deq = true) {
         out = NcLinearWeight{};
@@ -3276,6 +3313,16 @@ struct NcEngine::Impl {
         }
         std::vector<uint8_t> buf(nb);
         if (!gguf.read_tensor(name, buf.data(), nb, err)) return false;
+        if (qt == NcQuantType::U27_1) {
+            if ((K & 127) != 0 || (nb % (size_t)(K / 128 * 80)) != 0) {
+                err = "GGUF " + name + ": unsupported U27_1 geometry for decoded upload";
+                return false;
+            }
+            if (!upload_u27_decoded(g, buf.data(), nb, N, K, out, err)) return false;
+            kquant_linear_count++;
+            if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
+            return true;
+        }
         out.qtype = qt;
         out.raw = g.dev_alloc<uint8_t>(nb, err);
         if (!out.raw) return false;
@@ -3343,6 +3390,14 @@ struct NcEngine::Impl {
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
             if (!out.bf16) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), total_b, cudaMemcpyHostToDevice));
+        } else if (qt == NcQuantType::U27_1) {
+            if ((K & 127) != 0) {
+                err = "GGUF stacked U27_1 K not aligned to 128";
+                return false;
+            }
+            if (!upload_u27_decoded(g, buf.data(), total_b, total_N, K, out, err)) return false;
+            kquant_linear_count += (int)items.size();
+            g.max_deq_elems = std::max(g.max_deq_elems, (size_t)total_N * (size_t)K);
         } else {
             out.raw = g.dev_alloc<uint8_t>(total_b, err);
             if (!out.raw) return false;
@@ -3546,6 +3601,25 @@ struct NcEngine::Impl {
             m.expert_to_slot.assign((size_t)E, -1);
             m.expert_hits.assign((size_t)E, 0);
             m.eprof_hits.assign((size_t)E, 0);
+            auto hq = [](NcQuantType q) -> NcQuantType {
+                if (q == NcQuantType::T3_2) return NcQuantType::T3_2_D;
+                if (q == NcQuantType::U9_2) return NcQuantType::U9_2_D;
+                return q;
+            };
+            const size_t r1a = (size_t)I * nc_qtype_row_bytes(hq(tu0->qtype), L);
+            const size_t r1b = (size_t)I * nc_qtype_row_bytes(hq(tu1->qtype), L);
+            const size_t r2a = (size_t)L * nc_qtype_row_bytes(hq(td0->qtype), I);
+            const size_t r2b = (size_t)L * nc_qtype_row_bytes(hq(td1->qtype), I);
+            if (!r1a || !r1b || !r2a || !r2b) {
+                err = "unsupported tiered GGUF expert host geometry in " + bpref;
+                return false;
+            }
+            const size_t r1 = std::max(r1a, r1b), r2 = std::max(r2a, r2b);
+            m.eb = ExpertBytes{};
+            m.eb.raw_w1 = r1;
+            m.eb.raw_w2 = r2;
+            m.eb.w1_packed = (r1 + 15u) & ~size_t(15);
+            m.eb.w2_packed = (r2 + 15u) & ~size_t(15);
             return true;
         }
 
@@ -3650,6 +3724,23 @@ struct NcEngine::Impl {
                 err = "unsupported tiered GGUF expert qtype";
                 return false;
             }
+            auto to_host_qtype = [](NcQuantType q) -> NcQuantType {
+                if (q == NcQuantType::T3_2) return NcQuantType::T3_2_D;
+                if (q == NcQuantType::U9_2) return NcQuantType::U9_2_D;
+                return q;
+            };
+            const NcQuantType h_up_lo = to_host_qtype(tu0->qtype);
+            const NcQuantType h_up_hi = to_host_qtype(tu1->qtype);
+            const NcQuantType h_dn_lo = to_host_qtype(td0->qtype);
+            const NcQuantType h_dn_hi = to_host_qtype(td1->qtype);
+            const size_t hrb_up_lo = nc_qtype_row_bytes(h_up_lo, L);
+            const size_t hrb_up_hi = nc_qtype_row_bytes(h_up_hi, L);
+            const size_t hrb_dn_lo = nc_qtype_row_bytes(h_dn_lo, I);
+            const size_t hrb_dn_hi = nc_qtype_row_bytes(h_dn_hi, I);
+            if (!hrb_up_lo || !hrb_up_hi || !hrb_dn_lo || !hrb_dn_hi) {
+                err = "unsupported tiered GGUF host expert qtype";
+                return false;
+            }
             std::vector<int> up_lo, up_hi, down_lo, down_hi;
             auto parse_pair = [&](const std::string& nm_lo, const std::string& nm_hi,
                                   std::vector<int>& lo, std::vector<int>& hi,
@@ -3726,51 +3817,55 @@ struct NcEngine::Impl {
                 sl.fmt = ExpertFmt::KQUANT;
                 if (up_lo[(size_t)e] >= 0) {
                     up_in_lo[(size_t)e] = 1;
-                    sl.q1 = tu0->qtype;
+                    sl.q1 = h_up_lo;
                     sl.stack_row1 = up_lo[(size_t)e];
                     sl.raw1 = (size_t)I * rb_up_lo;
+                    sl.dec1 = (size_t)I * hrb_up_lo;
                     sl.w1_row_scale = m.up_scale_lo.data() + (size_t)sl.stack_row1 * (size_t)I;
                 } else {
-                    sl.q1 = tu1->qtype;
+                    sl.q1 = h_up_hi;
                     sl.stack_row1 = up_hi[(size_t)e];
                     sl.raw1 = (size_t)I * rb_up_hi;
+                    sl.dec1 = (size_t)I * hrb_up_hi;
                     sl.w1_row_scale = m.up_scale_hi.data() + (size_t)sl.stack_row1 * (size_t)I;
                 }
                 if (down_lo[(size_t)e] >= 0) {
                     down_in_lo[(size_t)e] = 1;
-                    sl.q2 = td0->qtype;
+                    sl.q2 = h_dn_lo;
                     sl.stack_row2 = down_lo[(size_t)e];
                     sl.raw2 = (size_t)L * rb_dn_lo;
+                    sl.dec2 = (size_t)L * hrb_dn_lo;
                     sl.w2_row_scale = m.down_scale_lo.data() + (size_t)sl.stack_row2 * (size_t)L;
                 } else {
-                    sl.q2 = td1->qtype;
+                    sl.q2 = h_dn_hi;
                     sl.stack_row2 = down_hi[(size_t)e];
                     sl.raw2 = (size_t)L * rb_dn_hi;
+                    sl.dec2 = (size_t)L * hrb_dn_hi;
                     sl.w2_row_scale = m.down_scale_hi.data() + (size_t)sl.stack_row2 * (size_t)L;
                 }
                 sl.w1_off = cur_off;
-                cur_off = (cur_off + sl.raw1 + 63u) & ~size_t(63);
+                cur_off = (cur_off + sl.dec1 + 63u) & ~size_t(63);
                 sl.w2_off = cur_off;
-                cur_off = (cur_off + sl.raw2 + 63u) & ~size_t(63);
-                sl.nbytes = sl.raw1 + sl.raw2;
-                max_r1 = std::max(max_r1, sl.raw1);
-                max_r2 = std::max(max_r2, sl.raw2);
+                cur_off = (cur_off + sl.dec2 + 63u) & ~size_t(63);
+                sl.nbytes = sl.dec1 + sl.dec2;
+                max_r1 = std::max(max_r1, sl.dec1);
+                max_r2 = std::max(max_r2, sl.dec2);
             }
             m.eb = ExpertBytes{};
             m.eb.raw_w1 = max_r1;
             m.eb.raw_w2 = max_r2;
             m.eb.w1_packed = (max_r1 + 15u) & ~size_t(15);
             m.eb.w2_packed = (max_r2 + 15u) & ~size_t(15);
-            m.vram_slots = 0;
-            m.active_vram_slots = 0;
+            m.vram_slots = std::min(std::max(0, slots), E);
+            m.active_vram_slots = m.vram_slots;
             m.peer_vram_slots = 0;
             m.lent_experts.clear();
-            m.slot_to_expert.clear();
-            m.slot_last_use.clear();
+            m.slot_to_expert.assign((size_t)m.vram_slots, -1);
+            m.slot_last_use.assign((size_t)m.vram_slots, 0);
             m.peer_expert_to_slot.assign((size_t)E, -1);
             m.peer_slot_to_expert.clear();
             m.expert_to_slot.assign((size_t)E, -1);
-            m.pinned_mxfp4_no_host = true;
+            m.pinned_mxfp4_no_host = false;
             m.lru_clock = 1;
 
             m.host_arena_bytes = cur_off;
@@ -3782,21 +3877,47 @@ struct NcEngine::Impl {
             m.host_numa_node = m.host_arena.numa_bound_node;
             record_host_numa_alloc(m.host_arena.numa_bound_node, m.host_arena.numa_interleaved, cur_off);
 
-            const int n_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
+            const int n_thr = std::min(28, std::max(1, (int)std::thread::hardware_concurrency()));
+            const size_t max_raw1 = std::max((size_t)I * rb_up_lo, (size_t)I * rb_up_hi);
+            const size_t max_raw2 = std::max((size_t)L * rb_dn_lo, (size_t)L * rb_dn_hi);
             std::vector<std::string> terrs((size_t)n_thr);
             std::vector<std::thread> threads;
             threads.reserve((size_t)n_thr);
             for (int t = 0; t < n_thr; ++t) {
                 threads.emplace_back([&, t]() {
+                    std::vector<uint8_t> raw_up, raw_dn;
                     for (int e = t; e < E; e += n_thr) {
                         const auto& sl = m.slices[(size_t)e];
                         const std::string& up_tn = up_in_lo[(size_t)e] ? m.gguf_up_exps : m.gguf_up_exps_hi;
                         const std::string& dn_tn = down_in_lo[(size_t)e] ? m.gguf_down_exps : m.gguf_down_exps_hi;
+                        const NcQuantType rq1 = up_in_lo[(size_t)e] ? tu0->qtype : tu1->qtype;
+                        const NcQuantType rq2 = down_in_lo[(size_t)e] ? td0->qtype : td1->qtype;
                         std::string lerr;
-                        if (!gguf.read_slice(up_tn, (uint64_t)sl.stack_row1 * sl.raw1,
-                                             m.host_arena.get() + sl.w1_off, sl.raw1, lerr) ||
-                            !gguf.read_slice(dn_tn, (uint64_t)sl.stack_row2 * sl.raw2,
-                                             m.host_arena.get() + sl.w2_off, sl.raw2, lerr)) {
+                        if (rq1 != sl.q1) {
+                            if (raw_up.size() < max_raw1) raw_up.resize(max_raw1);
+                            if (!gguf.read_slice(up_tn, (uint64_t)sl.stack_row1 * sl.raw1,
+                                                 raw_up.data(), sl.raw1, lerr)) {
+                                terrs[(size_t)t] = lerr;
+                                return;
+                            }
+                            nc_ternary_convert_rows_cpu(rq1, raw_up.data(), sl.w1_row_scale,
+                                                        m.host_arena.get() + sl.w1_off, I, L);
+                        } else if (!gguf.read_slice(up_tn, (uint64_t)sl.stack_row1 * sl.raw1,
+                                                    m.host_arena.get() + sl.w1_off, sl.raw1, lerr)) {
+                            terrs[(size_t)t] = lerr;
+                            return;
+                        }
+                        if (rq2 != sl.q2) {
+                            if (raw_dn.size() < max_raw2) raw_dn.resize(max_raw2);
+                            if (!gguf.read_slice(dn_tn, (uint64_t)sl.stack_row2 * sl.raw2,
+                                                 raw_dn.data(), sl.raw2, lerr)) {
+                                terrs[(size_t)t] = lerr;
+                                return;
+                            }
+                            nc_ternary_convert_rows_cpu(rq2, raw_dn.data(), sl.w2_row_scale,
+                                                        m.host_arena.get() + sl.w2_off, L, I);
+                        } else if (!gguf.read_slice(dn_tn, (uint64_t)sl.stack_row2 * sl.raw2,
+                                                    m.host_arena.get() + sl.w2_off, sl.raw2, lerr)) {
                             terrs[(size_t)t] = lerr;
                             return;
                         }
@@ -3805,7 +3926,41 @@ struct NcEngine::Impl {
             }
             for (auto& th : threads) th.join();
             for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
+            // Row scales are folded into the decoded block scales during host conversion.
+            for (auto& sl : m.slices) {
+                if (sl.q1 == NcQuantType::T3_2_D || sl.q1 == NcQuantType::U9_2_D) sl.w1_row_scale = nullptr;
+                if (sl.q2 == NcQuantType::T3_2_D || sl.q2 == NcQuantType::U9_2_D) sl.w2_row_scale = nullptr;
+            }
             m.host_arena.pin_cuda();
+            if (m.vram_slots > 0) {
+                std::vector<int> ord((size_t)E);
+                std::iota(ord.begin(), ord.end(), 0);
+                sort_hot_expert_order(m.eprof_layer_idx, ord, E);
+                for (int s = 0; s < m.vram_slots; ++s) {
+                    const int e = ord[(size_t)s];
+                    m.expert_to_slot[(size_t)e] = s;
+                    m.slot_to_expert[(size_t)s] = e;
+                    m.slot_last_use[(size_t)s] = 1;
+                    if (e < (int)m.expert_hits.size()) m.expert_hits[(size_t)e] = 2u;
+                }
+                cudaSetDevice(g.dev_id);
+                if (pre_pool != nullptr) {
+                    m.d_expert_pool = pre_pool;
+                    m.gpu_slot_stride = pre_stride;
+                } else {
+                    m.gpu_slot_stride = m.eb.total();
+                    m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)m.vram_slots * m.gpu_slot_stride, err);
+                    if (!m.d_expert_pool) return false;
+                }
+                for (int s = 0; s < m.vram_slots; ++s) {
+                    const int e = m.slot_to_expert[(size_t)s];
+                    const auto& sl = m.slices[(size_t)e];
+                    uint8_t* dst = m.gpu_slot_base(s, m.eb);
+                    NC_CUDA_CHECK(cudaMemcpy(dst, m.host_arena.get() + sl.w1_off, sl.dec1, cudaMemcpyHostToDevice));
+                    NC_CUDA_CHECK(cudaMemcpy(dst + m.eb.w1_packed, m.host_arena.get() + sl.w2_off,
+                                             sl.dec2, cudaMemcpyHostToDevice));
+                }
+            }
             return true;
         }
         m.vram_slots = std::min(slots, E);
@@ -4447,10 +4602,13 @@ struct NcEngine::Impl {
         cg.w1_scale = m.host_w1_s(e);
         cg.w2_packed = m.host_w2_p(e);
         cg.w2_scale = m.host_w2_s(e);
-        cg.w1_row_scale = m.host_w1_rowscale(e);
-        cg.w2_row_scale = m.host_w2_rowscale(e);
+        const bool dec_w1 = (cg.w1_qtype == NcQuantType::T3_2_D || cg.w1_qtype == NcQuantType::U9_2_D);
+        const bool dec_w2 = (cg.w2_qtype == NcQuantType::T3_2_D || cg.w2_qtype == NcQuantType::U9_2_D);
+        cg.w1_row_scale = dec_w1 ? nullptr : m.host_w1_rowscale(e);
+        cg.w2_row_scale = dec_w2 ? nullptr : m.host_w2_rowscale(e);
         const bool ternary_w2 = (cg.fmt == ExpertFmt::KQUANT) &&
-            (cg.w2_qtype == NcQuantType::T3_2 || cg.w2_qtype == NcQuantType::U9_2);
+            (cg.w2_qtype == NcQuantType::T3_2 || cg.w2_qtype == NcQuantType::U9_2 ||
+             cg.w2_qtype == NcQuantType::T3_2_D || cg.w2_qtype == NcQuantType::U9_2_D);
         if (ternary_w2 && m.down_exps_hadamard_block > 0 && m.down_exps_hadamard_signs != nullptr) {
             cg.w2_hadamard_block = m.down_exps_hadamard_block;
             cg.w2_hadamard_signs = m.down_exps_hadamard_signs;
@@ -4488,13 +4646,18 @@ struct NcEngine::Impl {
         nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
                            T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
         nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8);
-        uint8_t* lat_q8_out = (T == 1 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
+        const bool tiered_fold_lat = (m.tiered_experts && m.up_exps_hadamard_block > 0);
+        uint8_t* lat_q8_out = ((T == 1 || m.tiered_experts) && m.is_kquant && !tiered_fold_lat)
+                              ? g.d_moe_lat_q8 : nullptr;
         nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out);
         if (m.up_exps_hadamard_block > 0) {
             // Prism Hadamard-folded expert up_exps reads H(signs .* latent); shared by all routed experts/tokens.
             const float* d_signs = g.had_signs_for(L);
             if (d_signs) {
                 nc_hadamard_transform_f32_inplace(d_latf, T, L, m.up_exps_hadamard_block, d_signs, g.stream);
+            }
+            if (tiered_fold_lat) {
+                nc_quant_f32_to_act_img(d_latf, g.d_moe_lat_q8, T, L, g.stream);
             }
         }
 
@@ -4630,6 +4793,8 @@ struct NcEngine::Impl {
                         hp->s2_ptrs[gcnt] = m.gpu_w2_s(slot, m.eb);
                         hp->tok_idx[gcnt] = 0;
                         hp->weights[gcnt] = wt;
+                        hp->q1[gcnt] = (m.host_w1_qtype(e) == NcQuantType::U9_2_D) ? 1u : 0u;
+                        hp->q2[gcnt] = (m.host_w2_qtype(e) == NcQuantType::U9_2_D) ? 1u : 0u;
                     } else {
                         g.h_w1_ptrs[gcnt] = m.gpu_w1_p(slot, m.eb);
                         g.h_s1_ptrs[gcnt] = m.gpu_w1_s(slot, m.eb);
@@ -4703,6 +4868,8 @@ struct NcEngine::Impl {
                 if (peer.active()) g.peer_buckets[(size_t)e].clear();
                 g.cpu_buckets[(size_t)e].clear();
             }
+            int tier_gpu_tasks = 0;
+            const int tier_cap = (m.tiered_experts && T > 1) ? (int)NC_TIER_GPU_TASK_CAP : INT_MAX;
             for (int t = 0; t < T; ++t) {
                 for (int k = 0; k < K; ++k) {
                     int e = g.h_topk_ids[t * K + k];
@@ -4710,7 +4877,16 @@ struct NcEngine::Impl {
                     stats.total_expert_lookups++;
                     m.expert_hits[(size_t)e]++;
                     if ((size_t)e < m.eprof_hits.size()) m.eprof_hits[(size_t)e]++;
-                    int slot = m.expert_to_slot[(size_t)e];
+                    const int actual_slot = m.expert_to_slot[(size_t)e];
+                    int slot = actual_slot;
+                    if (m.tiered_experts && T > 1) {
+                        if (actual_slot >= 0 && tier_gpu_tasks < tier_cap) {
+                            ++tier_gpu_tasks;
+                        } else {
+                            slot = -1;
+                            if (actual_slot >= 0) m.slot_last_use[(size_t)actual_slot] = ++m.lru_clock;
+                        }
+                    }
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
                     if (slot >= 0) {
@@ -4730,7 +4906,8 @@ struct NcEngine::Impl {
                     }
                 }
             }
-            if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
+            if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                !(m.tiered_experts && T > 1)) {
                 const int max_cands = (T >= 32) ? MoeLayerWeights::MAX_PROMO_BATCH : 1;
                 std::vector<std::pair<uint32_t, int>> hot;
                 hot.reserve(32);
@@ -4862,8 +5039,8 @@ struct NcEngine::Impl {
                     for (const auto& kv : cold_list) {
                         int e = kv.second;
                         const auto& cb = g.cpu_buckets[(size_t)e];
-                        for (size_t i = 0; i < cb.size(); i += 8) {
-                            int c = (int)std::min<size_t>(8, cb.size() - i);
+                        for (size_t i = 0; i < cb.size(); i += NC_CPU_MAX_GROUP_TOKS) {
+                            int c = (int)std::min<size_t>(NC_CPU_MAX_GROUP_TOKS, cb.size() - i);
                             CpuExpertGroup cg;
                             fill_cpu_expert_group(cg, m, e);
                             cg.count = c;
@@ -4913,8 +5090,8 @@ struct NcEngine::Impl {
                             if (cpu_taken + c > cpu_budget && cpu_taken > 0) break;
                             if (c > cpu_group_max && cpu_taken == 0) break;
                             const auto& cb = g.cpu_buckets[(size_t)e];
-                            for (size_t i = 0; i < cb.size(); i += 8) {
-                                int ch = (int)std::min<size_t>(8, cb.size() - i);
+                            for (size_t i = 0; i < cb.size(); i += NC_CPU_MAX_GROUP_TOKS) {
+                                int ch = (int)std::min<size_t>(NC_CPU_MAX_GROUP_TOKS, cb.size() - i);
                                 CpuExpertGroup cg;
                                 fill_cpu_expert_group(cg, m, e);
                                 cg.count = ch;
@@ -5022,6 +5199,8 @@ struct NcEngine::Impl {
                             grp.w2_scale   = m.gpu_w2_s(slot, m.eb);
                             grp.tok_offset = tok_off;
                             grp.count      = c;
+                            grp.q1 = (m.host_w1_qtype(e) == NcQuantType::U9_2_D) ? 1u : 0u;
+                            grp.q2 = (m.host_w2_qtype(e) == NcQuantType::U9_2_D) ? 1u : 0u;
                             g.h_groups[grp_cnt++] = grp;
                             if (c > max_grp_c) max_grp_c = c;
                             for (int j = 0; j < c; ++j) {
@@ -5056,8 +5235,8 @@ struct NcEngine::Impl {
                     }
                     const auto& cb = g.cpu_buckets[(size_t)e];
                     if (!cb.empty()) {
-                        for (size_t i = 0; i < cb.size(); i += 8) {
-                            int c = (int)std::min<size_t>(8, cb.size() - i);
+                        for (size_t i = 0; i < cb.size(); i += NC_CPU_MAX_GROUP_TOKS) {
+                            int c = (int)std::min<size_t>(NC_CPU_MAX_GROUP_TOKS, cb.size() - i);
                             CpuExpertGroup cg;
                             fill_cpu_expert_group(cg, m, e);
                             cg.count     = c;
@@ -5404,7 +5583,27 @@ struct NcEngine::Impl {
             const int32_t*        dp_tk = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].tok_idx : g.d_task_tok;
             const float*          dp_wt = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].weights : g.d_task_wt;
 
-            if (m.is_kquant) {
+            if (m.tiered_experts) {
+                const float* d_down_signs = (m.down_exps_hadamard_block > 1)
+                    ? g.had_signs_for(I) : nullptr;
+                if (!plan.use_grouped_gpu) {
+                    const uint8_t* dq1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].q1 : nullptr;
+                    const uint8_t* dq2 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].q2 : nullptr;
+                    nc_tier_experts_gpu_batched(
+                        g.d_latent_in, T, dp_w1, dp_w2, dq1, dq2, dp_tk, dp_wt,
+                        g.d_moe_inter, g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                        plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream,
+                        m.down_exps_hadamard_block, d_down_signs,
+                        (T == 1) ? g.d_moe_lat_q8 : nullptr);
+                } else {
+                    nc_tier_experts_gpu_grouped(
+                        g.d_moe_lat_q8, g.d_groups, plan.n_gpu_groups, plan.n_gpu_tasks,
+                        g.d_task_tok, g.d_task_wt, g.d_moe_inter,
+                        g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
+                        L, I, cfg.clamp_scale,
+                        m.down_exps_hadamard_block, d_down_signs, g.stream);
+                }
+            } else if (m.is_kquant) {
                 if (!plan.use_grouped_gpu) {
                     nc_kquant_experts_gpu_batched(
                         m.w1_qtype, m.w2_qtype, g.d_latent_in, T,
@@ -5561,14 +5760,27 @@ struct NcEngine::Impl {
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
+                uint8_t* slot_dst = m.gpu_slot_base(victim_slot, m.eb);
                 if (m.host_arena.cuda_pinned) {
-                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                    m.host_w1_p(cand), m.eb.total(),
-                                    cudaMemcpyHostToDevice, g.copy_stream);
+                    if (m.tiered_experts) {
+                        const auto& sl = m.slices[(size_t)cand];
+                        cudaMemcpyAsync(slot_dst, m.host_arena.get() + sl.w1_off, sl.dec1,
+                                        cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(slot_dst + m.eb.w1_packed, m.host_arena.get() + sl.w2_off, sl.dec2,
+                                        cudaMemcpyHostToDevice, g.copy_stream);
+                    } else {
+                        cudaMemcpyAsync(slot_dst, m.host_w1_p(cand), m.eb.total(),
+                                        cudaMemcpyHostToDevice, g.copy_stream);
+                    }
                 } else {
-                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                    g.h_promo_ring[ri], m.eb.total(),
+                    if (m.tiered_experts) {
+                        const auto& sl = m.slices[(size_t)cand];
+                        std::memcpy(g.h_promo_ring[ri], m.host_arena.get() + sl.w1_off, sl.dec1);
+                        std::memcpy(g.h_promo_ring[ri] + m.eb.w1_packed, m.host_arena.get() + sl.w2_off, sl.dec2);
+                    } else {
+                        std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                    }
+                    cudaMemcpyAsync(slot_dst, g.h_promo_ring[ri], m.eb.total(),
                                     cudaMemcpyHostToDevice, g.copy_stream);
                     cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                     g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
@@ -6946,10 +7158,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         auto gpu_moes = impl_->gpu_moes_for(gi, placement_);
         size_t sum_eb = 0;
-        bool any_tiered_experts = false;
         for (auto* mp : gpu_moes) {
             sum_eb += mp->eb.total();
-            if (mp->tiered_experts) any_tiered_experts = true;
         }
 
         size_t deq_need = 0;
@@ -6986,7 +7196,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             ? std::min(free_b - reserve_b - g.prefill_layout.total_bytes, cap_b) : 0;
         int slots_if_borrow = (sum_eb > 0) ? std::min(cfg_.num_experts, (int)(avail_after_perm / sum_eb)) : 0;
         int slots_no_borrow = (sum_eb > 0) ? std::min(cfg_.num_experts, (int)(avail_no_borrow / sum_eb))  : 0;
-        int cand_tail_k = (!any_tiered_experts && opts.borrow && Tmax > g.perm_T && !gpu_moes.empty() && sum_eb > 0 && slots_no_borrow < cfg_.num_experts)
+        int cand_tail_k = (opts.borrow && Tmax > g.perm_T && !gpu_moes.empty() && sum_eb > 0 && slots_no_borrow < cfg_.num_experts)
             ? compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_eb, slots_if_borrow) : 0;
 
         if (stream_bytes > 0) {
@@ -7021,13 +7231,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (opts.vram_experts_cap_gib >= 0.0) avail_b = std::min(avail_b, cap_b);
 
         int slots_per_layer = 0;
-        if (!any_tiered_experts && !gpu_moes.empty() && sum_eb > 0) {
+        if (!gpu_moes.empty() && sum_eb > 0) {
             slots_per_layer = std::min(cfg_.num_experts, (int)(avail_b / sum_eb));
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
 
         size_t layer_off = 0;
-        if (!any_tiered_experts && cand_tail_k > 0 && slots_per_layer >= 2) {
+        if (cand_tail_k > 0 && slots_per_layer >= 2) {
             int real_tail_k = compute_borrow_tail_k(g.prefill_layout.total_bytes, sum_eb, slots_per_layer);
             if (real_tail_k > 0) {
                 g.borrow_active = true;

@@ -122,6 +122,32 @@ k_quant_bf16_to_act_img(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+__global__ void __launch_bounds__(128, 8)
+k_quant_f32_to_act_img(const float* __restrict__ x,
+                       uint8_t* __restrict__ act_img,
+                       int M, int K, size_t col_bytes, size_t dsz) {
+    const int nb = K >> 5;
+    const int blk_idx = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk_idx >= M * nb) return;
+    const int t = blk_idx / nb;
+    const int b = blk_idx - t * nb;
+    const float v = __ldg(x + (int64_t)t * K + (b << 5) + lane);
+    const float amax = kq_warp_max(fabsf(v));
+    const bool live = amax >= 1e-30f;
+    const float id = live ? (127.0f / amax) : 0.0f;
+    const float r = fminf(127.0f, fmaxf(-127.0f, v * id));
+    const int q = __float2int_rn(r);
+    const int sum_q = kq_warp_sum_i32(q);
+    uint8_t* xc = act_img + (size_t)t * col_bytes;
+    reinterpret_cast<int8_t*>(xc)[(b << 5) + lane] = (int8_t)q;
+    if (lane == 0) {
+        const float d = live ? (amax / 127.0f) : 0.0f;
+        reinterpret_cast<float*>(xc + K)[b] = d;
+        reinterpret_cast<float*>(xc + K + dsz)[b] = d * (float)sum_q;
+    }
+}
+
 // ============================================================================
 template <bool Smem, typename T>
 __device__ __forceinline__ T kq_ld_act(const T* p) {
@@ -433,14 +459,24 @@ __device__ __forceinline__ int kq_trit_digit(int b, int n) {
 struct KqU27LaneMap {
     int off0, off1, digbase;
     bool use_qh;
+    int pw_qs, pw_qh0, pw_qh1;
 };
 
 __device__ __forceinline__ KqU27LaneMap kq_u27_lane_map(int lane) {
-    if (lane < 20)       return {lane & 3, 4, lane >> 2, false};
-    else if (lane < 24)  return {16, 2, lane - 20, false};
-    else if (lane < 28)  return {17, 2, lane - 24, false};
-    else if (lane < 30)  return {16 + (lane - 28), 2, 4, false};
-    else                 return {0, 0, lane - 30, true};
+    static constexpr int kPw[5] = {1, 3, 9, 27, 81};
+    KqU27LaneMap m{};
+    if (lane < 20)       { m = {lane & 3, 4, lane >> 2, false, 0, 0, 0}; }
+    else if (lane < 24)  { m = {16, 2, lane - 20, false, 0, 0, 0}; }
+    else if (lane < 28)  { m = {17, 2, lane - 24, false, 0, 0, 0}; }
+    else if (lane < 30)  { m = {16 + (lane - 28), 2, 4, false, 0, 0, 0}; }
+    else                 { m = {0, 0, lane - 30, true, 0, 0, 0}; }
+    if (m.use_qh) {
+        m.pw_qh0 = kPw[m.digbase];
+        m.pw_qh1 = kPw[m.digbase + 2];
+    } else {
+        m.pw_qs = kPw[m.digbase];
+    }
+    return m;
 }
 
 __device__ __forceinline__ int kq_decode_part_trit_map(const uint8_t* qs, const uint8_t* qh, int c, const KqU27LaneMap& lm) {
@@ -448,8 +484,8 @@ __device__ __forceinline__ int kq_decode_part_trit_map(const uint8_t* qs, const 
     const int idx = lm.use_qh ? (c >> 1) : qs_off;
     const uint8_t* base = lm.use_qh ? qh : qs;
     const int b = (int)__ldg(base + idx);
-    const int n = lm.digbase + (lm.use_qh ? 2 * (c & 1) : 0);
-    return kq_trit_digit(b, n);
+    const int pw = lm.use_qh ? ((c & 1) ? lm.pw_qh1 : lm.pw_qh0) : lm.pw_qs;
+    return (((b * pw) & 0xFF) * 3) >> 8;
 }
 
 template <int NC, int R, bool Smem = false>
@@ -464,6 +500,7 @@ __device__ __forceinline__ void warp_dot_u27_1(const uint8_t* const (&wr)[R], in
         float dblk[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) dblk[r] = ld_f16_f32(wr[r] + boff);
+        #pragma unroll
         for (int c = 0; c < 4; ++c) {
             int code[R];
             #pragma unroll
@@ -483,8 +520,7 @@ __device__ __forceinline__ void warp_dot_u27_1(const uint8_t* const (&wr)[R], in
                     const float ad = kq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K + 4 * abl));
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        const int isum = kq_warp_sum_i32(code[r] * aq);
-                        if (lane == 0) acc[r][j] = fmaf(dblk[r] * ad, (float)isum, acc[r][j]);
+                        acc[r][j] = fmaf(dblk[r] * ad, (float)(code[r] * aq), acc[r][j]);
                     }
                 }
             }
@@ -552,6 +588,81 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
         }
     }
 
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < N) {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < M) {
+                        if constexpr (sizeof(OutT) == 4) {
+                            C[(int64_t)j * N + row] = acc[r][j];
+                        } else {
+                            C[(int64_t)j * N + row] = kq_f32_to_bf16(acc[r][j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pre-decoded U27_1 DP4A GEMV: int8 weight codes (-13..13) + fp16 block scales, Q8_1 activation image.
+template <int NC, int R, typename OutT, int WPB = 4>
+__global__ void __launch_bounds__(WPB * 32, 4)
+k_u27d_gemv(const int8_t* __restrict__ Q, const uint8_t* __restrict__ SD,
+            const uint8_t* __restrict__ act_img, OutT* __restrict__ C,
+            int M, int N, int K, size_t col_bytes) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * WPB + warp_id) * R;
+    if (row0 >= N) return;
+    const int nb  = K >> 7;
+    const int sub = lane >> 3;
+    const int8_t* qr[R];
+    const __half* dr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        qr[r] = Q + (size_t)rr * K;
+        dr[r] = reinterpret_cast<const __half*>(SD + (size_t)rr * nb * 2);
+    }
+    float acc[R][NC];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
+    #pragma unroll 1
+    for (int b = 0; b < nb; ++b) {
+        int wv[R];
+        float dw[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wv[r] = __ldg(reinterpret_cast<const int*>(qr[r] + (size_t)b * 128) + lane);
+            dw[r] = __half2float(__ldg(dr[r] + b));
+        }
+        const int a_off = (b << 7) + (lane << 2);
+        const int d_idx = (b << 2) + sub;
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < M) {
+                const uint8_t* xc = act_img + (size_t)j * col_bytes;
+                const int av = __ldg(reinterpret_cast<const int*>(xc + a_off));
+                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + d_idx);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int dot = STRATA_DP4A(wv[r], av, 0);
+                    acc[r][j] = fmaf((float)dot, dw[r] * ad, acc[r][j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int j = 0; j < NC; ++j)
+            if (j < M) acc[r][j] = kq_warp_sum(acc[r][j]);
     if (lane == 0) {
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -800,6 +911,47 @@ k_dequant_u27_1(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t
     dst[idx] = cvt_f32_dst<DstT>(d * (float)code);
 }
 
+// Decode raw U27_1 blocks (80B / 128 weights) -> signed int8 code [-13..13] + fp16 scale array.
+__global__ void __launch_bounds__(128, 8)
+k_decode_u27_1_i8(const uint8_t* __restrict__ src, int8_t* __restrict__ q,
+                  uint16_t* __restrict__ scale, int64_t nblk) {
+    const int64_t blk = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk >= nblk) return;
+    const uint8_t* p = src + blk * 80;
+    if (lane == 0) {
+        uint16_t h;
+        memcpy(&h, p, 2);
+        scale[blk] = h;
+    }
+    const KqU27LaneMap lm = kq_u27_lane_map(lane);
+    int8_t* out = q + blk * 128;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int ta = kq_decode_part_trit_map(p + 4,  p + 2,  c, lm);
+        const int tb = kq_decode_part_trit_map(p + 28, p + 52, c, lm);
+        const int tc = kq_decode_part_trit_map(p + 56, p + 54, c, lm);
+        out[32 * c + lane] = (int8_t)(9 * ta + 3 * tb + tc - 13);
+    }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(256, 4)
+k_dequant_u27d(const int8_t* __restrict__ q, const uint16_t* __restrict__ sc,
+               DstT* __restrict__ dst, int64_t total_elems) {
+    const int64_t i0 = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i0 >= total_elems) return;
+    const float d = ld_f16_f32(reinterpret_cast<const uint8_t*>(sc) + (i0 >> 7) * 2);
+    uint64_t raw;
+    memcpy(&raw, q + i0, 8);
+    int8_t v[8];
+    memcpy(v, &raw, 8);
+    DstT out[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) out[j] = cvt_f32_dst<DstT>((float)v[j] * d);
+    memcpy(dst + i0, out, 8 * sizeof(DstT));
+}
+
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
 k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nb) {
@@ -830,6 +982,124 @@ __global__ void k_kq_f32_to_bf16(const float* __restrict__ in, __nv_bfloat16* __
 __global__ void k_kq_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = kq_f32_to_bf16(__half2float(in[i]));
+}
+
+// ============================================================================
+// 4b. Tiered TernaryNet pre-decoded experts (T3_2_D / U9_2_D) GPU batched decode kernels
+// ============================================================================
+template <bool U9>
+__device__ __forceinline__ float tier_row_dot(const uint8_t* row, int K,
+                                              const uint8_t* xc, int lane) {
+    float acc = 0.0f;
+    if constexpr (!U9) {
+        const int nb = K >> 9;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 144u;
+            const float* scf = reinterpret_cast<const float*>(p);
+            const uint8_t* codes = p + 16;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint8_t byte = __ldg(codes + 32 * s + lane);
+                const int c0 = (int)(byte & 3u) - 1;
+                const int c1 = (int)((byte >> 2) & 3u) - 1;
+                const int c2 = (int)((byte >> 4) & 3u) - 1;
+                const int c3 = (int)((byte >> 6) & 3u) - 1;
+                const int w4 = (c0 & 0xFF) | ((c1 & 0xFF) << 8) | ((c2 & 0xFF) << 16) | ((c3 & 0xFF) << 24);
+                const int a_off = (b << 9) + (s << 7) + (lane << 2);
+                const int av = __ldg(reinterpret_cast<const int*>(xc + a_off));
+                const int blk32 = (b << 4) + (s << 2) + (lane >> 3);
+                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                const float ds = __ldg(scf + s);
+                acc = fmaf((float)STRATA_DP4A(w4, av, 0), ds * ad, acc);
+            }
+        }
+    } else {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 136u;
+            const float* scf = reinterpret_cast<const float*>(p);
+            const uint8_t* codes = p + 8;
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                uint16_t two;
+                memcpy(&two, codes + 64 * s + 2 * lane, 2);
+                const int c0 = (int)(two & 15u) - 4;
+                const int c1 = (int)((two >> 4) & 15u) - 4;
+                const int c2 = (int)((two >> 8) & 15u) - 4;
+                const int c3 = (int)((two >> 12) & 15u) - 4;
+                const int w4 = (c0 & 0xFF) | ((c1 & 0xFF) << 8) | ((c2 & 0xFF) << 16) | ((c3 & 0xFF) << 24);
+                const int a_off = (b << 8) + (s << 7) + (lane << 2);
+                const int av = __ldg(reinterpret_cast<const int*>(xc + a_off));
+                const int blk32 = (b << 3) + (s << 2) + (lane >> 3);
+                const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                const float ds = __ldg(scf + s);
+                acc = fmaf((float)STRATA_DP4A(w4, av, 0), ds * ad, acc);
+            }
+        }
+    }
+    return kq_warp_sum(acc);
+}
+
+template <int R>
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
+                      const uint8_t* const* __restrict__ w1_ptrs,
+                      const uint8_t* __restrict__ q1_qt,
+                      const int32_t* __restrict__ tok_idx,
+                      __nv_bfloat16* __restrict__ inter_out,
+                      int n_tasks, int L, int I, size_t col_bytes, float clamp_scale) {
+    const int task    = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * 4 + warp_id) * R;
+    if (task >= n_tasks || row0 >= I) return;
+    const int tok = tok_idx[task];
+    const uint8_t* xc = latent_act_img + (size_t)tok * col_bytes;
+    const uint8_t qt = __ldg(q1_qt + task);
+    const uint8_t* base = w1_ptrs[task];
+    const size_t rb = qt ? (size_t)(L >> 8) * 136u : (size_t)(L >> 9) * 144u;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < I) ? (row0 + r) : (I - 1);
+        const uint8_t* row = base + (size_t)rr * rb;
+        const float s = qt ? tier_row_dot<true>(row, L, xc, lane)
+                           : tier_row_dot<false>(row, L, xc, lane);
+        if (lane == 0 && (row0 + r) < I) {
+            inter_out[(int64_t)task * I + row0 + r] = kq_f32_to_bf16(kq_clamped_relu2(s, clamp_scale));
+        }
+    }
+}
+
+template <int R>
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
+                      const uint8_t* const* __restrict__ w2_ptrs,
+                      const uint8_t* __restrict__ q2_qt,
+                      const int32_t* __restrict__ tok_idx,
+                      const float* __restrict__ weights,
+                      float* __restrict__ latent_accum,
+                      int n_tasks, int L, int I, size_t col_bytes) {
+    const int task    = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * 4 + warp_id) * R;
+    if (task >= n_tasks || row0 >= L) return;
+    const int tok = tok_idx[task];
+    const float wt = weights[task];
+    const uint8_t* xc = inter_act_img + (size_t)task * col_bytes;
+    const uint8_t qt = __ldg(q2_qt + task);
+    const uint8_t* base = w2_ptrs[task];
+    const size_t rb = qt ? (size_t)(I >> 8) * 136u : (size_t)(I >> 9) * 144u;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int rr = (row0 + r < L) ? (row0 + r) : (L - 1);
+        const uint8_t* row = base + (size_t)rr * rb;
+        const float s = qt ? tier_row_dot<true>(row, I, xc, lane)
+                           : tier_row_dot<false>(row, I, xc, lane);
+        if (lane == 0 && (row0 + r) < L) {
+            atomicAdd(&latent_accum[(int64_t)tok * L + row0 + r], wt * s);
+        }
+    }
 }
 
 // ============================================================================
@@ -933,6 +1203,122 @@ k_gather_act_img(const uint8_t* __restrict__ src_img,
     uint4* dst = reinterpret_cast<uint4*>(dst_img + (size_t)task * col_bytes);
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t)gridDim.x * blockDim.x) {
         dst[i] = __ldg(src + i);
+    }
+}
+
+template <bool U9>
+__device__ __forceinline__ void tier_row_grouped_dot(const uint8_t* row, int K,
+                                                     const uint8_t* grouped_img, size_t col_bytes,
+                                                     int tok_offset, int cnt, int lane, float* acc) {
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+    if constexpr (!U9) {
+        const int nb = K >> 9;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 144u;
+            const float* scf = reinterpret_cast<const float*>(p);
+            const uint8_t* codes = p + 16;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint8_t byte = __ldg(codes + 32 * s + lane);
+                const int c0 = (int)(byte & 3u) - 1;
+                const int c1 = (int)((byte >> 2) & 3u) - 1;
+                const int c2 = (int)((byte >> 4) & 3u) - 1;
+                const int c3 = (int)((byte >> 6) & 3u) - 1;
+                const int w4 = (c0 & 0xFF) | ((c1 & 0xFF) << 8) | ((c2 & 0xFF) << 16) | ((c3 & 0xFF) << 24);
+                const float ds = __ldg(scf + s);
+                const int a_off = (b << 9) + (s << 7) + (lane << 2);
+                const int blk32 = (b << 4) + (s << 2) + (lane >> 3);
+                for (int m = 0; m < cnt; ++m) {
+                    const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
+                    const int av = __ldg(reinterpret_cast<const int*>(xc + a_off));
+                    const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                    acc[m] = fmaf((float)STRATA_DP4A(w4, av, 0), ds * ad, acc[m]);
+                }
+            }
+        }
+    } else {
+        const int nb = K >> 8;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 136u;
+            const float* scf = reinterpret_cast<const float*>(p);
+            const uint8_t* codes = p + 8;
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                uint16_t two;
+                memcpy(&two, codes + 64 * s + 2 * lane, 2);
+                const int c0 = (int)(two & 15u) - 4;
+                const int c1 = (int)((two >> 4) & 15u) - 4;
+                const int c2 = (int)((two >> 8) & 15u) - 4;
+                const int c3 = (int)((two >> 12) & 15u) - 4;
+                const int w4 = (c0 & 0xFF) | ((c1 & 0xFF) << 8) | ((c2 & 0xFF) << 16) | ((c3 & 0xFF) << 24);
+                const float ds = __ldg(scf + s);
+                const int a_off = (b << 8) + (s << 7) + (lane << 2);
+                const int blk32 = (b << 3) + (s << 2) + (lane >> 3);
+                for (int m = 0; m < cnt; ++m) {
+                    const uint8_t* xc = grouped_img + (size_t)(tok_offset + m) * col_bytes;
+                    const int av = __ldg(reinterpret_cast<const int*>(xc + a_off));
+                    const float ad = __ldg(reinterpret_cast<const float*>(xc + K) + blk32);
+                    acc[m] = fmaf((float)STRATA_DP4A(w4, av, 0), ds * ad, acc[m]);
+                }
+            }
+        }
+    }
+    for (int m = 0; m < cnt; ++m) acc[m] = kq_warp_sum(acc[m]);
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w1_grouped(const uint8_t* __restrict__ grouped_latent_img,
+                      const GpuExpertGroup* __restrict__ groups,
+                      int n_groups,
+                      __nv_bfloat16* __restrict__ inter_out,
+                      int L, int I, size_t col_bytes, float clamp_scale) {
+    const int g = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (g >= n_groups || row >= I) return;
+    const GpuExpertGroup grp = groups[g];
+    const uint8_t qt = grp.q1;
+    const size_t rb = qt ? (size_t)(L >> 8) * 136u : (size_t)(L >> 9) * 144u;
+    const uint8_t* rowp = grp.w1_packed + (size_t)row * rb;
+    float acc[8];
+    if (qt) tier_row_grouped_dot<true>(rowp, L, grouped_latent_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
+    else    tier_row_grouped_dot<false>(rowp, L, grouped_latent_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
+    if (lane == 0) {
+        for (int m = 0; m < grp.count; ++m) {
+            inter_out[(int64_t)(grp.tok_offset + m) * I + row] =
+                kq_f32_to_bf16(kq_clamped_relu2(acc[m], clamp_scale));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_tier_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
+                      const GpuExpertGroup* __restrict__ groups,
+                      int n_groups,
+                      const int32_t* __restrict__ task_tok,
+                      const float* __restrict__ task_wt,
+                      float* __restrict__ latent_accum,
+                      int L, int I, size_t col_bytes) {
+    const int g = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (g >= n_groups || row >= L) return;
+    const GpuExpertGroup grp = groups[g];
+    const uint8_t qt = grp.q2;
+    const size_t rb = qt ? (size_t)(I >> 8) * 136u : (size_t)(I >> 9) * 144u;
+    const uint8_t* rowp = grp.w2_packed + (size_t)row * rb;
+    float acc[8];
+    if (qt) tier_row_grouped_dot<true>(rowp, I, inter_act_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
+    else    tier_row_grouped_dot<false>(rowp, I, inter_act_img, col_bytes, grp.tok_offset, grp.count, lane, acc);
+    if (lane == 0) {
+        for (int m = 0; m < grp.count; ++m) {
+            const int tok = task_tok[grp.tok_offset + m];
+            const float wt = task_wt[grp.tok_offset + m];
+            atomicAdd(&latent_accum[(int64_t)tok * L + row], wt * acc[m]);
+        }
     }
 }
 
@@ -1102,6 +1488,40 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     }
 }
 
+template <typename OutT>
+void launch_u27d_gemv_t(const NcLinearWeight& W, const uint8_t* act_img, OutT* C,
+                        int M, cudaStream_t stream) {
+    const int N = W.N, K = W.K;
+    const size_t cs = nc_act_img_col_bytes(K);
+    if (M == 1) {
+        if (N >= 1024) {
+            const int blocks = (N + 7) / 8;
+            k_u27d_gemv<1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, 1, N, K, cs);
+        } else {
+            const int blocks = (N + 1) / 2;
+            k_u27d_gemv<1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(
+                W.u27_q, W.u27_d, act_img, C, 1, N, K, cs);
+        }
+    } else if (M <= 4) {
+        const int blocks = (N + 3) / 4;
+        k_u27d_gemv<4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+            W.u27_q, W.u27_d, act_img, C, M, N, K, cs);
+    } else if (M <= 6) {
+        const int blocks = (N + 3) / 4;
+        k_u27d_gemv<6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+            W.u27_q, W.u27_d, act_img, C, M, N, K, cs);
+    } else if (M <= 8) {
+        const int blocks = (N + 3) / 4;
+        k_u27d_gemv<8, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+            W.u27_q, W.u27_d, act_img, C, M, N, K, cs);
+    } else {
+        const int blocks = (N + 3) / 4;
+        k_u27d_gemv<16, 1, OutT, 4><<<blocks, 128, 0, stream>>>(
+            W.u27_q, W.u27_d, act_img, C, M, N, K, cs);
+    }
+}
+
 template <typename DstT>
 void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
     if (qt == NcQuantType::U27_1) {
@@ -1137,6 +1557,15 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
     k_quant_bf16_to_act_img<<<grid, 128, 0, stream>>>(x, act_img, M, K, cs, dsz);
 }
 
+void nc_quant_f32_to_act_img(const float* x, uint8_t* act_img, int M, int K, cudaStream_t stream) {
+    const int nb = K >> 5;
+    const int total_blks = M * nb;
+    const int grid = (total_blks + 3) / 4;
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs  = nc_act_img_col_bytes(K);
+    k_quant_f32_to_act_img<<<grid, 128, 0, stream>>>(x, act_img, M, K, cs, dsz);
+}
+
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream) {
     launch_dequant_t<__nv_bfloat16>(qt, src, dst, total_elems, stream);
@@ -1145,6 +1574,27 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
                        int64_t total_elems, cudaStream_t stream) {
     launch_dequant_t<__half>(qt, src, dst, total_elems, stream);
+}
+
+void nc_u27_1_decode_to_i8(const uint8_t* raw, int8_t* q, uint8_t* scale_half,
+                           int64_t nblocks, cudaStream_t stream) {
+    const int blocks = (int)((nblocks + 3) / 4);
+    k_decode_u27_1_i8<<<blocks, 128, 0, stream>>>(
+        raw, q, reinterpret_cast<uint16_t*>(scale_half), nblocks);
+}
+
+void nc_dequant_u27d_to_bf16(const int8_t* q, const uint8_t* scale_half, __nv_bfloat16* dst,
+                             int64_t total_elems, cudaStream_t stream) {
+    const int blocks = (int)((total_elems + 2047) / 2048);
+    k_dequant_u27d<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+        q, reinterpret_cast<const uint16_t*>(scale_half), dst, total_elems);
+}
+
+void nc_dequant_u27d_to_f16(const int8_t* q, const uint8_t* scale_half, __half* dst,
+                            int64_t total_elems, cudaStream_t stream) {
+    const int blocks = (int)((total_elems + 2047) / 2048);
+    k_dequant_u27d<__half><<<blocks, 256, 0, stream>>>(
+        q, reinterpret_cast<const uint16_t*>(scale_half), dst, total_elems);
 }
 
 void nc_kquant_linear(cublasHandle_t handle,
@@ -1157,6 +1607,38 @@ void nc_kquant_linear(cublasHandle_t handle,
         nc_hadamard_transform_bf16(A, W.had_scratch, M, K, W.hadamard_block, W.d_hadamard_signs, stream);
         A = W.had_scratch;
         A_act_img = nullptr;
+    }
+    if (W.qtype == NcQuantType::U27_1 && W.u27_q != nullptr && W.u27_d != nullptr) {
+        if (M <= 16 && act_scratch != nullptr) {
+            const uint8_t* img = A_act_img;
+            if (img == nullptr) {
+                nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
+                img = act_scratch;
+            }
+            launch_u27d_gemv_t<__nv_bfloat16>(W, img, C, M, stream);
+            return;
+        }
+        int dev = 0;
+        cudaGetDevice(&dev);
+        float alpha = 1.0f, beta = 0.0f;
+        cublasSetStream(handle, stream);
+        if (nc_device_has_bf16_tc(dev)) {
+            nc_dequant_u27d_to_bf16(W.u27_q, W.u27_d, deq_scratch, (int64_t)N * K, stream);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+                         C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        } else {
+            __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
+            __half* a_f16 = w_f16 + (int64_t)N * K;
+            __half* c_f16 = a_f16 + (int64_t)M * K;
+            nc_dequant_u27d_to_f16(W.u27_q, W.u27_d, w_f16, (int64_t)N * K, stream);
+            k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
+        }
+        return;
     }
     if (W.qtype == NcQuantType::F16) {
         if (M <= 6) {
@@ -1246,6 +1728,36 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         A = W.had_scratch;
         A_act_img = nullptr;
     }
+    if (W.qtype == NcQuantType::U27_1 && W.u27_q != nullptr && W.u27_d != nullptr) {
+        if (M <= 16 && act_scratch != nullptr) {
+            const uint8_t* img = A_act_img;
+            if (img == nullptr) {
+                nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
+                img = act_scratch;
+            }
+            launch_u27d_gemv_t<float>(W, img, C, M, stream);
+            return;
+        }
+        int dev = 0;
+        cudaGetDevice(&dev);
+        float alpha = 1.0f, beta = 0.0f;
+        cublasSetStream(handle, stream);
+        if (nc_device_has_bf16_tc(dev)) {
+            nc_dequant_u27d_to_bf16(W.u27_q, W.u27_d, deq_scratch, (int64_t)N * K, stream);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        } else {
+            __half* w_f16 = reinterpret_cast<__half*>(deq_scratch);
+            __half* a_f16 = w_f16 + (int64_t)N * K;
+            nc_dequant_u27d_to_f16(W.u27_q, W.u27_d, w_f16, (int64_t)N * K, stream);
+            k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        return;
+    }
     if (W.qtype == NcQuantType::F16) {
         if (M <= 6) {
             k_f16_gemv_vec<float><<<(N + 3) / 4, 128, 0, stream>>>(
@@ -1333,6 +1845,41 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     }
 }
 
+void nc_tier_experts_gpu_batched(const __nv_bfloat16* latent_in, int n_tokens,
+                                 const uint8_t* const* d_w1_ptrs,
+                                 const uint8_t* const* d_w2_ptrs,
+                                 const uint8_t* d_q1, const uint8_t* d_q2,
+                                 const int32_t* d_tok_idx, const float* d_weights,
+                                 __nv_bfloat16* inter_scratch,
+                                 uint8_t* latent_act_scratch, uint8_t* inter_act_scratch,
+                                 float* latent_accum,
+                                 int n_tasks, int latent_dim, int inter_dim,
+                                 float clamp_scale, cudaStream_t stream,
+                                 int down_hadamard_block,
+                                 const float* d_down_hadamard_signs,
+                                 const uint8_t* latent_act_pre) {
+    if (n_tasks <= 0) return;
+    const uint8_t* lat_img = latent_act_pre;
+    if (!lat_img) {
+        nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
+        lat_img = latent_act_scratch;
+    }
+    const size_t l_cs = nc_act_img_col_bytes(latent_dim);
+    dim3 g1((inter_dim + 7) / 8, n_tasks);
+    k_tier_moe_w1_batched<2><<<g1, 128, 0, stream>>>(
+        lat_img, d_w1_ptrs, d_q1, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, clamp_scale);
+    if (down_hadamard_block > 1 && d_down_hadamard_signs != nullptr) {
+        nc_hadamard_transform_bf16(inter_scratch, inter_scratch, n_tasks, inter_dim,
+                                   down_hadamard_block, d_down_hadamard_signs, stream);
+    }
+    nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, n_tasks, inter_dim, stream);
+    const size_t i_cs = nc_act_img_col_bytes(inter_dim);
+    dim3 g2((latent_dim + 7) / 8, n_tasks);
+    k_tier_moe_w2_batched<2><<<g2, 128, 0, stream>>>(
+        inter_act_scratch, d_w2_ptrs, d_q2, d_tok_idx, d_weights, latent_accum,
+        n_tasks, latent_dim, inter_dim, i_cs);
+}
+
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
     const __nv_bfloat16* latent_in, int n_tokens,
@@ -1380,6 +1927,34 @@ void nc_kquant_experts_gpu_batched(
         case NcQuantType::Q8_0: k_kquant_moe_w2_batched<NcQuantType::Q8_0, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         default: break;
     }
+}
+
+void nc_tier_experts_gpu_grouped(const uint8_t* latent_act_img,
+                                 const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+                                 const int32_t* d_task_tok, const float* d_task_wt,
+                                 __nv_bfloat16* inter_scratch,
+                                 uint8_t* grouped_latent_scratch, uint8_t* inter_act_scratch,
+                                 float* latent_accum,
+                                 int latent_dim, int inter_dim, float clamp_scale,
+                                 int down_hadamard_block, const float* d_down_hadamard_signs,
+                                 cudaStream_t stream) {
+    if (n_groups <= 0 || total_tasks <= 0) return;
+    const size_t l_cs = nc_act_img_col_bytes(latent_dim);
+    dim3 gg((unsigned)((l_cs / 16 + 127) / 128), (unsigned)total_tasks);
+    k_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_img, d_task_tok, grouped_latent_scratch, total_tasks, l_cs);
+    dim3 g1((inter_dim + 3) / 4, n_groups);
+    k_tier_moe_w1_grouped<<<g1, 128, 0, stream>>>(
+        grouped_latent_scratch, d_groups, n_groups, inter_scratch, latent_dim, inter_dim, l_cs, clamp_scale);
+    if (down_hadamard_block > 1 && d_down_hadamard_signs != nullptr) {
+        nc_hadamard_transform_bf16(inter_scratch, inter_scratch, total_tasks, inter_dim,
+                                   down_hadamard_block, d_down_hadamard_signs, stream);
+    }
+    nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
+    const size_t i_cs = nc_act_img_col_bytes(inter_dim);
+    dim3 g2((latent_dim + 3) / 4, n_groups);
+    k_tier_moe_w2_grouped<<<g2, 128, 0, stream>>>(
+        inter_act_scratch, d_groups, n_groups, d_task_tok, d_task_wt, latent_accum,
+        latent_dim, inter_dim, i_cs);
 }
 
 void nc_kquant_experts_gpu_grouped(

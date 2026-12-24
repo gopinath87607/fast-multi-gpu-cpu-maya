@@ -10,7 +10,7 @@
     "--vram-reserve-gb",
     "0.25",
     "--promote",
-    "0",
+    "4",
     "--kv-fp8",
     "1",
     "--dense-fp8",
@@ -18,7 +18,7 @@
     "--head-fp8",
     "0",
     "--borrow",
-    "0",
+    "1",
     "--vision",
     "0",
     "--mtp",
@@ -40,7 +40,9 @@
     "--top-k",
     "0",
     "--splits",
-    "11,10,14,17"
+    "11,10,14,17",
+    "--eprof",
+    "1"
   ],
   "cwd": "/home/gopi/strata-deepseek4",
   "model_name": "T-NemoChonk-Flash-422B-A24B-Preview-GGUF",

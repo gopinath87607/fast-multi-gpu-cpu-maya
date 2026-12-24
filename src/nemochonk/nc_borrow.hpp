@@ -11,6 +11,8 @@
 
 namespace strata::nemochonk {
 
+inline constexpr size_t NC_TIER_GPU_TASK_CAP = 8192;
+
 inline size_t align256_sz(size_t x) {
     return (x + 255u) & ~size_t(255);
 }
@@ -110,6 +112,11 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
     l.latent_accum  = take(t * L * sizeof(float));
     l.latent_cpu_in = take(t * L * sizeof(float));
     l.latent_normed = take(t * L * 2);
+    if (is_gguf) {
+        // Folded MoE latent Q8_1 is produced by the router BEFORE the mixer runs; keep it
+        // outside the phase-aliased arena so mixer scratch cannot overwrite it.
+        l.moe_lat_q8   = take(t * nc_act_img_col_bytes((int)L));
+    }
 
     l.w1_ptrs  = take(t * K * sizeof(void*));
     l.s1_ptrs  = take(t * K * sizeof(void*));
@@ -177,20 +184,24 @@ inline NcWorkspaceLayout compute_nc_workspace_layout(const NcConfig& cfg,
         long v = std::atol(e);
         return (v >= 2048) ? (size_t)v : 32768u;
     }();
-    const bool tiered_cpu_only = cfg.tiered_experts_cpu_only;
-    const size_t task_cap = tiered_cpu_only ? 0u
+    const bool tiered_experts = cfg.tiered_experts_cpu_only;
+    const size_t task_cap = tiered_experts
+        ? std::min<size_t>((size_t)K * std::max<size_t>(1u, t), NC_TIER_GPU_TASK_CAP)
         : ((t <= 1u || is_gguf) ? (t * K) : std::min<size_t>(t * K, std::max<size_t>(t, moe_task_cap_env)));
     l.moe_task_cap  = task_cap;
     l.moe_inter     = task_cap > 0 ? take(task_cap * I * 2) : off;
-    if (t > 1u && task_cap > 0) {
+    if (!tiered_experts && t > 1u && task_cap > 0) {
         l.moe_gather = take(task_cap * L * 2);
     }
     if (stream_bytes > 0) {
         l.exp_stream = take(stream_bytes);
     }
     if (is_gguf) {
-        l.moe_lat_q8   = take(t * nc_act_img_col_bytes((int)L));
-        if (!tiered_cpu_only) {
+        if (tiered_experts) {
+            // Tiered TernaryNet hot experts: grouped prefill/verify + T=1 batched decode.
+            l.moe_glat_q8  = take(task_cap * nc_act_img_col_bytes((int)L));
+            l.moe_inter_q8 = take(task_cap * nc_act_img_col_bytes((int)I));
+        } else {
             l.moe_glat_q8  = take(t * K * nc_act_img_col_bytes((int)L));
             l.moe_inter_q8 = take(t * K * nc_act_img_col_bytes((int)I));
         }

@@ -3802,6 +3802,83 @@ static bool test_ternarynet_quant_and_hadamard() {
         ok &= tok;
     }
 
+    // 1b. Pre-decoded host format conversion + AVX2 decoded multi-token dots vs raw dequant reference.
+    for (NcQuantType raw_qt : {NcQuantType::T3_2, NcQuantType::U9_2}) {
+        const NcQuantType dec_qt = (raw_qt == NcQuantType::T3_2) ? NcQuantType::T3_2_D : NcQuantType::U9_2_D;
+        const int K = (raw_qt == NcQuantType::T3_2) ? 1024 : 768;
+        const int NR = 3, NT = 8;
+        const int raw_rb = (int)nc_qtype_row_bytes(raw_qt, K);
+        const int dec_rb = (int)nc_qtype_row_bytes(dec_qt, K);
+        std::vector<uint8_t> raw((size_t)NR * raw_rb), dec((size_t)NR * dec_rb);
+        for (auto& b : raw) b = (uint8_t)(rng() & 0xFFu);
+        std::vector<float> rscale((size_t)NR);
+        for (auto& v : rscale) v = 0.1f + 0.4f * std::fabs(ur(rng));
+        nc_ternary_convert_rows_cpu(raw_qt, raw.data(), rscale.data(), dec.data(), NR, K);
+
+        std::vector<std::vector<float>> xs((size_t)NT, std::vector<float>((size_t)K));
+        std::vector<std::vector<NcCpuActQ8_1>> acts((size_t)NT, std::vector<NcCpuActQ8_1>((size_t)(K / 32)));
+        for (int m = 0; m < NT; ++m) {
+            for (int k = 0; k < K; ++k) xs[(size_t)m][(size_t)k] = ur(rng);
+            nc_quant_f32_to_q8_1_blk128_cpu(xs[(size_t)m].data(), acts[(size_t)m].data(), K);
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0, maxerr = 0.0;
+        for (int r = 0; r < NR; ++r) {
+            std::vector<float> w((size_t)K);
+            if (!nc_dq::dequant_row_f32(raw_qt, raw.data() + (size_t)r * raw_rb, w.data(), K)) continue;
+            for (auto& v : w) v *= rscale[(size_t)r];
+            for (int cnt = 1; cnt <= NT; ++cnt) {
+                const NcCpuActQ8_1* ptrs[8];
+                for (int m = 0; m < cnt; ++m) ptrs[m] = acts[(size_t)m].data();
+                float got[8] = {};
+                nc_kquant_row_multi_tok_cpu(dec_qt, dec.data() + (size_t)r * dec_rb, ptrs, cnt, K, got);
+                for (int m = 0; m < cnt; ++m) {
+                    double ref = 0.0;
+                    for (int b = 0; b < K / 32; ++b) {
+                        double s = 0.0;
+                        for (int l = 0; l < 32; ++l)
+                            s += (double)w[(size_t)(b * 32 + l)] * (double)acts[(size_t)m][(size_t)b].qs[l];
+                        ref += s * (double)acts[(size_t)m][(size_t)b].d;
+                    }
+                    const double d = std::fabs((double)got[m] - ref);
+                    maxerr = std::max(maxerr, d);
+                    dot += (double)got[m] * ref; na += (double)got[m] * got[m]; nb += ref * ref;
+                }
+            }
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        const bool tok = cos > 0.999999 && maxerr < 2e-3;
+        std::printf("[%s] TernaryNet %s host conversion + decoded AVX2 multi-token dot (cos=%.8f maxerr=%.2e)\n",
+                    tok ? "PASS" : "FAIL", nc_qtype_name(dec_qt), cos, maxerr);
+        ok &= tok;
+        // Same decoded kernel with total-bias activation layout (s only in block0 per 128 weights).
+        std::vector<std::vector<NcCpuActQ8_1>> actsT((size_t)NT, std::vector<NcCpuActQ8_1>((size_t)(K / 32)));
+        for (int m = 0; m < NT; ++m)
+            nc_quant_f32_to_q8_1_blk128_total_cpu(xs[(size_t)m].data(), actsT[(size_t)m].data(), K);
+        const NcCpuActQ8_1* ptrsT[8];
+        for (int m = 0; m < NT; ++m) ptrsT[m] = actsT[(size_t)m].data();
+        float gotT[8] = {};
+        nc_kquant_row_multi_tok_cpu(dec_qt, dec.data(), ptrsT, NT, K, gotT, true);
+        double maxerrT = 0.0;
+        std::vector<float> w0((size_t)K);
+        if (nc_dq::dequant_row_f32(raw_qt, raw.data(), w0.data(), K)) {
+            for (auto& v : w0) v *= rscale[0];
+            for (int m = 0; m < NT; ++m) {
+                double ref = 0.0;
+                for (int b = 0; b < K / 32; ++b) {
+                    double s = 0.0;
+                    for (int l = 0; l < 32; ++l)
+                        s += (double)w0[(size_t)(b * 32 + l)] * (double)actsT[(size_t)m][(size_t)b].qs[l];
+                    ref += s * (double)actsT[(size_t)m][(size_t)b].d;
+                }
+                maxerrT = std::max(maxerrT, std::fabs((double)gotT[m] - ref));
+            }
+        }
+        const bool tokT = maxerrT < 2e-3;
+        std::printf("[%s] TernaryNet %s decoded total-bias activation layout (maxerr=%.2e)\n",
+                    tokT ? "PASS" : "FAIL", nc_qtype_name(dec_qt), maxerrT);
+        ok &= tokT;
+    }
+
     // 2. CPU Hadamard transform vs explicit parity Hadamard matrix.
     {
         const int K = 64, B = 32;
@@ -3829,7 +3906,8 @@ static bool test_ternarynet_quant_and_hadamard() {
 
     // 3. GPU Hadamard F32/BF16 transforms vs CPU helper.
     {
-        const int M = 2, K = 1024, B = 512;
+        for (int B : {512, 1024}) {
+        const int M = 2, K = 2048;
         std::vector<float> signs((size_t)K), xf((size_t)M * K), ref((size_t)M * K);
         for (int i = 0; i < K; ++i) signs[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
         for (auto& v : xf) v = ur(rng);
@@ -3861,10 +3939,11 @@ static bool test_ternarynet_quant_and_hadamard() {
         double berr = 0.0;
         for (size_t i = 0; i < hy.size(); ++i) berr = std::max(berr, std::fabs((double)bf16_to_f32(hy[i]) - (double)bf16_to_f32(f32_to_bf16(ref[i]))));
         const bool bok = berr < 5e-2;
-        std::printf("[%s] Prism Hadamard GPU F32/BF16 (f32_err=%.2e bf16_err=%.2e)\n",
-                    (fok && bok) ? "PASS" : "FAIL", maxerr, berr);
+        std::printf("[%s] Prism Hadamard GPU F32/BF16 B=%d (f32_err=%.2e bf16_err=%.2e)\n",
+                    (fok && bok) ? "PASS" : "FAIL", B, maxerr, berr);
         cudaFree(d_x); cudaFree(d_s); cudaFree(d_bx); cudaFree(d_by);
         ok &= (fok && bok);
+        }
     }
 
     // 4. GPU U27_1 native GEMV (folded Hadamard input path, M=4,16 GEMV and M=17 dequant-GEMM) vs CPU reference.
@@ -3951,6 +4030,330 @@ static bool test_ternarynet_quant_and_hadamard() {
         std::printf("[%s] TernaryNet U27_1 folded GPU %s M=%d vs CPU reference (cos=%.7f maxerr=%.3e)\n",
                     tok ? "PASS" : "FAIL", (M > 16) ? "dequant-GEMM" : "GEMV", M, cos, maxerr);
         cudaFree(dW); cudaFree(dA); cudaFree(dC); cudaFree(dScratch); cudaFree(dAct); cudaFree(dSigns); if (dDeq) cudaFree(dDeq);
+        ok &= tok;
+    }
+
+    // 5. Pre-decoded GPU U27_1 int8+fp16 path (DP4A GEMV M<=16, dequant-GEMM M=17) vs raw CPU reference.
+    for (int M : {1, 4, 16, 17}) {
+        const int N = 12, K = 512, nblk = K / 128;
+        std::vector<uint8_t> wraw((size_t)N * nblk * 80);
+        for (auto& b : wraw) b = (uint8_t)(rng() & 0xFFu);
+        std::vector<uint16_t> hscale((size_t)N * nblk);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < nblk; ++b) {
+                uint8_t* p = wraw.data() + ((size_t)r * nblk + b) * 80;
+                uint16_t h = ut_f32_to_f16(0.25f + 0.02f * (float)((r + b) % 7));
+                hscale[(size_t)r * nblk + b] = h;
+                p[0] = (uint8_t)(h & 0xFF); p[1] = (uint8_t)(h >> 8);
+            }
+        }
+        std::vector<uint16_t> xb((size_t)M * K);
+        std::vector<float> xbf((size_t)M * K);
+        for (int i = 0; i < M * K; ++i) { xb[i] = f32_to_bf16(ur(rng)); xbf[i] = bf16_to_f32(xb[i]); }
+        std::vector<float> signs((size_t)K), xtmp((size_t)K);
+        for (int i = 0; i < K; ++i) signs[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
+        std::vector<NcCpuActQ8_1> acts((size_t)M * (K / 32));
+        for (int m = 0; m < M; ++m) {
+            nc_hadamard_transform_f32_cpu(xbf.data() + (size_t)m * K, xtmp.data(), K, 512, signs.data());
+            for (int i = 0; i < K; ++i) xtmp[(size_t)i] = bf16_to_f32(f32_to_bf16(xtmp[(size_t)i]));
+            nc_quant_f32_to_q8_1_cpu(xtmp.data(), acts.data() + (size_t)m * (K / 32), K);
+        }
+
+        uint8_t *dRaw = nullptr, *dD = nullptr, *dAct = nullptr;
+        int8_t* dQ = nullptr;
+        __nv_bfloat16 *dA = nullptr, *dC = nullptr, *dDeq = nullptr, *dScratch = nullptr;
+        float* dSigns = nullptr;
+        cudaMalloc(&dRaw, wraw.size());
+        cudaMalloc(&dQ, (size_t)N * K);
+        cudaMalloc(&dD, (size_t)N * nblk * 2);
+        cudaMalloc(&dA, xb.size() * 2);
+        cudaMalloc(&dC, (size_t)M * N * 2);
+        cudaMalloc(&dAct, nc_act_img_col_bytes(K) * (size_t)M + 256);
+        cudaMalloc(&dScratch, (size_t)M * K * 2);
+        cudaMalloc(&dSigns, (size_t)K * 4);
+        if (M > 16) cudaMalloc(&dDeq, (size_t)N * K * 2);
+        cudaMemcpy(dRaw, wraw.data(), wraw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dA, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dSigns, signs.data(), signs.size() * 4, cudaMemcpyHostToDevice);
+        nc_u27_1_decode_to_i8(dRaw, dQ, dD, (int64_t)N * nblk, 0);
+        NcLinearWeight W{};
+        W.qtype = NcQuantType::U27_1;
+        W.N = N; W.K = K; W.u27_q = dQ; W.u27_d = dD;
+        W.hadamard_block = 512; W.d_hadamard_signs = dSigns; W.had_scratch = dScratch;
+        cublasHandle_t mh = nullptr;
+        if (M > 16) cublasCreate(&mh);
+        nc_kquant_linear(mh, dA, nullptr, W, dC, M, dDeq, dAct, 0);
+        cudaError_t ce = cudaDeviceSynchronize();
+        bool tok = (ce == cudaSuccess);
+        double maxerr = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        if (tok) {
+            std::vector<uint16_t> hc((size_t)M * N);
+            cudaMemcpy(hc.data(), dC, hc.size() * 2, cudaMemcpyDeviceToHost);
+            std::vector<float> wrow((size_t)K);
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < nblk; ++b)
+                    nc_dq::dequant_u27_1_block(wraw.data() + ((size_t)r * nblk + b) * 80, wrow.data() + (size_t)b * 128);
+                for (int m = 0; m < M; ++m) {
+                    double ref = 0.0;
+                    for (int b = 0; b < K / 32; ++b) {
+                        double dsum = 0.0;
+                        for (int l = 0; l < 32; ++l)
+                            dsum += (double)wrow[(size_t)(b * 32 + l)] *
+                                    (double)acts[(size_t)m * (K / 32) + (size_t)b].qs[l];
+                        ref += dsum * (double)acts[(size_t)m * (K / 32) + (size_t)b].d;
+                    }
+                    const double ref_bf = (double)bf16_to_f32(f32_to_bf16((float)ref));
+                    const double got = (double)bf16_to_f32(hc[(size_t)m * N + r]);
+                    maxerr = std::max(maxerr, std::fabs(got - ref_bf));
+                    dot += got * ref_bf; na += got * got; nb += ref_bf * ref_bf;
+                }
+            }
+            const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+            tok = cos > 0.9999;
+            if (mh) cublasDestroy(mh);
+            cudaFree(dRaw); cudaFree(dQ); cudaFree(dD); cudaFree(dA); cudaFree(dC); cudaFree(dAct); cudaFree(dScratch); cudaFree(dSigns); if (dDeq) cudaFree(dDeq);
+            std::printf("[%s] TernaryNet U27_1 predecoded GPU %s M=%d vs raw CPU ref (cos=%.7f maxerr=%.2e)\n",
+                        tok ? "PASS" : "FAIL", (M > 16) ? "dequant-GEMM" : "DP4A-GEMV", M, cos, maxerr);
+        } else {
+            if (mh) cublasDestroy(mh);
+            cudaFree(dRaw); cudaFree(dQ); cudaFree(dD); cudaFree(dA); cudaFree(dC); cudaFree(dAct); cudaFree(dScratch); cudaFree(dSigns); if (dDeq) cudaFree(dDeq);
+            std::printf("[FAIL] TernaryNet U27_1 predecoded GPU M=%d CUDA error: %s\n", M, cudaGetErrorString(ce));
+        }
+        ok &= tok;
+    }
+
+    // 6. Tiered GPU batched expert kernel (T3_2_D + U9_2_D tasks) vs raw CPU Q8 reference.
+    {
+        const int L = 1024, I = 1024, TASKS = 2;
+        const NcQuantType raws[2] = { NcQuantType::T3_2, NcQuantType::U9_2 };
+        std::vector<std::vector<uint8_t>> raw1(TASKS), raw2(TASKS), dec1(TASKS), dec2(TASKS);
+        for (int ti = 0; ti < TASKS; ++ti) {
+            const NcQuantType rq = raws[ti];
+            const NcQuantType dq = (rq == NcQuantType::T3_2) ? NcQuantType::T3_2_D : NcQuantType::U9_2_D;
+            const int rb1 = (int)nc_qtype_row_bytes(rq, L);
+            const int rb2 = (int)nc_qtype_row_bytes(rq, I);
+            const int db1 = (int)nc_qtype_row_bytes(dq, L);
+            const int db2 = (int)nc_qtype_row_bytes(dq, I);
+            raw1[ti].resize((size_t)I * rb1);
+            raw2[ti].resize((size_t)L * rb2);
+            dec1[ti].resize((size_t)I * db1);
+            dec2[ti].resize((size_t)L * db2);
+            for (auto& b : raw1[ti]) b = (uint8_t)(rng() & 0xFF);
+            for (auto& b : raw2[ti]) b = (uint8_t)(rng() & 0xFF);
+            const int bbytes = (rq == NcQuantType::T3_2) ? 108 : 106;
+            const int nb1 = rb1 / bbytes, nb2 = rb2 / bbytes;
+            for (int r = 0; r < I; ++r)
+                for (int b = 0; b < nb1; ++b) {
+                    uint8_t* p = raw1[ti].data() + ((size_t)r * nb1 + b) * bbytes;
+                    p[0] = p[1] = p[2] = p[3] = 80;
+                }
+            for (int r = 0; r < L; ++r)
+                for (int b = 0; b < nb2; ++b) {
+                    uint8_t* p = raw2[ti].data() + ((size_t)r * nb2 + b) * bbytes;
+                    p[0] = p[1] = p[2] = p[3] = 80;
+                }
+            std::vector<float> rs1((size_t)I, 1.0f), rs2((size_t)L, 1.0f);
+            nc_ternary_convert_rows_cpu(rq, raw1[ti].data(), rs1.data(), dec1[ti].data(), I, L);
+            nc_ternary_convert_rows_cpu(rq, raw2[ti].data(), rs2.data(), dec2[ti].data(), L, I);
+        }
+        std::vector<float> xf((size_t)L);
+        std::vector<uint16_t> xb((size_t)L);
+        for (int i = 0; i < L; ++i) { xb[i] = f32_to_bf16(ur(rng)); xf[i] = bf16_to_f32(xb[i]); }
+        std::vector<NcCpuActQ8_1> xq((size_t)(L / 32));
+        nc_quant_f32_to_q8_1_cpu(xf.data(), xq.data(), L);
+        const float wts[TASKS] = {0.75f, 0.25f};
+        const float clamp_scale = 16.0f;
+        std::vector<float> ref((size_t)L, 0.0f);
+        auto bf16_round_l = [](float v) { return bf16_to_f32(f32_to_bf16(v)); };
+        for (int ti = 0; ti < TASKS; ++ti) {
+            std::vector<float> inter((size_t)I);
+            const int rb1 = (int)nc_qtype_row_bytes(raws[ti], L);
+            const int rb2 = (int)nc_qtype_row_bytes(raws[ti], I);
+            const NcCpuActQ8_1* p1[1] = { xq.data() };
+            for (int r = 0; r < I; ++r) {
+                float v = nc_kquant_dot_q8_1_cpu(raws[ti], raw1[ti].data() + (size_t)r * rb1, xq.data(), L);
+                if (v <= 0.0f) inter[(size_t)r] = 0.0f;
+                else {
+                    float c = clamp_scale * std::tanh(v / clamp_scale);
+                    c = bf16_round_l(c);
+                    inter[(size_t)r] = bf16_round_l(c * c);
+                }
+            }
+            (void)p1;
+            std::vector<NcCpuActQ8_1> iq((size_t)(I / 32));
+            nc_quant_f32_to_q8_1_cpu(inter.data(), iq.data(), I);
+            std::vector<float> out((size_t)L);
+            for (int r = 0; r < L; ++r) {
+                out[(size_t)r] = nc_kquant_dot_q8_1_cpu(raws[ti], raw2[ti].data() + (size_t)r * rb2, iq.data(), I);
+            }
+            for (int r = 0; r < L; ++r) ref[(size_t)r] += wts[ti] * out[(size_t)r];
+        }
+        uint8_t *d1[2] = {}, *d2[2] = {};
+        cudaMalloc(&d1[0], dec1[0].size()); cudaMalloc(&d1[1], dec1[1].size());
+        cudaMalloc(&d2[0], dec2[0].size()); cudaMalloc(&d2[1], dec2[1].size());
+        cudaMemcpy(d1[0], dec1[0].data(), dec1[0].size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d1[1], dec1[1].data(), dec1[1].size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d2[0], dec2[0].data(), dec2[0].size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d2[1], dec2[1].data(), dec2[1].size(), cudaMemcpyHostToDevice);
+        const uint8_t* dp1[2] = { d1[0], d1[1] };
+        const uint8_t* dp2[2] = { d2[0], d2[1] };
+        uint8_t* d_ptrs1 = nullptr; uint8_t* d_ptrs2 = nullptr;
+        cudaMalloc(&d_ptrs1, sizeof(dp1)); cudaMalloc(&d_ptrs2, sizeof(dp2));
+        cudaMemcpy(d_ptrs1, dp1, sizeof(dp1), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ptrs2, dp2, sizeof(dp2), cudaMemcpyHostToDevice);
+        uint8_t hq1[2] = {0, 1}, hq2[2] = {0, 1};
+        int32_t htok[2] = {0, 0};
+        uint8_t *d_q1, *d_q2; int32_t* d_tok; float* d_wt;
+        cudaMalloc(&d_q1, 2); cudaMalloc(&d_q2, 2); cudaMalloc(&d_tok, 8); cudaMalloc(&d_wt, 8);
+        cudaMemcpy(d_q1, hq1, 2, cudaMemcpyHostToDevice); cudaMemcpy(d_q2, hq2, 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tok, htok, 8, cudaMemcpyHostToDevice); cudaMemcpy(d_wt, wts, 8, cudaMemcpyHostToDevice);
+        __nv_bfloat16* d_x = nullptr; __nv_bfloat16* d_inter = nullptr;
+        uint8_t *d_lat_act = nullptr, *d_inter_act = nullptr; float* d_acc = nullptr;
+        cudaMalloc(&d_x, (size_t)L * 2);
+        cudaMalloc(&d_inter, (size_t)TASKS * I * 2);
+        cudaMalloc(&d_lat_act, nc_act_img_col_bytes(L));
+        cudaMalloc(&d_inter_act, (size_t)TASKS * nc_act_img_col_bytes(I));
+        cudaMalloc(&d_acc, (size_t)L * 4);
+        cudaMemcpy(d_x, xb.data(), (size_t)L * 2, cudaMemcpyHostToDevice);
+        cudaMemset(d_acc, 0, (size_t)L * 4);
+        nc_tier_experts_gpu_batched(d_x, 1, reinterpret_cast<const uint8_t* const*>(d_ptrs1),
+                                    reinterpret_cast<const uint8_t* const*>(d_ptrs2), d_q1, d_q2, d_tok, d_wt,
+                                    d_inter, d_lat_act, d_inter_act, d_acc, TASKS, L, I, clamp_scale, 0);
+        cudaDeviceSynchronize();
+        std::vector<float> got((size_t)L);
+        cudaMemcpy(got.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost);
+        double maxerr = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 0; i < L; ++i) {
+            maxerr = std::max(maxerr, (double)std::fabs(got[(size_t)i] - ref[(size_t)i]));
+            dot += (double)got[(size_t)i] * ref[(size_t)i];
+            na += (double)got[(size_t)i] * got[(size_t)i];
+            nb += (double)ref[(size_t)i] * ref[(size_t)i];
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        const bool tok = cos > 0.9999;
+        std::printf("[%s] TernaryNet tiered GPU batched MoE (T3_2_D+U9_2_D) vs CPU ref (cos=%.7f maxerr=%.2e)\n",
+                    tok ? "PASS" : "FAIL", cos, maxerr);
+        // Grouped tiered kernel parity (count=2 groups, down Prism Hadamard block=512 with signs).
+        std::vector<float> signsI((size_t)I), tmpI((size_t)I);
+        for (int i = 0; i < I; ++i) signsI[(size_t)i] = (rng() & 1) ? 1.0f : -1.0f;
+        std::vector<float> ref_ds((size_t)L, 0.0f);
+        for (int ti = 0; ti < TASKS; ++ti) {
+            std::vector<float> inter((size_t)I);
+            const int rb1 = (int)nc_qtype_row_bytes(raws[ti], L);
+            const int rb2 = (int)nc_qtype_row_bytes(raws[ti], I);
+            for (int r = 0; r < I; ++r) {
+                float v = nc_kquant_dot_q8_1_cpu(raws[ti], raw1[ti].data() + (size_t)r * rb1, xq.data(), L);
+                if (v <= 0.0f) inter[(size_t)r] = 0.0f;
+                else {
+                    float c = clamp_scale * std::tanh(v / clamp_scale);
+                    c = bf16_round_l(c);
+                    inter[(size_t)r] = bf16_round_l(c * c);
+                }
+            }
+            nc_hadamard_transform_f32_cpu(inter.data(), tmpI.data(), I, 1024, signsI.data());
+            for (int r = 0; r < I; ++r) tmpI[(size_t)r] = bf16_round_l(tmpI[(size_t)r]);
+            std::vector<NcCpuActQ8_1> iq2((size_t)(I / 32));
+            nc_quant_f32_to_q8_1_cpu(tmpI.data(), iq2.data(), I);
+            for (int r = 0; r < L; ++r) {
+                float o = nc_kquant_dot_q8_1_cpu(raws[ti], raw2[ti].data() + (size_t)r * rb2, iq2.data(), I);
+                ref_ds[(size_t)r] += wts[ti] * o;
+            }
+        }
+        GpuExpertGroup hgrp[2] = {};
+        hgrp[0].w1_packed = d1[0]; hgrp[0].w2_packed = d2[0]; hgrp[0].tok_offset = 0; hgrp[0].count = 2; hgrp[0].q1 = 0; hgrp[0].q2 = 0;
+        hgrp[1].w1_packed = d1[1]; hgrp[1].w2_packed = d2[1]; hgrp[1].tok_offset = 2; hgrp[1].count = 2; hgrp[1].q1 = 1; hgrp[1].q2 = 1;
+        GpuExpertGroup* d_grp2 = nullptr;
+        uint8_t *d_glat2 = nullptr, *d_iac2 = nullptr;
+        __nv_bfloat16* d_inter2 = nullptr; float* d_acc2 = nullptr;
+        float* d_signs2 = nullptr;
+        int32_t htok4[4] = {0, 0, 0, 0};
+        float hwt4[4] = {wts[0], 0.0f, wts[1], 0.0f};
+        int32_t* d_tok4 = nullptr; float* d_wt4 = nullptr;
+        cudaMalloc(&d_grp2, sizeof(hgrp));
+        cudaMemcpy(d_grp2, hgrp, sizeof(hgrp), cudaMemcpyHostToDevice);
+        cudaMalloc(&d_tok4, sizeof(htok4)); cudaMalloc(&d_wt4, sizeof(hwt4));
+        cudaMemcpy(d_tok4, htok4, sizeof(htok4), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wt4, hwt4, sizeof(hwt4), cudaMemcpyHostToDevice);
+        cudaMalloc(&d_signs2, (size_t)I * 4);
+        cudaMemcpy(d_signs2, signsI.data(), (size_t)I * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_glat2, 4 * nc_act_img_col_bytes(L));
+        cudaMalloc(&d_iac2, 4 * nc_act_img_col_bytes(I));
+        cudaMalloc(&d_inter2, (size_t)4 * I * 2);
+        cudaMalloc(&d_acc2, (size_t)L * 4);
+        cudaMemset(d_acc2, 0, (size_t)L * 4);
+        nc_quant_f32_to_act_img(xf.data(), d_lat_act, 1, L, 0);
+        nc_tier_experts_gpu_grouped(d_lat_act, d_grp2, 2, 4, d_tok4, d_wt4, d_inter2,
+                                    d_glat2, d_iac2, d_acc2, L, I, clamp_scale, 1024, d_signs2, 0);
+        cudaError_t ce2 = cudaDeviceSynchronize();
+        std::vector<float> got2((size_t)L);
+        cudaMemcpy(got2.data(), d_acc2, (size_t)L * 4, cudaMemcpyDeviceToHost);
+        double maxerr2 = 0.0, dot2 = 0.0, na2 = 0.0, nb2 = 0.0;
+        for (int i = 0; i < L; ++i) {
+            maxerr2 = std::max(maxerr2, (double)std::fabs(got2[(size_t)i] - ref_ds[(size_t)i]));
+            dot2 += (double)got2[(size_t)i] * ref_ds[(size_t)i];
+            na2 += (double)got2[(size_t)i] * got2[(size_t)i];
+            nb2 += (double)ref_ds[(size_t)i] * ref_ds[(size_t)i];
+        }
+        const double cos2 = (na2 > 0 && nb2 > 0) ? dot2 / std::sqrt(na2 * nb2) : 0.0;
+        const bool tok2 = (ce2 == cudaSuccess) && cos2 > 0.9999;
+        std::printf("[%s] TernaryNet tiered GPU grouped MoE + down Hadamard (count=2) vs CPU ref (cos=%.7f maxerr=%.2e)\n",
+                    tok2 ? "PASS" : "FAIL", cos2, maxerr2);
+        // Engine-like batched call: precomputed latent ActImg + down block1024 Hadamard signs.
+        {
+            std::vector<float> ref_b((size_t)L, 0.0f);
+            for (int ti = 0; ti < TASKS; ++ti) {
+                std::vector<float> inter((size_t)I);
+                const int rb1 = (int)nc_qtype_row_bytes(raws[ti], L);
+                const int rb2 = (int)nc_qtype_row_bytes(raws[ti], I);
+                for (int r = 0; r < I; ++r) {
+                    float v = nc_kquant_dot_q8_1_cpu(raws[ti], raw1[ti].data() + (size_t)r * rb1, xq.data(), L);
+                    if (v <= 0.0f) inter[(size_t)r] = 0.0f;
+                    else {
+                        float c = clamp_scale * std::tanh(v / clamp_scale);
+                        c = bf16_round_l(c);
+                        inter[(size_t)r] = bf16_round_l(c * c);
+                    }
+                }
+                nc_hadamard_transform_f32_cpu(inter.data(), tmpI.data(), I, 1024, signsI.data());
+                for (int r = 0; r < I; ++r) tmpI[(size_t)r] = bf16_round_l(tmpI[(size_t)r]);
+                std::vector<NcCpuActQ8_1> iq((size_t)(I / 32));
+                nc_quant_f32_to_q8_1_cpu(tmpI.data(), iq.data(), I);
+                for (int r = 0; r < L; ++r) {
+                    float o = nc_kquant_dot_q8_1_cpu(raws[ti], raw2[ti].data() + (size_t)r * rb2, iq.data(), I);
+                    ref_b[(size_t)r] += wts[ti] * o;
+                }
+            }
+            float* d_accb = nullptr;
+            cudaMalloc(&d_accb, (size_t)L * 4);
+            cudaMemset(d_accb, 0, (size_t)L * 4);
+            // d_x holds bf16 x; d_lat_act holds quantized f32 x (from xf) already.
+            nc_tier_experts_gpu_batched(d_x, 1, reinterpret_cast<const uint8_t* const*>(d_ptrs1),
+                                        reinterpret_cast<const uint8_t* const*>(d_ptrs2), d_q1, d_q2, d_tok, d_wt,
+                                        d_inter, d_lat_act, d_inter_act, d_accb, TASKS, L, I, clamp_scale, 0,
+                                        1024, d_signs2, d_lat_act);
+            cudaError_t ceb = cudaDeviceSynchronize();
+            std::vector<float> gotb((size_t)L);
+            cudaMemcpy(gotb.data(), d_accb, (size_t)L * 4, cudaMemcpyDeviceToHost);
+            double maxerrb = 0.0, dotb = 0.0, nab = 0.0, nbb = 0.0;
+            for (int i = 0; i < L; ++i) {
+                maxerrb = std::max(maxerrb, (double)std::fabs(gotb[(size_t)i] - ref_b[(size_t)i]));
+                dotb += (double)gotb[(size_t)i] * ref_b[(size_t)i];
+                nab += (double)gotb[(size_t)i] * gotb[(size_t)i];
+                nbb += (double)ref_b[(size_t)i] * ref_b[(size_t)i];
+            }
+            const double cosb = (nab > 0 && nbb > 0) ? dotb / std::sqrt(nab * nbb) : 0.0;
+            const bool tokb = (ceb == cudaSuccess) && cosb > 0.9999;
+            std::printf("[%s] TernaryNet tiered GPU batched pre-ActImg + down Hadamard block1024 (cos=%.7f maxerr=%.2e)\n",
+                        tokb ? "PASS" : "FAIL", cosb, maxerrb);
+            cudaFree(d_accb);
+            ok &= tokb;
+        }
+        cudaFree(d_grp2); cudaFree(d_tok4); cudaFree(d_wt4); cudaFree(d_signs2);
+        cudaFree(d_glat2); cudaFree(d_iac2); cudaFree(d_inter2); cudaFree(d_acc2);
+        ok &= tok2;
+        cudaFree(d1[0]); cudaFree(d1[1]); cudaFree(d2[0]); cudaFree(d2[1]);
+        cudaFree(d_ptrs1); cudaFree(d_ptrs2); cudaFree(d_q1); cudaFree(d_q2); cudaFree(d_tok); cudaFree(d_wt);
+        cudaFree(d_x); cudaFree(d_inter); cudaFree(d_lat_act); cudaFree(d_inter_act); cudaFree(d_acc);
         ok &= tok;
     }
     return ok;

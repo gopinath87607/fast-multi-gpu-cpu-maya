@@ -338,15 +338,24 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
 
 ### Run TernaryNet T-NemoChonk-Flash-422B-A24B-Preview-GGUF (`mistral-large5`, 105 GB)
 
-Native GGUF loading for [`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
-(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only): raw wide-residual logits/retention,
-head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (activation-side FWHT), native
-`U27_1` dense linears, and tiered `T3_2`/`U9_2` routed experts (465 + 47 per MoE layer with row-scale tensors) in
-the CPU expert arena. The checkpoint is by **TernaryNet**, derived from **Mistral AI**'s
-`NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem Open-Weight License; native support in this
-repo was added by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
+Native GGUF loading and VRAM-cached inference for [`TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`](https://huggingface.co/TernaryNet/T-NemoChonk-Flash-422B-A24B-Preview-GGUF)
+(`general.architecture="mistral-large5"`, 3 shards, 1.99 bpw, text-only — keep `--vision 0 --mtp 0`): raw wide-residual
+logits/retention, head-before-updates GDP layout + prebaked `ssm_a`, Prism Hadamard-folded weights (activation-side
+FWHT), pre-decoded `U27_1` dense linears (`int8` codes + `fp16` scales, DP4A GEMV `M<=16` / dequant-GEMM `M>16`), and
+tiered `T3_2`/`U9_2` routed experts (465 + 47 per MoE layer) pre-decoded at load into `T3_2_D` (`144 B/512w`) and
+`U9_2_D` (`136 B/256w`) in a `114.99 GiB` NUMA-interleaved host arena with AVX2 decoded kernels (`blk128` Q8/total-bias,
+group cap `16`, deferred vectorized `clamped_relu2`) **plus tiered GPU VRAM expert cache** (`.nc_eprof` hot-slot
+preload, `--promote 4` Aged-LFU, `--borrow 1` prefill tail lending, `T=1` batched and `T>1` grouped DP4A GPU kernels
+with down-exps BF16 Hadamard `B=1024`). On the 4-GPU rig (`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`,
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `2,1,0,3` / `11,10,14,17`): **`1,901/18,432` (10.3%)** VRAM slots at `--ctx 8192`
+plain (**`1,017/18,432` / 5.5%** at `1M` FP8 KV with suffix), **`37.36–43.20` / `79.67 tok/s`** `pp 128/512`,
+**`14.54 tok/s`** greedy chat decode (`75.9%` VRAM hit, up from `2.95 tok/s` CPU-only), and **`18.88 tok/s`** verbatim
+suffix copy (`91.3%` accept, `4.00 tok/step`). The checkpoint is by **TernaryNet**, derived from **Mistral AI**'s
+`NemoChonk-Flash-422B-A24B-Preview` under the Mistral 5 Ecosystem Open-Weight License; benchmarks & optimization in this
+repo are by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
 [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya). See
-[docs/NEMOCHONK.md](docs/NEMOCHONK.md#ternarynet-t-nemochonk-flash-422b-a24b-preview-gguf-mistral-large5-105-gb) for details and `nemochonk-ternary-flash-422b-1m.json`:
+[docs/NEMOCHONK.md](docs/NEMOCHONK.md#ternarynet-t-nemochonk-flash-422b-a24b-preview-gguf-mistral-large5-105-gb) for
+details and `nemochonk-ternary-flash-422b-1m.json`:
 
 ```bash
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \

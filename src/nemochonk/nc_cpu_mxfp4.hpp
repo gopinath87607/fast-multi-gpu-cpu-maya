@@ -28,7 +28,8 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
-// A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
+inline constexpr int NC_CPU_MAX_GROUP_TOKS = 16;
+// A grouped CPU expert job: ONE expert evaluated across `count` (1..16) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
@@ -41,9 +42,9 @@ struct CpuExpertGroup {
     const float*   w2_row_scale = nullptr; // TernaryNet expert per-output-row F32 scale (w2), null otherwise
     const float*   w2_hadamard_signs = nullptr; // Prism folded expert down_proj signs [I]
     int            w2_hadamard_block = 0;       // Prism folded expert down_proj block size, 0 = identity
-    int count = 0;                       // 1..8 tokens hitting this expert
-    int token_idx[8] = {};
-    float weight[8]  = {};
+    int count = 0;                       // 1..16 tokens hitting this expert
+    int token_idx[NC_CPU_MAX_GROUP_TOKS] = {};
+    float weight[NC_CPU_MAX_GROUP_TOKS]  = {};
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -63,9 +64,20 @@ bool nc_cpu_has_avx2() noexcept;
 
 // Runtime-dispatched K-quant CPU activation quantizer & dot products (used by CpuMxfp4Pool & unit tests)
 void nc_quant_f32_to_q8_1_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+// Q8_1 with a single quantization scale d shared across each 128-value group (4 consecutive 32-value
+// blocks); each block keeps its own exact s = d * sum(qs). Required by pre-decoded T3_2_D/U9_2_D kernels.
+void nc_quant_f32_to_q8_1_blk128_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+// Same shared-scale layout but stores the total dequantized activation sum only in block0.s (other blocks 0).
+void nc_quant_f32_to_q8_1_blk128_total_cpu(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
-                                 const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+                                 const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m,
+                                 bool total_bias = false) noexcept;
+
+// Convert raw TernaryNet T3_2/U9_2 expert rows into the pre-decoded host format (T3_2_D/U9_2_D)
+// with per-output-row F32 scales folded into the per-128-weight fp32 block scales.
+void nc_ternary_convert_rows_cpu(NcQuantType raw_qt, const uint8_t* raw_rows, const float* row_scales,
+                                 uint8_t* dst_rows, int nrows, int K) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -135,6 +147,8 @@ private:
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
     bool use_mxfp4_q8_ = false;
+    bool cur_blk128_q8_ = false;
+    bool cur_total_bias_q8_ = false;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
@@ -189,6 +203,7 @@ void nc_mxfp4_row_multi_tok_q8_1_avx2_impl(const uint8_t* packed_row, const uint
                                            float* out_m) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
+void nc_quant_f32_to_q8_1_blk128_avx2_impl(const float* x, NcCpuActQ8_1* out, int K, bool total_bias) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
@@ -203,6 +218,12 @@ void nc_t3_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
                                      int cnt, int K, float* out_m) noexcept;
 void nc_u9_2_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+void nc_t3_2d_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m, bool total_bias) noexcept;
+void nc_u9_2d_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m, bool total_bias) noexcept;
+void nc_ternary_convert_rows_avx2_impl(NcQuantType raw_qt, const uint8_t* raw_rows, const float* row_scales,
+                                       uint8_t* dst_rows, int nrows, int K) noexcept;
 void nc_clamped_relu2_vec_avx2_impl(float* y, int n, float clamp_scale) noexcept;
 #endif
 

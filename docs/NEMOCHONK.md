@@ -297,30 +297,67 @@ Implemented format features:
   `nc_hadamard_transform_f32_inplace` for dense linears and the routed latent input, CPU FWHT for the routed
   intermediate activation before expert `down_exps`. Per-weight block sizes (`512`/`1024`) and the six explicit
   sign vectors (`1536..22528`) come from `prism.hadamard.*`.
-- **Tiered routed experts**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2` experts per projection with separate
-  `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors (`[7168,465]`, `[1536,465]`, ...).
-  All routed experts are loaded into a variable-size host arena (~94 GB) and evaluated by the CPU pool; the dense
-  `U27_1` weights (~8.2 GB compressed) and Q6_K embedding/head stay quantized in GPU VRAM. GPU expert slots are
-  disabled for tiered stacks. `--borrow 0` is recommended (no VRAM expert pool to lend); large-head prefill/verify
-  row counts >16 use 16-row GEMV tiles to avoid dequantizing the 2.4 GB Q6_K LM head.
+- **Tiered routed experts & VRAM expert cache**: 36 MoE layers each store 465 `T3_2` + 47 `U9_2` experts per
+  projection with separate `*_map_lo/hi` `[512]` bijections and per-output-row F32 `.scale` tensors
+  (`[7168,465]`, `[1536,465]`, ...).
+  - **Pre-decoded host formats (`T3_2_D` / `U9_2_D`)**: at load, raw expert rows are converted with their
+    per-row scales folded in into **`T3_2_D`** (`144 B / 512` weights = `16 B` fp32 folded block scales +
+    `128 B` 2-bit codes) and **`U9_2_D`** (`136 B / 256` weights = `8 B` fp32 folded block scales + `128 B`
+    4-bit codes), growing the NUMA-interleaved host arena from `86.78` to **`114.99 GiB`** (`57.49 + 57.49 GiB`).
+  - **CPU decoded AVX2 path**: AVX2 decoded `T3_2_D`/`U9_2_D` multi-token row kernels with shared `blk128` Q8
+    activation quantization and optional total-bias layout, HT enable/disable policy for prefill/verify vs decode,
+    group cap `16` (`NC_CPU_MAX_GROUP_TOKS`), direct row-partitioned phase 1, and deferred vectorized
+    `clamped_relu2`.
+  - **GPU dense `U27_1` pre-decoding**: dense `U27_1` linears are pre-decoded at load into signed `int8` codes +
+    `fp16` block scales (`nc_u27_1_decode_to_i8`), running DP4A GEMV (`M <= 16`) and dequant-GEMM (`M > 16`);
+    large-head prefill/verify row counts `> 16` continue using 16-row GEMV tiles to avoid dequantizing the
+    2.4 GB `Q6_K` LM head.
+  - **VRAM expert cache, `.nc_eprof`, Aged-LFU & Lend/Borrow**: tiered experts now populate per-GPU VRAM expert
+    slots preloaded in `.nc_eprof` hot order (`--eprof 1`), with Aged-LFU promotion (`--promote 4`) and
+    `--borrow 1` lending MoE tail slots (`1.68–1.80 GiB` / `14–27` tail slots per GPU) for prefill workspace and
+    restoring them afterward.
+  - **Tiered GPU kernels**: `T = 1` batched DP4A (`nc_tier_experts_gpu_batched`) using precomputed folded latent
+    Q8 (`d_moe_lat_q8`, allocated outside the phase-aliased workspace arena so mixer scratch cannot overwrite it)
+    and `T > 1` grouped DP4A (`nc_tier_experts_gpu_grouped`, up to `NC_TIER_GPU_TASK_CAP = 8192` tasks) with
+    down-exps BF16 Hadamard (`B = 1024`).
+  - **Text-only checkpoint**: vision and MTP weights are absent in this GGUF; keep `--vision 0 --mtp 0`.
 
 Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
-`/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, 4-GPU split `11,10,14,17`, GPU order `2,1,0,3`,
-`--kv-fp8 1`, `--chunk 4096`, suffix lookup enabled). Measured validation on the 4-GPU rig
-(`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, with all three shards SHA-256 verified):
+`/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, 4-GPU split `11,10,14,17`,
+GPU order `2,1,0,3` placing both 8 GB RTX 5060s on blocks `0..10 / 11..20` and both 12 GB RTX 3060s on blocks
+`21..34 / 35..51`, `--kv-fp8 1`, `--chunk 4096`, `--promote 4`, `--borrow 1`, `--eprof 1`, `--vision 0 --mtp 0`,
+suffix lookup enabled). Measured post-optimization validation on the 4-GPU rig
+(`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, all three shards SHA-256 verified):
 
-- **Load/footprint**: loads cleanly in **~15.8 s** when the 105 GB checkpoint is in host page cache; host expert
-  arena **86.78 GiB** (`43.39 + 43.39 GiB` NUMA-interleaved), dense weights **1.61–4.02 GiB/GPU**, FP8 KV @ `1M`
-  **1.27 / 1.91 / 1.91 / 2.55 GiB** on the four GPUs (fits both 8 GB 5060s and both 12 GB 3060s), **0/18,432**
-  VRAM expert slots. Full `nc_unit_test` passes including all TernaryNet CPU/GPU dequant, AVX2 dot, Hadamard,
-  folded U27_1 GEMV (`M=4,16`) and dequant-GEMM (`M=17`) tests.
-- **Generation smoke**: coherent code output on a Python-function prompt; `Hello!` on a short greeting; 1M-context
-  config loads and generates; suffix lookup repeat prompt **4.73 tok/s** (`79.2%` accept, `3.38 tok/step`) vs
-  **2.95 tok/s** plain decode on the same rig.
-- **Benchmark (`--bench --pp 128,512 --tg 16`, suffix mode)**: prefill **17.32 / 21.20 tok/s**, decode
-  **2.95 tok/s**. This initial port keeps all routed experts on the CPU with 0 VRAM expert slots and Q6_K LM-head
-  GEMV; further speedups would come from GPU tiered-expert kernels and deeper CPU/pipeline tuning. Do not assume
-  the TTGAI Flash timings above apply to the 2-bit ternary checkpoint.
+- **Load/footprint**: loads cleanly in **~29–36 s** (up from ~15.8 s due to host `T3_2_D`/`U9_2_D` conversion
+  and GPU slot preload, with the 105 GB checkpoint in host page cache); host expert arena **`114.99 GiB`**
+  (`57.49 + 57.49 GiB` NUMA-interleaved), dense/head weights **`2.47–5.61 GiB/GPU`** (pre-decoded `U27_1` + `Q6_K`),
+  FP8 KV @ `1M` **`1.27 / 1.91 / 1.91 / 2.55 GiB`** on the four GPUs. VRAM expert slots:
+  - `--ctx 8192`, `--spec none`: `60 / 51 / 59 / 44` slots/MoE = **`1,901 / 18,432` (10.3%)**
+  - `--ctx 8192`, `--spec auto` (`spec_T=16`): `53 / 47 / 55 / 40` slots/MoE = **`1,739 / 18,432` (9.4%)**
+  - `--ctx 1048576` (`1M`), `--spec auto` (`spec_T=16`): `33 / 24 / 39 / 18` slots/MoE = **`1,017 / 18,432` (5.5%)**
+  Full `nc_unit_test` passes (`ALL UNIT TESTS: PASS`), including `T3_2_D`/`U9_2_D` host conversion, decoded AVX2
+  multi-token dot & total-bias layout, GPU Hadamard (`B=512,1024`), pre-decoded `U27_1` DP4A GEMV (`M=1,4,16`)
+  and dequant-GEMM (`M=17`), and tiered GPU batched/grouped MoE + down Hadamard (`B=1024`) tests.
+- **Generation smoke & 1M fit**:
+  - Plain greedy (`--ctx 8192 --spec none --temp 0 --gen 68`, Python-function prompt): coherent code output at
+    **14.54 tok/s** decode (`14.81 tok/s` prefill on 15 tok, **75.9%** VRAM hit `18,304/24,120`, 173 promos) —
+    **4.9×** faster than the initial 2.95 tok/s CPU-only port.
+  - Verbatim suffix repeat (`--ctx 8192 --spec auto --lookup-max-t 16 --spec-max 15 --temp 0`): exact verbatim
+    copy at **18.88 tok/s** decode (**91.3%** accept, **4.00 tok/step**, **57.0%** VRAM hit, `23.19 tok/s` prefill)
+    — **4.0×** faster than the initial 4.73 tok/s CPU-only suffix run.
+  - Full `1M`-context production config (`nemochonk-ternary-flash-422b-1m.json` args, `--ctx 1048576`,
+    `--reasoning max`, `--spec auto`): loads in **29.27 s** with `1,017/18,432` (5.5%) VRAM slots and `--borrow 1`
+    active across all 4 GPUs, generating coherently at **10.79 tok/s** (**52.2%** VRAM hit, 100% suffix accept on
+    2 drafted tokens).
+- **Production benchmark (`--ctx 8192 --bench --pp 128,512 --tg 16`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`)**:
 
-**Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
-[`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya).
+| Mode | VRAM slots | `pp 128` | `pp 512` | `tg 16` (`pp 128` / `pp 512`) | VRAM Hit% (`pp 128` / `pp 512`) | Promos |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial CPU-only baseline (`--promote 0 --borrow 0`, suffix) | `0 / 18,432` (0%) | `17.32 tok/s` | `21.20 tok/s` | `2.95 tok/s` | `0%` | `0` |
+| **Plain (`--spec none`, `--promote 4 --borrow 1 --eprof 1`)** | **`1,901 / 18,432` (10.3%)** | **`37.36 tok/s`** | **`79.67 tok/s`** | **`9.30` / `11.41 tok/s`** | **`58.6%` / `69.4%`** | `404` / `272` |
+| **Suffix (`--spec auto --lookup-max-t 16 --spec-max 15`)** | **`1,739 / 18,432` (9.4%)** | **`43.20 tok/s`** | **`79.65 tok/s`** | **`9.33` / `10.93 tok/s`** | **`56.9%` / `67.4%`** | `405` / `264` |
+
+  (Do not assume the TTGAI MXFP4 Flash timings above apply directly to this 2-bit ternary checkpoint.)
+
+Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
