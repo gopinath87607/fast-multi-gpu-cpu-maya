@@ -22,11 +22,11 @@
     "--promote",
     "4",
     "--kv-fp8",
-    "1",
+    "0",
     "--dense-fp8",
-    "1",
+    "0",
     "--head-fp8",
-    "-1",
+    "0",
     "--borrow",
     "1",
     "--vision",
@@ -56,7 +56,7 @@
     "--ablate-scale",
     "3.0",
     "--splits",
-    "9,11,11,9"
+    "9,12,13,6"
   ],
   "cwd": "/home/gopi/strata-deepseek4",
   "model_name": "NemoChonk-Nano-95B-A7B-Preview",
@@ -86,7 +86,8 @@
     "STRATA_NC_BATCH_DF2_ADAPT": "1",
     "STRATA_NC_MIX_T": "4096",
     "STRATA_NC_CPU_HT": "0",
-    "STRATA_NC_CPU_SPIN_US": "0"
+    "STRATA_NC_CPU_SPIN_US": "0",
+    "STRATA_NC_CPU_MXFP4_Q8": "0"
   },
   "lib_dirs": [
     "/usr/local/cuda-13.2/lib64",

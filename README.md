@@ -292,7 +292,7 @@ cmake --build build-nemochonk -j
 ./build-nemochonk/nc_unit_test
 ```
 
-Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimited output/thinking budget (`default_max_tokens=0`)**, official sampling (**`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `top_k=0`**), scaled **FP8 KV (`--kv-fp8 1`)**, **FP8 dense weights (`--dense-fp8 1`)**, **Lend & Borrow (`--borrow 1`)**, **TensorFold DFlash2 + Suffix speculative decoding (`--dflash2 ... --dflash2-depth 1 --spec auto` with `STRATA_NC_BATCH_DF2=1`)**, **native Vision (`--vision 1`)**, **KV prefix cache + GDP checkpoints**, and **zero-spin per-NUMA-node CPU pools**:
+Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimited output/thinking budget (`default_max_tokens=0`)**, official sampling (**`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `top_k=0`**), **full native BF16 precision** (`--kv-fp8 0 --dense-fp8 0 --head-fp8 0`, `STRATA_NC_CPU_MXFP4_Q8=0` exact FP32 CPU dots; optional FP8 flags trade precision for higher speed & more VRAM expert slots), **Lend & Borrow (`--borrow 1`)**, **TensorFold DFlash2 + Suffix speculative decoding (`--dflash2 ... --dflash2-depth 1 --spec auto` with `STRATA_NC_BATCH_DF2=1`, lossless against exact BF16 target logits)**, **native Vision (`--vision 1`)**, **KV prefix cache + GDP checkpoints**, and **zero-spin per-NUMA-node CPU pools**:
 
 ```bash
 # Persistent launch/restart scripts (same pattern as tools/ds4):
@@ -302,7 +302,7 @@ Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimite
 # Detached: setsid nohup /home/gopi/strata-deepseek4/tools/nc/restart-nemochonk-1m-clean.sh > /tmp/nc_start.log 2>&1 < /dev/null &
 # Optional DS4-style deep memory cleanup: NC_CLEAN_MEMORY=1 .../restart-nemochonk-1m-clean.sh
 #
-# Recommended (uses nemochonk-nano-1m.json with DFlash2 d=1 tap=next_read_rms, --splits 9,11,11,9, --vram-reserve-gb 0.25, mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
+# Recommended (uses nemochonk-nano-1m.json: full-precision BF16 KV/dense/head + FP32 CPU MXFP4 dots, DFlash2 d=1 tap=next_read_rms, --splits 9,12,13,6, --vram-reserve-gb 0.25, mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/project-maya/.venv/bin/python" \
   "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
