@@ -8868,6 +8868,12 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
             impl_->taps_dumped = true;
         }
         if (need_full_logits || out_greedy_id != nullptr) {
+            // head_q8 aliases gl.d_act_q8, which MTP prefill/decode catch-up may have
+            // overwritten after nc_wide_read_rmsnorm produced it. Re-quantize the
+            // final hidden state immediately before the output head when prequantized.
+            if (head_q8 != nullptr) {
+                nc_quant_bf16_to_act_img(last_h, head_q8, 1, H, gl.stream);
+            }
             nc_linear_f32(gl.cublas, last_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, head_q8, gl.d_act_q8);
         }
         if (need_full_logits && out_last_logits) {
