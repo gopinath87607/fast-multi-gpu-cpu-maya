@@ -97,6 +97,14 @@ struct NcDflash2LoadOpts {
     bool quiet = false;
 };
 
+struct NcDf2TapCommitItem {
+    int slot_id = 0;
+    int pos0 = 0;
+    int n_rows = 0;
+    int stride = 1;
+    int row_off = 0;
+};
+
 class NcDflash2Drafter {
 public:
     NcDflash2Drafter();
@@ -140,9 +148,17 @@ public:
 
     // Pinned host destination buffer for tap `tap_idx` in ring slot `ring_slot` ([Tmax, H] BF16).
     uint16_t* host_tap_buf(int tap_idx, int ring_slot);
+    // Optional on-device buffer for taps residing on the DFlash2 GPU (avoids D2H->H2D roundtrip for small chunks).
+    __nv_bfloat16* local_tap_dev_buf(int tap_idx, int n_rows, int ring_slot = 0);
+    void set_local_tap_used(int tap_idx, bool used);
+    bool is_local_tap_used(int tap_idx) const;
     cudaEvent_t tap_done_event(int tap_idx, int ring_slot);
     bool init_tap_events(int tap_idx, int dev_id, std::string& err);
     int tap_ring_depth() const { return tap_ring_depth_; }
+
+    // Pre-stage constant mask_token_id embedding [H] BF16 on DFlash2 GPU so single-slot draft() uploads only 1 row.
+    bool set_mask_embedding(const uint16_t* h_mask_bf16, cudaStream_t stream, std::string& err);
+    bool has_mask_embedding() const;
 
     // Record `n_rows` of pending target taps from `ring_slot` into DFlash2 KV rings starting at `pos0`.
     // Must be called after the GPU streams writing host_tap_buf(..., ring_slot) have completed.
@@ -169,8 +185,18 @@ public:
                              int ring_slot,
                              std::string& err);
 
+    // Single-pass batched tap commit across multiple concurrent slots (reads fc_taps + wk/wv ONCE).
+    bool commit_taps_multi(cublasHandle_t cublas,
+                           cudaStream_t stream,
+                           __nv_bfloat16* shared_deq,
+                           size_t shared_deq_elems,
+                           const NcDf2TapCommitItem* items,
+                           int n_items,
+                           int ring_slot,
+                           std::string& err);
+
     // Draft up to `depth` tokens starting from anchor `last_token` (positioned at slot's DFlash2 pos).
-    // `h_block_emb_bf16` must hold `[1 + depth, H]` BF16 rows on host (row 0 = emb(last_token), rows 1..depth = emb(mask_token_id)).
+    // `h_block_emb_bf16` must hold `[1 + depth, H]` BF16 rows on host (or `[1, H]` if `anchor_only && has_mask_embedding()`).
     // Uses target's LM head (`draft_head_packed/scale` if non-null, else `output_w`).
     // Does NOT advance slot pos (caller commits exact accepted+1 target taps after verify!).
     bool draft(cublasHandle_t cublas,
@@ -191,7 +217,8 @@ public:
                std::vector<int>& out_draft_ids,
                std::vector<NcProbDist>& out_draft_dists,
                std::string& err,
-               int slot_id = -1);
+               int slot_id = -1,
+               bool anchor_only = false);
 
     // Batched N-slot DFlash2 draft: runs all N concurrent slots through the 5 draft layers,
     // shortlisted LM head, top-32, and selector in a single weight pass (reads draft+head weights ONCE).

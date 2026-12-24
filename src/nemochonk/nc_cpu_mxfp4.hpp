@@ -166,6 +166,7 @@ private:
     bool cur_blk128_q8_ = false;
     bool cur_total_bias_q8_ = false;
     bool cur_all_kq_ = false;
+    bool cur_all_mxfp4_ = false;
     bool cur_all_decoded_ = false;
     bool cur_direct_t1_decoded_ = false;
     int  cur_phase2_chunk_ = 0;

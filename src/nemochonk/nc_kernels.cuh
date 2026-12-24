@@ -46,6 +46,14 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    float max_forget, int T, int H, int R, cudaStream_t stream,
                    bool prebaked = false);
 
+// Fused (update + optional extra_update) -> optional in-place refusal-direction ablation -> wide write.
+void nc_wide_write_ablated(float* streams, const __nv_bfloat16* update,
+                           const __nv_bfloat16* extra_update,
+                           const float* d_write_param, const float* d_ret_param,
+                           float max_forget, const float* ablate_dir, const uint8_t* ablate_flags,
+                           float ablate_scale, int T, int H, int R, cudaStream_t stream,
+                           bool prebaked = false);
+
 // Fused wide write + read+RMSNorm (mixer write followed by FFN read of the new streams).
 // Matches nc_wide_write(...) followed by nc_wide_read_rmsnorm(...), reading/writing streams once.
 void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
@@ -54,6 +62,15 @@ void nc_wide_write_read_rmsnorm(float* streams, const __nv_bfloat16* update,
                                 const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                                 int T, int H, int R, float eps, cudaStream_t stream,
                                 bool prebaked = false);
+
+// Fused refusal-direction ablation on `update` + wide write + next-sublayer read+RMSNorm in 1 pass.
+void nc_wide_write_read_rmsnorm_ablated(float* streams, const __nv_bfloat16* update,
+                                        const __nv_bfloat16* extra_update,
+                                        const float* d_write_param, const float* d_ret_param, float max_forget,
+                                        const float* d_read_param, const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                                        const float* ablate_dir, const uint8_t* ablate_flags, float ablate_scale,
+                                        int T, int H, int R, float eps, cudaStream_t stream,
+                                        bool prebaked = false);
 
 // Refusal-direction ablation: projects dir out of T bf16 rows of H in place (flags[r] per row).
 void nc_ablate_rows_bf16(__nv_bfloat16* y, const float* dir, const uint8_t* flags, float scale,
@@ -259,6 +276,23 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
+
+struct NcGdpRollbackLayer {
+    __nv_bfloat16* q_all;
+    const __nv_bfloat16* q_hist;
+    __nv_bfloat16* k_all;
+    const __nv_bfloat16* k_hist;
+    __nv_bfloat16* v_all;
+    const __nv_bfloat16* v_hist;
+    float* ssm_all;
+    const float* ssm_hist;
+};
+
+// Single-launch batched GDP rollback across all GDP layers on one GPU (replaces 4*N_gdp cudaMemcpyAsync calls).
+void nc_gdp_rollback_layers(const NcGdpRollbackLayer* d_layers, int n_layers,
+                            int slot_id, int hist_idx,
+                            int q_elems, int k_elems, int v_elems, int ssm_elems,
+                            cudaStream_t stream);
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 static constexpr int NC_KV_PAGE_SHIFT = 8;
@@ -523,6 +557,12 @@ void nc_mxfp4_head_gemv_f32(const __nv_bfloat16* A,
 void nc_mxfp4_linear_bf16(const __nv_bfloat16* A,
                           const uint8_t* W_packed, const uint8_t* W_scale,
                           __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
+
+// Fused MXFP4 gate+up+SwiGLU (out = silu(A @ W_gate^T) * (A @ W_up^T)) for M <= 6 (DFlash2 MLP).
+void nc_mxfp4_gate_up_swiglu_bf16(const __nv_bfloat16* A,
+                                  const uint8_t* Wg_packed, const uint8_t* Wg_scale,
+                                  const uint8_t* Wu_packed, const uint8_t* Wu_scale,
+                                  __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
 
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
                              int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,

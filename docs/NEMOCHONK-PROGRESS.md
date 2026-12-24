@@ -183,6 +183,40 @@ MTP is attractive for single-stream decode (56.9% accept) but remains optional r
   45.5% → 36.2%; kept 64K. `--dflash2-l4-ctx 8192`: +30 slots / neutral short/10K decode, but truncates >8K
   drafter context on a 1M model; kept 32768. GPU order `[2,0,3,1]`: identical slots/perf; kept `[2,3,0,1]`.
 
+## 7. Waves 1–6 Kernel, Graph & DFlash2 Decode Optimizations
+
+All changes verified with **0 register spills / 0 stack** across `sm_75;80;86;89;90;120`, exact numerical parity (`nc_unit_test` PASS on both RTX 3060 `sm_86` and RTX 5060 `sm_120`), and exact `nemochonk-nano-1m.json` `1M` config (`--ablate on`, `--dflash2-depth 1`, `STRATA_NC_GRP_OPT=1` default):
+
+- **Kernel ALU & memory bandwidth**:
+  - Zero-smem bit-exact FP8-E4M3FN decode on `sm < 89` (`d_fp8x2_e4m3_to_f32x2_div256`): eliminates `s_lut[256]` shared-memory bank conflicts (`0` errs across all 254 non-NaN bytes; RTX 3060 FP8 GEMV `273.7 -> 328.1 GB/s`, +20%).
+  - Bit-exact shift-to-FP16 E2M1x8 decode (`d_e2m1x8_decode_div16384`): 4× fewer IALU ops across all 9 MXFP4 kernels (`0` errs across all 16×8 nibbles; grouped W1/W2 `222/237 -> 301/299 GB/s` on RTX 3060, `372/391 -> 625/692 GB/s` on RTX 5060).
+  - Zero-barrier `k_gdp_recurrence_warp` extended to all `T>=1`, speculative `ssm_hist`, and batched multi-slot GDP (`2.4×` faster: `0.0227 -> 0.0093 ms` on 3060, `0.0139 -> 0.0058 ms` on 5060).
+- **Engine, graphs & DFlash2**:
+  - Fused `nc_wide_write_ablated` / `nc_wide_write_read_rmsnorm_ablated` (restoring `fuse_wide_wr` with `--ablate on`), 1-launch/GPU `nc_gdp_rollback_layers`, packed 8-slot `GpuGroupPacket` H2D ring (1 DMA/MoE layer), packed single-DMA router D2H (`T<=4`), verify CUDA graphs extended to **`T=2, 3, 4`** (`graph_*_tv[3]`), hoisted `cnt == 2` grouped MXFP4 path, and direct multi-token CPU MXFP4 (`cur_all_mxfp4_`).
+  - Fused `nc_mxfp4_gate_up_swiglu_bf16`, on-device `d_local_taps` + CUDA-graphed `commit_taps` (`n_rows <= 4`), deferred remote tap syncs past LM head, single-sync stochastic `step 0`, and pre-staged `d_mask_emb`.
+
+### CLI Before/After (`1M` ctx, `--ablate on`, `--gen 256`)
+
+| Mode (`nemochonk-nano-1m.json` env) | Baseline | Waves 1–6 | Verify / Draft | Gain |
+|---|---:|---:|---|---:|
+| Greedy code (`d=1, temp=0, reasoning=none`, 37-tok prompt) | 54.47 tok/s | **65.38 tok/s** | `22.60 / 2.02 ms/st` | **+20.0%** |
+| Greedy code (`d=1, temp=0, reasoning=none`, LRU prompt, post-merge) | — | **74.94 tok/s** | `21.54 / 2.02 ms/st` (`1.78 tok/st`) | — |
+| Greedy code (`d=2, temp=0, reasoning=none`, 37-tok prompt) | 57.89 tok/s | **65.69–67.70 tok/s** | `25.79 / 2.24 ms/st` | **+13.5–17.0%** |
+| Prod default (`d=1, temp=1.0, reasoning=max`) | — | **61.81 tok/s** | `22.04 / 2.03 ms/st` (`93.8%` hit) | — |
+| Plain `T=1` (`--spec none, temp=0, gen=192`) | 48.89 tok/s | **53.97 tok/s** | no drafter | **+10.4%** |
+
+### Live HTTP Server Concurrency (`serve/server.py`, `numactl --interleave=0,1`, `0.50%` idle CPU, `VmSwap: 0 kB`)
+
+| Concurrency | Params | Aggregate tok/s | Per-stream tok/s | Notes |
+|---:|---|---:|---:|---|
+| `N=1` | `temp=0, reasoning=none`, 256 tok | **62.67** | 62.67 | peaked `69.6 tok/s` live (`step=24.6 ms`) |
+| `N=1` | `temp=1.0, reasoning=max`, 256 tok | **61.66** | 61.66 | `ttft=0.36 s` |
+| `N=2` | `temp=0`, 192 tok | **92.17** | 48.11 | `step=30.3 ms` |
+| `N=3` | `temp=1.0`, 192 tok | **101.18** | 35.31 | peaked `115.7 tok/s` live (`step=27.1 ms`) |
+| `N=4` | `temp=0`, 192 tok | **124.03** | 32.18 | `ttft=0.19 s` |
+| `N=8` | `temp=0`, 128 tok | **126.63** | 17.77 | 0 CUDA errors, `0.50%` idle CPU |
+
+Benchmarks & optimization by Gopi (`@gopinath87607`) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 
 ---
 

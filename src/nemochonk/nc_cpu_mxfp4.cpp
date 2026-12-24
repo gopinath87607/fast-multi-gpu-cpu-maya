@@ -1209,6 +1209,114 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
             return;
         }
+        if (cur_all_mxfp4_) {
+            if (use_mxfp4_q8_ && (I & 31) == 0) {
+                const int b32_per_g = I >> 5;
+                const int total_b = n_groups * b32_per_g;
+                const int b0 = (int)((int64_t)tid * total_b / cur_active_);
+                const int b1 = (int)((int64_t)(tid + 1) * total_b / cur_active_);
+                const size_t kq_per_H = static_cast<size_t>(H >> 5);
+                const size_t kq_per_I = static_cast<size_t>(I >> 5);
+                const NcCpuActQ8_1* act_ptrs[NC_CPU_MAX_GROUP_TOKS];
+                float om[NC_CPU_MAX_GROUP_TOKS];
+                for (int bi = b0; bi < b1; ) {
+                    const int g_i = bi / b32_per_g;
+                    const int rb0 = bi % b32_per_g;
+                    const int rb1 = std::min(b32_per_g, rb0 + (b1 - bi));
+                    const auto& grp = cur_groups_[g_i];
+                    const int cnt = grp.count;
+                    const int ioff = grp_inter_off_[g_i];
+                    const int r0 = rb0 << 5;
+                    const int r1 = rb1 << 5;
+                    if (cnt == 1) {
+                        const NcCpuActQ8_1* xq = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[0]) * kq_per_H;
+                        float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                        for (int r = r0; r < r1; r += 4) {
+                            mxfp4_gemv_4rows_q8(
+                                use_avx2_,
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                                xq, H, dst + r);
+                        }
+                        clamped_relu2_vec(use_avx2_, dst + r0, r1 - r0, cur_clamp_);
+                        nc_quant_f32_to_q8_1_cpu(
+                            dst + r0,
+                            kq_inter_q8_.data() + static_cast<size_t>(ioff) * kq_per_I + (size_t)rb0,
+                            r1 - r0);
+                    } else {
+                        for (int m = 0; m < cnt; ++m) {
+                            act_ptrs[m] = kq_x_q8_.data() + static_cast<size_t>(grp.token_idx[m]) * kq_per_H;
+                        }
+                        for (int r = r0; r < r1; ++r) {
+                            mxfp4_row_multi_tok_q8(
+                                use_avx2_,
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                                act_ptrs, cnt, H, om);
+                            for (int m = 0; m < cnt; ++m) {
+                                inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
+                            }
+                        }
+                        for (int m = 0; m < cnt; ++m) {
+                            float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
+                            clamped_relu2_vec(use_avx2_, dst, r1 - r0, cur_clamp_);
+                            nc_quant_f32_to_q8_1_cpu(
+                                dst,
+                                kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I + (size_t)rb0,
+                                r1 - r0);
+                        }
+                    }
+                    bi += (rb1 - rb0);
+                }
+                return;
+            }
+            const int q_per_g = I >> 2;
+            const int total_q = n_groups * q_per_g;
+            const int q0 = (int)((int64_t)tid * total_q / cur_active_);
+            const int q1 = (int)((int64_t)(tid + 1) * total_q / cur_active_);
+            const float* x_ptrs[NC_CPU_MAX_GROUP_TOKS];
+            float om[NC_CPU_MAX_GROUP_TOKS];
+            for (int q = q0; q < q1; ) {
+                const int g_i = q / q_per_g;
+                const int rq0 = q % q_per_g;
+                const int rq1 = std::min(q_per_g, rq0 + (q1 - q));
+                const auto& grp = cur_groups_[g_i];
+                const int cnt = grp.count;
+                const int ioff = grp_inter_off_[g_i];
+                const int r0 = rq0 << 2;
+                const int r1 = rq1 << 2;
+                if (cnt == 1) {
+                    const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    for (int r = r0; r < r1; r += 4) {
+                        mxfp4_gemv_4rows(
+                            use_avx2_,
+                            grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                            grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                            x, H, dst + r);
+                    }
+                    clamped_relu2_vec(use_avx2_, dst + r0, r1 - r0, cur_clamp_);
+                } else {
+                    for (int m = 0; m < cnt; ++m) x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
+                    for (int r = r0; r < r1; ++r) {
+                        mxfp4_row_multi_tok(
+                            use_avx2_,
+                            grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                            grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                            x_ptrs, cnt, H, om);
+                        for (int m = 0; m < cnt; ++m) {
+                            inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
+                        }
+                    }
+                    for (int m = 0; m < cnt; ++m) {
+                        clamped_relu2_vec(use_avx2_, inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                          r1 - r0, cur_clamp_);
+                    }
+                }
+                q += (rq1 - rq0);
+            }
+            return;
+        }
         constexpr int TILE = 64;
         const int tiles_per_grp = (I + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
@@ -1639,6 +1747,91 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
             return;
         }
+        if (cur_all_mxfp4_) {
+            const int quads_H = H >> 2;
+            const int r0 = ((int)((int64_t)tid * quads_H / cur_active_)) << 2;
+            const int r1 = ((int)((int64_t)(tid + 1) * quads_H / cur_active_)) << 2;
+            if (r0 >= r1) return;
+            if (use_mxfp4_q8_ && (I & 31) == 0) {
+                const size_t kq_per_I = static_cast<size_t>(I >> 5);
+                const NcCpuActQ8_1* act_ptrs[NC_CPU_MAX_GROUP_TOKS];
+                float om[NC_CPU_MAX_GROUP_TOKS];
+                for (int g_i = 0; g_i < n_groups; ++g_i) {
+                    const auto& grp = cur_groups_[g_i];
+                    const int cnt = grp.count;
+                    const int ioff = grp_inter_off_[g_i];
+                    if (cnt == 1) {
+                        const NcCpuActQ8_1* xq = kq_inter_q8_.data() + static_cast<size_t>(ioff) * kq_per_I;
+                        float* dst = cur_out_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                        const float wt = grp.weight[0];
+                        for (int r = r0; r < r1; r += 4) {
+                            float o4[4];
+                            mxfp4_gemv_4rows_q8(
+                                use_avx2_,
+                                grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
+                                grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
+                                xq, I, o4);
+                            dst[r + 0] += o4[0] * wt;
+                            dst[r + 1] += o4[1] * wt;
+                            dst[r + 2] += o4[2] * wt;
+                            dst[r + 3] += o4[3] * wt;
+                        }
+                    } else {
+                        for (int m = 0; m < cnt; ++m) {
+                            act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
+                        }
+                        for (int r = r0; r < r1; ++r) {
+                            mxfp4_row_multi_tok_q8(
+                                use_avx2_,
+                                grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
+                                grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
+                                act_ptrs, cnt, I, om);
+                            for (int m = 0; m < cnt; ++m) {
+                                cur_out_[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            const float* x_ptrs[NC_CPU_MAX_GROUP_TOKS];
+            float om[NC_CPU_MAX_GROUP_TOKS];
+            for (int g_i = 0; g_i < n_groups; ++g_i) {
+                const auto& grp = cur_groups_[g_i];
+                const int cnt = grp.count;
+                const int ioff = grp_inter_off_[g_i];
+                if (cnt == 1) {
+                    const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                    float* dst = cur_out_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                    const float wt = grp.weight[0];
+                    for (int r = r0; r < r1; r += 4) {
+                        float o4[4];
+                        mxfp4_gemv_4rows(
+                            use_avx2_,
+                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
+                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
+                            x, I, o4);
+                        dst[r + 0] += o4[0] * wt;
+                        dst[r + 1] += o4[1] * wt;
+                        dst[r + 2] += o4[2] * wt;
+                        dst[r + 3] += o4[3] * wt;
+                    }
+                } else {
+                    for (int m = 0; m < cnt; ++m) x_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                    for (int r = r0; r < r1; ++r) {
+                        mxfp4_row_multi_tok(
+                            use_avx2_,
+                            grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
+                            grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
+                            x_ptrs, cnt, I, om);
+                        for (int m = 0; m < cnt; ++m) {
+                            cur_out_[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const int TILE = (n_groups <= 2) ? 16 : 32;
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
@@ -1833,6 +2026,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     bool any_decoded = false;
     bool all_decoded = (n_groups > 0);
     bool all_kq = (n_groups > 0);
+    bool mxfp4_no_had = true;
     bool dec_has_t3_x = false, dec_has_u9_x = false;
     bool dec_no_row_scales = true;
     int  dec_had_block = groups[0].w2_hadamard_block;
@@ -1859,9 +2053,14 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         } else {
             all_decoded = false;
             all_kq = false;
-            if (groups[g].fmt == ExpertFmt::MXFP4) any_mxfp4 = true;
-            else if (groups[g].fmt == ExpertFmt::BF16) has_bf16_groups_ = true;
-            else has_sk_groups_ = true;
+            if (groups[g].fmt == ExpertFmt::MXFP4) {
+                any_mxfp4 = true;
+                if (groups[g].w2_hadamard_block != 0) mxfp4_no_had = false;
+            } else if (groups[g].fmt == ExpertFmt::BF16) {
+                has_bf16_groups_ = true;
+            } else {
+                has_sk_groups_ = true;
+            }
         }
     }
     use_mxfp4_q8_ = (mxfp4_q8_env && use_avx2_ && any_mxfp4 && (latent_dim & 31) == 0 && (inter_dim & 31) == 0);
@@ -1968,9 +2167,11 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     cur_active_ = std::max(1, active);
     cur_direct_t1_ = (!has_kq_groups_ && !has_sk_groups_ && !has_bf16_groups_ && n_tokens == 1 &&
                       total_toks == n_groups && (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
+    cur_all_mxfp4_ = (!has_kq_groups_ && !has_sk_groups_ && !has_bf16_groups_ && any_mxfp4 && mxfp4_no_had &&
+                      !cur_direct_t1_ && (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
     cur_direct_t1_decoded_ = (cur_all_decoded_ && n_tokens == 1 && total_toks == n_groups &&
                               (inter_dim & 3) == 0 && (latent_dim & 3) == 0);
-    const bool direct_out = cur_direct_t1_ || cur_direct_t1_decoded_ || cur_all_kq_;
+    const bool direct_out = cur_direct_t1_ || cur_all_mxfp4_ || cur_direct_t1_decoded_ || cur_all_kq_;
     if (!direct_out) {
         const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
         if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
@@ -2046,7 +2247,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
             }
 #endif
         }
-    } else if (has_kq_groups_ || (use_mxfp4_q8_ && !cur_direct_t1_)) {
+    } else if (has_kq_groups_ || (use_mxfp4_q8_ && !cur_direct_t1_ && !cur_all_mxfp4_)) {
         if (total_toks >= 4 && active > 1) {
             run_phase(2);
         } else {

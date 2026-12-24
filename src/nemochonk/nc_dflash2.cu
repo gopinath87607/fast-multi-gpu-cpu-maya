@@ -481,6 +481,30 @@ __global__ void k_df2_swiglu_bf16(const __nv_bfloat16* __restrict__ gate,
     out[i] = __float2bfloat16_rn((g / (1.0f + __expf(-g))) * u);
 }
 
+// Gather arbitrary BF16 rows from on-device local tap buffer into contiguous scratch.
+__global__ void k_df2_gather_rows_bf16(const __nv_bfloat16* __restrict__ src,
+                                       const int32_t* __restrict__ row_idx,
+                                       __nv_bfloat16* __restrict__ dst,
+                                       int H) {
+    const int out_r = blockIdx.x;
+    const int in_r = row_idx[out_r];
+    const uint4* sp = reinterpret_cast<const uint4*>(src + (int64_t)in_r * H);
+    uint4* dp = reinterpret_cast<uint4*>(dst + (int64_t)out_r * H);
+    const int H8 = H >> 3;
+    for (int c = threadIdx.x; c < H8; c += blockDim.x) dp[c] = sp[c];
+}
+
+// Fill rows 1..D of d_emb with constant mask_token_id embedding [H] on GPU.
+__global__ void k_df2_fill_mask_rows_bf16(const __nv_bfloat16* __restrict__ mask_row,
+                                          __nv_bfloat16* __restrict__ d_emb,
+                                          int H) {
+    const int r = blockIdx.x + 1;
+    const uint4* sp = reinterpret_cast<const uint4*>(mask_row);
+    uint4* dp = reinterpret_cast<uint4*>(d_emb + (int64_t)r * H);
+    const int H8 = H >> 3;
+    for (int c = threadIdx.x; c < H8; c += blockDim.x) dp[c] = sp[c];
+}
+
 // Per-(row, head) RMSNorm + optional NeoX split-half RoPE for block Q and K.
 // Supports dynamic single-slot (`dyn`) and multi-slot batched (`bmeta`) CUDA graph launches.
 __global__ void k_df2_qk_norm_rope_bf16(const __nv_bfloat16* __restrict__ q,
@@ -542,12 +566,13 @@ __global__ void k_df2_kv_write_ring_bf16(const __nv_bfloat16* __restrict__ kin,
                                          __nv_bfloat16* __restrict__ vring,
                                          int32_t* __restrict__ tag,
                                          int cap, int sink, int n_heads, int HD,
-                                         int pos0, float eps, float rope_theta, bool use_rope) {
+                                         int pos0, float eps, float rope_theta, bool use_rope,
+                                         const int32_t* __restrict__ d_pos0 = nullptr) {
     const int r = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
     if (d >= HD) return;
-    const int pos = pos0 + r;
+    const int pos = (d_pos0 ? *d_pos0 : pos0) + r;
     int slot = 0;
     if (sink <= 0) {
         slot = pos % cap;
@@ -1417,8 +1442,8 @@ size_t nc_df2_estimate_vram_bytes(const NcDflash2Config& cfg,
         }
     }
 
-    // Small activation + topk + optional local FP8 dequant buffer (~128 MiB)
-    const double act_bytes = fp8_weights ? 128e6 : 48e6;
+    // Small activation + topk scratch (~24 MiB; M<=16 never allocates local FP8 dequant buffer)
+    const double act_bytes = 36e6;
     return (size_t)(w_bytes + kv_bytes + act_bytes);
 }
 
@@ -1461,6 +1486,14 @@ struct Df2GraphEntry {
     cudaStream_t stream = nullptr;
     cudaGraphExec_t exec_fwd = nullptr;
     cudaGraphExec_t exec_greedy = nullptr;
+};
+
+struct Df2CommitGraphEntry {
+    int ks = 0;
+    int mc = 0;
+    uint32_t local_mask = 0;
+    cudaStream_t stream = nullptr;
+    cudaGraphExec_t exec = nullptr;
 };
 
 struct NcDflash2Drafter::Impl {
@@ -1542,9 +1575,24 @@ struct NcDflash2Drafter::Impl {
     Df2BatchMeta*  h_bmeta = nullptr;
 
     std::vector<Df2GraphEntry> graphs;
+    std::vector<Df2CommitGraphEntry> commit_graphs;
     bool graph_disabled = false;
 
-    // Optional fallback deq buffer if shared_deq is too small
+    // Fast single-transfer tap packing, pinned gather staging, local GPU taps, and pre-staged mask row
+    static constexpr int PACK_MAX_ROWS = 16;
+    __nv_bfloat16* d_taps_packed = nullptr; // [n_taps, PACK_MAX_ROWS, H]
+    uint16_t*      h_taps_packed = nullptr; // pinned [n_taps, PACK_MAX_ROWS, H]
+    uint16_t*      h_gather_tmp = nullptr;  // pinned [CTX_MB, H]
+    int32_t*       d_gather_rows = nullptr; // [CTX_MB]
+    int32_t*       h_gather_rows = nullptr; // pinned [CTX_MB]
+    int32_t*       d_commit_pos0 = nullptr; // [1]
+    int32_t*       h_commit_pos0 = nullptr; // pinned [1]
+    __nv_bfloat16* d_mask_emb = nullptr;    // [H] constant mask_token_id embedding
+    bool           d_emb_single_mask_ready = false;
+    std::vector<__nv_bfloat16*> d_local_taps; // [n_taps] non-null only for taps on dev_id ([CTX_MB, H])
+    std::vector<bool>           local_tap_used;
+
+    // Optional fallback deq buffer if shared_deq is too small (only used for prefill M > 16!)
     __nv_bfloat16* d_local_deq = nullptr;
     size_t         local_deq_elems = 0;
 
@@ -1710,6 +1758,10 @@ struct NcDflash2Drafter::Impl {
             if (ge.exec_greedy) { cudaGraphExecDestroy(ge.exec_greedy); ge.exec_greedy = nullptr; }
         }
         graphs.clear();
+        for (auto& cg : commit_graphs) {
+            if (cg.exec) { cudaGraphExecDestroy(cg.exec); cg.exec = nullptr; }
+        }
+        commit_graphs.clear();
         graph_disabled = false;
         for (auto& w : fc_taps) df2_free_linear(w);
         fc_taps.clear();
@@ -1739,12 +1791,18 @@ struct NcDflash2Drafter::Impl {
         fr(d_logits); fr(d_topk_cval); fr(d_topk_cidx); fr(d_topval); fr(d_toptok);
         fr(d_out_tok); fr(d_sel_scores); fr(d_attn_part_m); fr(d_attn_part_l); fr(d_attn_part_o);
         fr(d_fn_draft); fr(d_sel_scores_b); fr(d_prev_toks); fr(d_graph_dyn); fr(d_bmeta);
+        fr(d_taps_packed); fr(d_gather_rows); fr(d_commit_pos0); fr(d_mask_emb);
+        d_emb_single_mask_ready = false;
+        for (auto*& p : d_local_taps) fr(p);
+        d_local_taps.clear();
+        local_tap_used.clear();
         fr(d_local_deq);
         local_deq_elems = 0;
 
         auto frh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         frh(h_emb); frh(h_topval); frh(h_toptok); frh(h_out_tok); frh(h_sel_scores);
         frh(h_sel_scores_b); frh(h_prev_toks); frh(h_graph_dyn); frh(h_bmeta);
+        frh(h_taps_packed); frh(h_gather_tmp); frh(h_gather_rows); frh(h_commit_pos0);
         for (auto& vec : h_taps) for (auto*& p : vec) frh(p);
         h_taps.clear();
         for (size_t ti = 0; ti < ev_taps.size(); ++ti) {
@@ -1966,6 +2024,9 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
     if (!(impl_->d_prev_toks    = impl_->dev_alloc<int32_t>(DF2_MAX_BATCH_N, err, vram_bytes_))) return false;
     if (!(impl_->d_graph_dyn    = impl_->dev_alloc<Df2Dyn>(1, err, vram_bytes_))) return false;
     if (!(impl_->d_bmeta        = impl_->dev_alloc<Df2BatchMeta>(1, err, vram_bytes_))) return false;
+    if (!(impl_->d_taps_packed  = impl_->dev_alloc<__nv_bfloat16>((size_t)n_taps * Impl::PACK_MAX_ROWS * (size_t)H, err, vram_bytes_))) return false;
+    if (!(impl_->d_gather_rows  = impl_->dev_alloc<int32_t>(Impl::CTX_MB, err, vram_bytes_))) return false;
+    if (!(impl_->d_commit_pos0  = impl_->dev_alloc<int32_t>(1, err, vram_bytes_))) return false;
 
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_emb, (size_t)B * H * sizeof(uint16_t)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_topval, (size_t)D * DF2_TOPK * sizeof(float)));
@@ -1976,10 +2037,16 @@ bool NcDflash2Drafter::load(const NcDflash2LoadOpts& opts,
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_prev_toks, DF2_MAX_BATCH_N * sizeof(int32_t)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_graph_dyn, sizeof(Df2Dyn)));
     DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_bmeta, sizeof(Df2BatchMeta)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_taps_packed, (size_t)n_taps * Impl::PACK_MAX_ROWS * (size_t)H * sizeof(uint16_t)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_gather_tmp, (size_t)Impl::CTX_MB * (size_t)H * sizeof(uint16_t)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_gather_rows, (size_t)Impl::CTX_MB * sizeof(int32_t)));
+    DF2_CUDA_CHECK(cudaMallocHost(&impl_->h_commit_pos0, sizeof(int32_t)));
 
     impl_->h_taps.resize((size_t)n_taps);
     impl_->ev_taps.resize((size_t)n_taps);
     impl_->ev_tap_devs.assign((size_t)n_taps, -1);
+    impl_->d_local_taps.assign((size_t)n_taps, nullptr);
+    impl_->local_tap_used.assign((size_t)n_taps, false);
     for (int t = 0; t < n_taps; ++t) {
         impl_->h_taps[(size_t)t].assign((size_t)tap_ring_depth_, nullptr);
         impl_->ev_taps[(size_t)t].assign((size_t)tap_ring_depth_, nullptr);
@@ -2020,6 +2087,22 @@ uint16_t* NcDflash2Drafter::host_tap_buf(int tap_idx, int ring_slot) {
     return impl_->h_taps[(size_t)tap_idx][(size_t)rs];
 }
 
+__nv_bfloat16* NcDflash2Drafter::local_tap_dev_buf(int tap_idx, int n_rows, int ring_slot) {
+    if (!loaded_ || ring_slot != 0 || n_rows <= 0 || n_rows > Impl::CTX_MB) return nullptr;
+    if (tap_idx < 0 || tap_idx >= (int)impl_->d_local_taps.size()) return nullptr;
+    return impl_->d_local_taps[(size_t)tap_idx];
+}
+
+void NcDflash2Drafter::set_local_tap_used(int tap_idx, bool used) {
+    if (!loaded_ || tap_idx < 0 || tap_idx >= (int)impl_->local_tap_used.size()) return;
+    impl_->local_tap_used[(size_t)tap_idx] = used;
+}
+
+bool NcDflash2Drafter::is_local_tap_used(int tap_idx) const {
+    if (!loaded_ || tap_idx < 0 || tap_idx >= (int)impl_->local_tap_used.size()) return false;
+    return impl_->local_tap_used[(size_t)tap_idx];
+}
+
 cudaEvent_t NcDflash2Drafter::tap_done_event(int tap_idx, int ring_slot) {
     if (!loaded_ || tap_idx < 0 || tap_idx >= (int)impl_->ev_taps.size()) return nullptr;
     const int rs = ((ring_slot % tap_ring_depth_) + tap_ring_depth_) % tap_ring_depth_;
@@ -2034,7 +2117,34 @@ bool NcDflash2Drafter::init_tap_events(int tap_idx, int dev_id, std::string& err
         DF2_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     }
     impl_->ev_tap_devs[(size_t)tap_idx] = dev_id;
+    if (dev_id == impl_->dev_id && tap_idx < (int)impl_->d_local_taps.size() &&
+        impl_->d_local_taps[(size_t)tap_idx] == nullptr) {
+        if (!(impl_->d_local_taps[(size_t)tap_idx] = impl_->dev_alloc<__nv_bfloat16>(
+                  (size_t)Impl::CTX_MB * (size_t)cfg_.hidden_size, err, vram_bytes_))) {
+            return false;
+        }
+    }
     return true;
+}
+
+bool NcDflash2Drafter::set_mask_embedding(const uint16_t* h_mask_bf16, cudaStream_t stream, std::string& err) {
+    if (!loaded_ || !h_mask_bf16) return true;
+    const int H = cfg_.hidden_size;
+    DF2_CUDA_CHECK(cudaSetDevice(impl_->dev_id));
+    if (!impl_->d_mask_emb) {
+        if (!(impl_->d_mask_emb = impl_->dev_alloc<__nv_bfloat16>((size_t)H, err, vram_bytes_))) return false;
+    }
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_mask_emb, h_mask_bf16, (size_t)H * 2u, cudaMemcpyHostToDevice, stream));
+    const int max_d = std::max(0, cfg_.block_size - 1);
+    if (max_d > 0 && (H & 7) == 0) {
+        k_df2_fill_mask_rows_bf16<<<(unsigned)max_d, 256, 0, stream>>>(impl_->d_mask_emb, impl_->d_emb, H);
+        impl_->d_emb_single_mask_ready = true;
+    }
+    return true;
+}
+
+bool NcDflash2Drafter::has_mask_embedding() const {
+    return loaded_ && impl_->d_mask_emb != nullptr && (cfg_.hidden_size & 7) == 0;
 }
 
 bool NcDflash2Drafter::slot_ready(int slot_id, int expected_pos) const {
@@ -2151,36 +2261,151 @@ bool NcDflash2Drafter::commit_taps_strided(cublasHandle_t cublas,
     const int HD = cfg_.head_dim;
     const int n_taps = (int)cfg_.target_layer_ids.size();
     const int MB = Impl::CTX_MB;
-    const size_t deq_need = std::max((size_t)H * (size_t)H, (size_t)KV * (size_t)H);
-    __nv_bfloat16* deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
-    if (!deq) return false;
     const int rs = ((ring_slot % tap_ring_depth_) + tap_ring_depth_) % tap_ring_depth_;
-    std::vector<uint16_t> gather_tmp;
-    if (stride > 1) gather_tmp.resize((size_t)std::min(MB, n_rows) * (size_t)H);
+    const size_t smem_b = (8 + (size_t)HD) * sizeof(float);
+
+    // Fast CUDA-graphed single-transfer path for decode/verify commits (mc <= 4, contiguous, rs == 0).
+    static const bool graphs_on = []() {
+        const char* e = std::getenv("STRATA_NC_DF2_GRAPHS");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (graphs_on && !impl_->graph_disabled && stride <= 1 && row_off == 0 &&
+        n_rows <= 4 && rs == 0 && (H & 15) == 0 &&
+        cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+        uint32_t local_mask = 0;
+        int n_remote = 0;
+        const size_t row_u16 = (size_t)n_rows * (size_t)H;
+        for (int t = 0; t < n_taps; ++t) {
+            if (t < (int)impl_->local_tap_used.size() && impl_->local_tap_used[(size_t)t] &&
+                impl_->d_local_taps[(size_t)t] != nullptr) {
+                local_mask |= (1u << t);
+            } else {
+                std::memcpy(impl_->h_taps_packed + (size_t)n_remote * row_u16,
+                            impl_->h_taps[(size_t)t][0],
+                            row_u16 * sizeof(uint16_t));
+                ++n_remote;
+            }
+        }
+        if (n_remote > 0) {
+            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_taps_packed, impl_->h_taps_packed,
+                                           (size_t)n_remote * row_u16 * 2u, cudaMemcpyHostToDevice, stream));
+        }
+        *impl_->h_commit_pos0 = pos0;
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_commit_pos0, impl_->h_commit_pos0,
+                                       sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+        Df2CommitGraphEntry* cg = nullptr;
+        for (auto& e : impl_->commit_graphs) {
+            if (e.ks == ks && e.mc == n_rows && e.local_mask == local_mask && e.stream == stream) {
+                cg = &e;
+                break;
+            }
+        }
+        if (!cg && impl_->commit_graphs.size() < 24) {
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                int ridx = 0;
+                const int64_t n_el = (int64_t)n_rows * H;
+                for (int t = 0; t < n_taps; ++t) {
+                    const __nv_bfloat16* src_d = ((local_mask >> t) & 1u)
+                        ? impl_->d_local_taps[(size_t)t]
+                        : (impl_->d_taps_packed + (size_t)(ridx++) * row_u16);
+                    if (t == 0) {
+                        nc_linear(cublas, src_d, impl_->fc_taps[0], impl_->d_fcy, n_rows, nullptr, stream, nullptr, nullptr);
+                    } else {
+                        nc_linear(cublas, src_d, impl_->fc_taps[(size_t)t], impl_->d_hctx, n_rows, nullptr, stream, nullptr, nullptr);
+                        k_df2_add_bf16_inplace<<<(unsigned)((n_el + 255) / 256), 256, 0, stream>>>(impl_->d_fcy, impl_->d_hctx, n_el);
+                    }
+                }
+                nc_rmsnorm_bf16(impl_->d_fcy, impl_->hidden_norm, impl_->d_hctx, n_rows, H, cfg_.rms_norm_eps, stream);
+                for (int l = 0; l < cfg_.num_layers; ++l) {
+                    auto& ly = impl_->layers[(size_t)l];
+                    df2_linear(cublas, impl_->d_hctx, ly.wk, impl_->d_kc, n_rows, nullptr, stream);
+                    df2_linear(cublas, impl_->d_hctx, ly.wv, impl_->d_vc, n_rows, nullptr, stream);
+                    dim3 grid((unsigned)n_rows, (unsigned)cfg_.num_kv_heads);
+                    k_df2_kv_write_ring_bf16<<<grid, HD, smem_b, stream>>>(
+                        impl_->d_kc, impl_->d_vc, ly.k_norm, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks],
+                        ly.caps[(size_t)ks], ly.sinks[(size_t)ks], cfg_.num_kv_heads, HD, 0,
+                        cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope, impl_->d_commit_pos0);
+                }
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                if (cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr != nullptr) {
+                    if (cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess && ge != nullptr) {
+                        impl_->commit_graphs.push_back(Df2CommitGraphEntry{ks, n_rows, local_mask, stream, ge});
+                        cg = &impl_->commit_graphs.back();
+                    }
+                    cudaGraphDestroy(gr);
+                } else if (gr) {
+                    cudaGraphDestroy(gr);
+                }
+                cudaGetLastError();
+            }
+        }
+        if (cg && cg->exec) {
+            DF2_CUDA_CHECK(cudaGraphLaunch(cg->exec, stream));
+            impl_->owner_pos[(size_t)ks] = pos0 + n_rows;
+            cur_slot_ = slot_id;
+            cur_pos_ = pos0 + n_rows;
+            return true;
+        }
+    }
+
+    __nv_bfloat16* deq = nullptr;
+    if (n_rows > 16 || (H & 15) != 0) {
+        const size_t deq_need = std::max((size_t)H * (size_t)H, (size_t)KV * (size_t)H);
+        deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
+        if (!deq) return false;
+    }
 
     for (int off = 0; off < n_rows; off += MB) {
         const int mc = std::min(MB, n_rows - off);
-        DF2_CUDA_CHECK(cudaMemsetAsync(impl_->d_fcy, 0, (size_t)mc * H * sizeof(__nv_bfloat16), stream));
+        const int64_t n_el = (int64_t)mc * H;
+        bool gather_rows_uploaded = false;
         for (int t = 0; t < n_taps; ++t) {
-            const uint16_t* src = nullptr;
-            if (stride <= 1) {
-                src = impl_->h_taps[(size_t)t][(size_t)rs] + (size_t)(off + row_off) * H;
-            } else {
-                for (int r = 0; r < mc; ++r) {
-                    const size_t srow = (size_t)(off + r) * (size_t)stride + (size_t)row_off;
-                    std::memcpy(gather_tmp.data() + (size_t)r * H,
-                                impl_->h_taps[(size_t)t][(size_t)rs] + srow * H,
-                                (size_t)H * 2u);
+            const bool use_local = (rs == 0 && t < (int)impl_->local_tap_used.size() &&
+                                    impl_->local_tap_used[(size_t)t] && impl_->d_local_taps[(size_t)t] != nullptr);
+            const __nv_bfloat16* src_d = nullptr;
+            if (use_local) {
+                if (stride <= 1) {
+                    src_d = impl_->d_local_taps[(size_t)t] + (size_t)(off + row_off) * (size_t)H;
+                } else {
+                    if (!gather_rows_uploaded) {
+                        for (int r = 0; r < mc; ++r) {
+                            impl_->h_gather_rows[r] = (int32_t)((off + r) * stride + row_off);
+                        }
+                        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_gather_rows, impl_->h_gather_rows,
+                                                       (size_t)mc * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                        gather_rows_uploaded = true;
+                    }
+                    k_df2_gather_rows_bf16<<<(unsigned)mc, 256, 0, stream>>>(
+                        impl_->d_local_taps[(size_t)t], impl_->d_gather_rows, impl_->d_tap_in, H);
+                    src_d = impl_->d_tap_in;
                 }
-                src = gather_tmp.data();
+            } else {
+                const uint16_t* src = nullptr;
+                if (stride <= 1) {
+                    src = impl_->h_taps[(size_t)t][(size_t)rs] + (size_t)(off + row_off) * H;
+                } else {
+                    for (int r = 0; r < mc; ++r) {
+                        const size_t srow = (size_t)(off + r) * (size_t)stride + (size_t)row_off;
+                        std::memcpy(impl_->h_gather_tmp + (size_t)r * H,
+                                    impl_->h_taps[(size_t)t][(size_t)rs] + srow * H,
+                                    (size_t)H * 2u);
+                    }
+                    src = impl_->h_gather_tmp;
+                }
+                DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_tap_in, src, (size_t)mc * H * 2u, cudaMemcpyHostToDevice, stream));
+                src_d = impl_->d_tap_in;
             }
-            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_tap_in, src, (size_t)mc * H * 2u, cudaMemcpyHostToDevice, stream));
-            nc_linear(cublas, impl_->d_tap_in, impl_->fc_taps[(size_t)t], impl_->d_hctx, mc, deq, stream, nullptr, nullptr);
-            const int64_t n_el = (int64_t)mc * H;
-            k_df2_add_bf16_inplace<<<(unsigned)((n_el + 255) / 256), 256, 0, stream>>>(impl_->d_fcy, impl_->d_hctx, n_el);
+            if (t == 0) {
+                nc_linear(cublas, src_d, impl_->fc_taps[0], impl_->d_fcy, mc, deq, stream, nullptr, nullptr);
+            } else {
+                nc_linear(cublas, src_d, impl_->fc_taps[(size_t)t], impl_->d_hctx, mc, deq, stream, nullptr, nullptr);
+                k_df2_add_bf16_inplace<<<(unsigned)((n_el + 255) / 256), 256, 0, stream>>>(impl_->d_fcy, impl_->d_hctx, n_el);
+            }
         }
         nc_rmsnorm_bf16(impl_->d_fcy, impl_->hidden_norm, impl_->d_hctx, mc, H, cfg_.rms_norm_eps, stream);
-        const size_t smem_b = (8 + (size_t)HD) * sizeof(float);
         for (int l = 0; l < cfg_.num_layers; ++l) {
             auto& ly = impl_->layers[(size_t)l];
             df2_linear(cublas, impl_->d_hctx, ly.wk, impl_->d_kc, mc, deq, stream);
@@ -2189,12 +2414,157 @@ bool NcDflash2Drafter::commit_taps_strided(cublasHandle_t cublas,
             k_df2_kv_write_ring_bf16<<<grid, HD, smem_b, stream>>>(
                 impl_->d_kc, impl_->d_vc, ly.k_norm, ly.k_rings[(size_t)ks], ly.v_rings[(size_t)ks], ly.tags[(size_t)ks],
                 ly.caps[(size_t)ks], ly.sinks[(size_t)ks], cfg_.num_kv_heads, HD, pos0 + off,
-                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope);
+                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope, nullptr);
         }
     }
     impl_->owner_pos[(size_t)ks] = pos0 + n_rows;
     cur_slot_ = slot_id;
     cur_pos_ = pos0 + n_rows;
+    return true;
+}
+
+bool NcDflash2Drafter::commit_taps_multi(cublasHandle_t cublas,
+                                         cudaStream_t stream,
+                                         __nv_bfloat16* shared_deq,
+                                         size_t shared_deq_elems,
+                                         const NcDf2TapCommitItem* items,
+                                         int n_items,
+                                         int ring_slot,
+                                         std::string& err) {
+    if (!loaded_ || !items || n_items <= 0) return true;
+    if (n_items == 1) {
+        const auto& it = items[0];
+        return commit_taps_strided(cublas, stream, shared_deq, shared_deq_elems,
+                                   it.slot_id, it.pos0, it.n_rows, it.stride, it.row_off, ring_slot, err);
+    }
+    const int H = cfg_.hidden_size;
+    int total_rows = 0;
+    for (int i = 0; i < n_items; ++i) {
+        if (items[i].n_rows > 0) total_rows += items[i].n_rows;
+    }
+    if (total_rows <= 0) return true;
+    if (total_rows > Impl::PACK_MAX_ROWS || (H & 15) != 0) {
+        for (int i = 0; i < n_items; ++i) {
+            const auto& it = items[i];
+            if (it.n_rows <= 0) continue;
+            if (!commit_taps_strided(cublas, stream, shared_deq, shared_deq_elems,
+                                     it.slot_id, it.pos0, it.n_rows, it.stride, it.row_off, ring_slot, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    DF2_CUDA_CHECK(cudaSetDevice(impl_->dev_id));
+    struct ResolvedItem {
+        int ks;
+        int slot_id;
+        int pos0;
+        int n_rows;
+        int out_off;
+    };
+    ResolvedItem res[Impl::PACK_MAX_ROWS];
+    int n_res = 0;
+    int out_rows = 0;
+    int32_t src_rows[Impl::PACK_MAX_ROWS];
+
+    for (int i = 0; i < n_items; ++i) {
+        const auto& it = items[i];
+        if (it.n_rows <= 0) continue;
+        int ks = -1;
+        if (it.pos0 == 0) {
+            ks = impl_->find_kv_slot(it.slot_id);
+            if (ks < 0 || impl_->owner_pos[(size_t)ks] != 0) {
+                ks = impl_->alloc_kv_slot(it.slot_id, stream);
+            }
+        } else {
+            ks = impl_->find_kv_slot(it.slot_id);
+            if (ks < 0 || impl_->owner_pos[(size_t)ks] != it.pos0) continue;
+        }
+        impl_->owner_lru[(size_t)ks] = ++impl_->lru_clock;
+        res[n_res++] = ResolvedItem{ks, it.slot_id, it.pos0, it.n_rows, out_rows};
+        for (int r = 0; r < it.n_rows; ++r) {
+            src_rows[out_rows++] = (int32_t)(r * it.stride + it.row_off);
+        }
+    }
+    if (out_rows <= 0) return true;
+
+    const int KV = cfg_.num_kv_heads * cfg_.head_dim;
+    const int HD = cfg_.head_dim;
+    const int n_taps = (int)cfg_.target_layer_ids.size();
+    const int rs = ((ring_slot % tap_ring_depth_) + tap_ring_depth_) % tap_ring_depth_;
+    const size_t tap_u16 = (size_t)out_rows * (size_t)H;
+
+    int n_remote = 0;
+    bool any_local = false;
+    for (int t = 0; t < n_taps; ++t) {
+        const bool use_local = (rs == 0 && t < (int)impl_->local_tap_used.size() &&
+                                impl_->local_tap_used[(size_t)t] && impl_->d_local_taps[(size_t)t] != nullptr);
+        if (use_local) {
+            any_local = true;
+        } else {
+            uint16_t* dst = impl_->h_taps_packed + (size_t)n_remote * tap_u16;
+            const uint16_t* base = impl_->h_taps[(size_t)t][(size_t)rs];
+            for (int r = 0; r < out_rows; ++r) {
+                std::memcpy(dst + (size_t)r * (size_t)H,
+                            base + (size_t)src_rows[r] * (size_t)H,
+                            (size_t)H * sizeof(uint16_t));
+            }
+            ++n_remote;
+        }
+    }
+    if (n_remote > 0) {
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_taps_packed, impl_->h_taps_packed,
+                                       (size_t)n_remote * tap_u16 * 2u, cudaMemcpyHostToDevice, stream));
+    }
+    if (any_local) {
+        std::memcpy(impl_->h_gather_rows, src_rows, (size_t)out_rows * sizeof(int32_t));
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_gather_rows, impl_->h_gather_rows,
+                                       (size_t)out_rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+
+    int ridx = 0;
+    const int64_t n_el = (int64_t)out_rows * H;
+    for (int t = 0; t < n_taps; ++t) {
+        const bool use_local = (rs == 0 && t < (int)impl_->local_tap_used.size() &&
+                                impl_->local_tap_used[(size_t)t] && impl_->d_local_taps[(size_t)t] != nullptr);
+        const __nv_bfloat16* src_d = nullptr;
+        if (use_local) {
+            k_df2_gather_rows_bf16<<<(unsigned)out_rows, 256, 0, stream>>>(
+                impl_->d_local_taps[(size_t)t], impl_->d_gather_rows, impl_->d_tap_in, H);
+            src_d = impl_->d_tap_in;
+        } else {
+            src_d = impl_->d_taps_packed + (size_t)(ridx++) * tap_u16;
+        }
+        if (t == 0) {
+            nc_linear(cublas, src_d, impl_->fc_taps[0], impl_->d_fcy, out_rows, nullptr, stream, nullptr, nullptr);
+        } else {
+            nc_linear(cublas, src_d, impl_->fc_taps[(size_t)t], impl_->d_hctx, out_rows, nullptr, stream, nullptr, nullptr);
+            k_df2_add_bf16_inplace<<<(unsigned)((n_el + 255) / 256), 256, 0, stream>>>(impl_->d_fcy, impl_->d_hctx, n_el);
+        }
+    }
+    nc_rmsnorm_bf16(impl_->d_fcy, impl_->hidden_norm, impl_->d_hctx, out_rows, H, cfg_.rms_norm_eps, stream);
+    const size_t smem_b = (8 + (size_t)HD) * sizeof(float);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        auto& ly = impl_->layers[(size_t)l];
+        df2_linear(cublas, impl_->d_hctx, ly.wk, impl_->d_kc, out_rows, nullptr, stream);
+        df2_linear(cublas, impl_->d_hctx, ly.wv, impl_->d_vc, out_rows, nullptr, stream);
+        for (int i = 0; i < n_res; ++i) {
+            const auto& ri = res[i];
+            dim3 grid((unsigned)ri.n_rows, (unsigned)cfg_.num_kv_heads);
+            k_df2_kv_write_ring_bf16<<<grid, HD, smem_b, stream>>>(
+                impl_->d_kc + (size_t)ri.out_off * (size_t)KV,
+                impl_->d_vc + (size_t)ri.out_off * (size_t)KV,
+                ly.k_norm, ly.k_rings[(size_t)ri.ks], ly.v_rings[(size_t)ri.ks], ly.tags[(size_t)ri.ks],
+                ly.caps[(size_t)ri.ks], ly.sinks[(size_t)ri.ks], cfg_.num_kv_heads, HD, ri.pos0,
+                cfg_.rms_norm_eps, cfg_.rope_theta, !ly.no_rope, nullptr);
+        }
+    }
+    for (int i = 0; i < n_res; ++i) {
+        impl_->owner_pos[(size_t)res[i].ks] = res[i].pos0 + res[i].n_rows;
+        cur_slot_ = res[i].slot_id;
+        cur_pos_ = res[i].pos0 + res[i].n_rows;
+    }
     return true;
 }
 
@@ -2216,7 +2586,8 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
                              std::vector<int>& out_draft_ids,
                              std::vector<NcProbDist>& out_draft_dists,
                              std::string& err,
-                             int slot_id) {
+                             int slot_id,
+                             bool anchor_only) {
     out_draft_ids.clear();
     out_draft_dists.clear();
     if (!loaded_ || depth <= 0) return true;
@@ -2238,9 +2609,12 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
     const int V = cfg_.vocab_size;
 
     DF2_CUDA_CHECK(cudaSetDevice(impl_->dev_id));
-    const size_t deq_need = std::max({(size_t)I * (size_t)H, (size_t)Q * (size_t)H, (size_t)H * (size_t)H});
-    __nv_bfloat16* deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
-    if (!deq) return false;
+    __nv_bfloat16* deq = nullptr;
+    if (B > 16 || (H & 15) != 0 || (Q & 15) != 0 || (I & 15) != 0) {
+        const size_t deq_need = std::max({(size_t)I * (size_t)H, (size_t)Q * (size_t)H, (size_t)H * (size_t)H});
+        deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
+        if (!deq) return false;
+    }
 
     const int V_eff = (shortlist_k_ > 0 && shortlist_k_ < V) ? shortlist_k_ : V;
     const bool head_q4 = (draft_head_packed && draft_head_scale && draft_head_n >= V_eff && draft_head_k == H);
@@ -2305,10 +2679,16 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
             nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
             k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
                                                     B, B, H, Kconv, Gconv, cfg_.conv_group_size);
-            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
-            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
-            const int64_t bi = (int64_t)B * I;
-            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            if (ly.wgate.qtype == NcQuantType::MXFP4_OCP && ly.wup.qtype == NcQuantType::MXFP4_OCP &&
+                B <= 6 && (H & 31) == 0 && (I & 1) == 0) {
+                nc_mxfp4_gate_up_swiglu_bf16(impl_->d_xc, ly.wgate.raw, ly.wgate.e8m0,
+                                             ly.wup.raw, ly.wup.e8m0, impl_->d_gate, B, I, H, stream);
+            } else {
+                df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
+                df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
+                const int64_t bi = (int64_t)B * I;
+                k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            }
             df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, B, deq, stream);
             const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
                 ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
@@ -2343,8 +2723,19 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
         }
     };
 
-    std::memcpy(impl_->h_emb, h_block_emb_bf16, (size_t)B * H * sizeof(uint16_t));
-    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)B * H * 2u, cudaMemcpyHostToDevice, stream));
+    if (anchor_only && impl_->d_mask_emb != nullptr && (H & 7) == 0) {
+        std::memcpy(impl_->h_emb, h_block_emb_bf16, (size_t)H * sizeof(uint16_t));
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)H * 2u, cudaMemcpyHostToDevice, stream));
+        if (!impl_->d_emb_single_mask_ready) {
+            const int max_d = std::max(1, cfg_.block_size - 1);
+            k_df2_fill_mask_rows_bf16<<<(unsigned)max_d, 256, 0, stream>>>(impl_->d_mask_emb, impl_->d_emb, H);
+            impl_->d_emb_single_mask_ready = true;
+        }
+    } else {
+        std::memcpy(impl_->h_emb, h_block_emb_bf16, (size_t)B * H * sizeof(uint16_t));
+        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)B * H * 2u, cudaMemcpyHostToDevice, stream));
+        impl_->d_emb_single_mask_ready = false;
+    }
 
     bool ran_body_graph = false;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -2466,10 +2857,16 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
             nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, B, deq, stream, nullptr, nullptr);
             k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
                                                     B, B, H, Kconv, Gconv, cfg_.conv_group_size);
-            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
-            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
-            const int64_t bi = (int64_t)B * I;
-            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            if (ly.wgate.qtype == NcQuantType::MXFP4_OCP && ly.wup.qtype == NcQuantType::MXFP4_OCP &&
+                B <= 6 && (H & 31) == 0 && (I & 1) == 0) {
+                nc_mxfp4_gate_up_swiglu_bf16(impl_->d_xc, ly.wgate.raw, ly.wgate.e8m0,
+                                             ly.wup.raw, ly.wup.e8m0, impl_->d_gate, B, I, H, stream);
+            } else {
+                df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, B, deq, stream);
+                df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, B, deq, stream);
+                const int64_t bi = (int64_t)B * I;
+                k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            }
             df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, B, deq, stream);
             const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
                 ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
@@ -2516,11 +2913,8 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
         }
     }
 
-    // Stochastic Leviathan mode: compute exact bilinear scores per step and sample normalized NcProbDist on host.
-    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_toptok, impl_->d_toptok, (size_t)D * DF2_TOPK * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream));
-    DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
-
+    // Stochastic Leviathan mode: step 0 uses known `last_token` so we queue it BEFORE the first sync
+    // (single sync total for D == 1!).
     static const float min_p_stop = []() {
         const char* e = std::getenv("STRATA_NC_DF2_MIN_P_STOP");
         return e ? std::strtof(e, nullptr) : 0.0f;
@@ -2528,24 +2922,44 @@ bool NcDflash2Drafter::draft(cublasHandle_t cublas,
     int prev = last_token;
     out_draft_ids.reserve((size_t)D);
     out_draft_dists.reserve((size_t)D);
-    for (int i = 0; i < D; ++i) {
-        if (cb_q4_active_) {
-            k_df2_select_step<true><<<1, 256, 0, stream>>>(
-                impl_->d_hsel + (int64_t)i * R, impl_->d_topval + i * DF2_TOPK, impl_->d_toptok + i * DF2_TOPK,
-                nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
-                nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
-                R, prev, impl_->d_sel_scores);
-        } else {
-            k_df2_select_step<false><<<1, 256, 0, stream>>>(
-                impl_->d_hsel + (int64_t)i * R, impl_->d_topval + i * DF2_TOPK, impl_->d_toptok + i * DF2_TOPK,
-                impl_->pred_cb_bf, nullptr, nullptr,
-                impl_->succ_cb_bf, nullptr, nullptr,
-                R, prev, impl_->d_sel_scores);
-        }
-        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores, impl_->d_sel_scores,
-                                       DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (cb_q4_active_) {
+        k_df2_select_step<true><<<1, 256, 0, stream>>>(
+            impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+            nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+            nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+            R, prev, impl_->d_sel_scores);
+    } else {
+        k_df2_select_step<false><<<1, 256, 0, stream>>>(
+            impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+            impl_->pred_cb_bf, nullptr, nullptr,
+            impl_->succ_cb_bf, nullptr, nullptr,
+            R, prev, impl_->d_sel_scores);
+    }
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_toptok, impl_->d_toptok, (size_t)D * DF2_TOPK * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores, impl_->d_sel_scores,
+                                   DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    for (int i = 0; i < D; ++i) {
+        if (i > 0) {
+            if (cb_q4_active_) {
+                k_df2_select_step<true><<<1, 256, 0, stream>>>(
+                    impl_->d_hsel + (int64_t)i * R, impl_->d_topval + i * DF2_TOPK, impl_->d_toptok + i * DF2_TOPK,
+                    nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+                    nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+                    R, prev, impl_->d_sel_scores);
+            } else {
+                k_df2_select_step<false><<<1, 256, 0, stream>>>(
+                    impl_->d_hsel + (int64_t)i * R, impl_->d_topval + i * DF2_TOPK, impl_->d_toptok + i * DF2_TOPK,
+                    impl_->pred_cb_bf, nullptr, nullptr,
+                    impl_->succ_cb_bf, nullptr, nullptr,
+                    R, prev, impl_->d_sel_scores);
+            }
+            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores, impl_->d_sel_scores,
+                                           DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         NcProbDist qd = df2_build_cand_dist(impl_->h_toptok + i * DF2_TOPK, impl_->h_sel_scores, DF2_TOPK,
                                             temp, top_p, min_p, top_k);
         int pred = nc_sample_from_dist(qd, rng);
@@ -2646,14 +3060,18 @@ bool NcDflash2Drafter::draft_batch(cublasHandle_t cublas,
     const size_t smem_qk = (8 + (size_t)HD) * sizeof(float);
 
     DF2_CUDA_CHECK(cudaSetDevice(impl_->dev_id));
-    const size_t deq_need = std::max({(size_t)I * (size_t)H, (size_t)Q * (size_t)H, (size_t)H * (size_t)H});
-    __nv_bfloat16* deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
-    if (!deq) return false;
+    __nv_bfloat16* deq = nullptr;
+    if (NB > 16 || (H & 15) != 0 || (Q & 15) != 0 || (I & 15) != 0) {
+        const size_t deq_need = std::max({(size_t)I * (size_t)H, (size_t)Q * (size_t)H, (size_t)H * (size_t)H});
+        deq = impl_->pick_deq(shared_deq, shared_deq_elems, deq_need, err, vram_bytes_);
+        if (!deq) return false;
+    }
 
     std::memcpy(impl_->h_emb, h_block_embs_bf16, (size_t)NB * H * sizeof(uint16_t));
     *impl_->h_bmeta = meta;
     DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_emb, impl_->h_emb, (size_t)NB * H * 2u, cudaMemcpyHostToDevice, stream));
     DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_bmeta, impl_->h_bmeta, sizeof(Df2BatchMeta), cudaMemcpyHostToDevice, stream));
+    impl_->d_emb_single_mask_ready = false;
 
     auto emit_batch_fwd = [&]() {
         const int64_t bh = (int64_t)NB * H;
@@ -2693,10 +3111,16 @@ bool NcDflash2Drafter::draft_batch(cublasHandle_t cublas,
             nc_linear(cublas, impl_->d_xn, ly.mlp_conv_kp, impl_->d_dyn, NB, deq, stream, nullptr, nullptr);
             k_df2_conv_bf16<<<cg, 256, 0, stream>>>(impl_->d_xn, impl_->d_dyn, ly.mlp_conv_base, impl_->d_xc,
                                                     NB, B, H, Kconv, Gconv, cfg_.conv_group_size);
-            df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, NB, deq, stream);
-            df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, NB, deq, stream);
-            const int64_t bi = (int64_t)NB * I;
-            k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            if (ly.wgate.qtype == NcQuantType::MXFP4_OCP && ly.wup.qtype == NcQuantType::MXFP4_OCP &&
+                NB <= 6 && (H & 31) == 0 && (I & 1) == 0) {
+                nc_mxfp4_gate_up_swiglu_bf16(impl_->d_xc, ly.wgate.raw, ly.wgate.e8m0,
+                                             ly.wup.raw, ly.wup.e8m0, impl_->d_gate, NB, I, H, stream);
+            } else {
+                df2_linear(cublas, impl_->d_xc, ly.wgate, impl_->d_gate, NB, deq, stream);
+                df2_linear(cublas, impl_->d_xc, ly.wup, impl_->d_up, NB, deq, stream);
+                const int64_t bi = (int64_t)NB * I;
+                k_df2_swiglu_bf16<<<(unsigned)((bi + 255) / 256), 256, 0, stream>>>(impl_->d_gate, impl_->d_up, impl_->d_gate, bi);
+            }
             df2_linear(cublas, impl_->d_gate, ly.wdown, impl_->d_mlp, NB, deq, stream);
             const __nv_bfloat16* next_gamma = (l + 1 < cfg_.num_layers)
                 ? impl_->layers[(size_t)(l + 1)].input_norm : impl_->final_norm;
@@ -2814,9 +3238,26 @@ bool NcDflash2Drafter::draft_batch(cublasHandle_t cublas,
         return true;
     }
 
-    // Mixed / stochastic Leviathan batched walk: D tiny syncs total (vs N * D sequentially).
+    // Mixed / stochastic Leviathan batched walk: step 0 uses d_bmeta->anchor BEFORE first sync (1 sync total for D == 1!).
+    const int32_t* d_anchor_ptr = reinterpret_cast<const int32_t*>(
+        reinterpret_cast<const uint8_t*>(impl_->d_bmeta) + offsetof(Df2BatchMeta, anchor));
+    if (cb_q4_active_) {
+        k_df2_select_step_batched<true><<<(unsigned)N, 256, 0, stream>>>(
+            impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+            nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+            nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+            R, depth, 0, d_anchor_ptr, impl_->d_sel_scores_b);
+    } else {
+        k_df2_select_step_batched<false><<<(unsigned)N, 256, 0, stream>>>(
+            impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+            impl_->pred_cb_bf, nullptr, nullptr,
+            impl_->succ_cb_bf, nullptr, nullptr,
+            R, depth, 0, d_anchor_ptr, impl_->d_sel_scores_b);
+    }
     DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_toptok, impl_->d_toptok, (size_t)ND * DF2_TOPK * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream));
+    DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores_b, impl_->d_sel_scores_b,
+                                   (size_t)N * DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
     DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
     std::vector<int> prev(N);
     for (int i = 0; i < N; ++i) {
@@ -2826,25 +3267,27 @@ bool NcDflash2Drafter::draft_batch(cublasHandle_t cublas,
     }
     std::mt19937_64 dummy_rng(0);
     for (int step_i = 0; step_i < depth; ++step_i) {
-        for (int i = 0; i < N; ++i) impl_->h_prev_toks[i] = prev[(size_t)i];
-        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_prev_toks, impl_->h_prev_toks, (size_t)N * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream));
-        if (cb_q4_active_) {
-            k_df2_select_step_batched<true><<<(unsigned)N, 256, 0, stream>>>(
-                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
-                nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
-                nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
-                R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
-        } else {
-            k_df2_select_step_batched<false><<<(unsigned)N, 256, 0, stream>>>(
-                impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
-                impl_->pred_cb_bf, nullptr, nullptr,
-                impl_->succ_cb_bf, nullptr, nullptr,
-                R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
+        if (step_i > 0) {
+            for (int i = 0; i < N; ++i) impl_->h_prev_toks[i] = prev[(size_t)i];
+            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->d_prev_toks, impl_->h_prev_toks, (size_t)N * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream));
+            if (cb_q4_active_) {
+                k_df2_select_step_batched<true><<<(unsigned)N, 256, 0, stream>>>(
+                    impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                    nullptr, impl_->pred_cb_pk, impl_->pred_cb_sc,
+                    nullptr, impl_->succ_cb_pk, impl_->succ_cb_sc,
+                    R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
+            } else {
+                k_df2_select_step_batched<false><<<(unsigned)N, 256, 0, stream>>>(
+                    impl_->d_hsel, impl_->d_topval, impl_->d_toptok,
+                    impl_->pred_cb_bf, nullptr, nullptr,
+                    impl_->succ_cb_bf, nullptr, nullptr,
+                    R, depth, step_i, impl_->d_prev_toks, impl_->d_sel_scores_b);
+            }
+            DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores_b, impl_->d_sel_scores_b,
+                                           (size_t)N * DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-        DF2_CUDA_CHECK(cudaMemcpyAsync(impl_->h_sel_scores_b, impl_->d_sel_scores_b,
-                                       (size_t)N * DF2_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        DF2_CUDA_CHECK(cudaStreamSynchronize(stream));
         for (int i = 0; i < N; ++i) {
             const int row_idx = i * depth + step_i;
             const int32_t* ids_p = impl_->h_toptok + row_idx * DF2_TOPK;
