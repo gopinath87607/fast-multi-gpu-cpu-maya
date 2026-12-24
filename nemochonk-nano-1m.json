@@ -49,12 +49,6 @@
     "0.005",
     "--top-k",
     "0",
-    "--ablate",
-    "/mnt/nvme/nc-adapter/NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf",
-    "--ablate-default",
-    "on",
-    "--ablate-scale",
-    "3.0",
     "--splits",
     "9,12,13,6"
   ],
