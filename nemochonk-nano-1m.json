@@ -6,7 +6,7 @@
     "--dflash2",
     "/mnt/nvme/NemoChonk-Nano-95B-A7B-DFlash2",
     "--dflash2-depth",
-    "1",
+    "2",
     "--dflash2-fp8",
     "1",
     "--dflash2-cb-q4",

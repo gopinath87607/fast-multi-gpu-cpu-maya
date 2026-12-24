@@ -217,6 +217,14 @@ float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale
 void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
                                    const uint8_t* scale_base,  size_t scale_stride,
                                    const float* x, int K, float out4[4]) noexcept;
+void nc_mxfp4_gemv_2rows_2tok_f32_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                            const uint8_t* scale_base,  size_t scale_stride,
+                                            const float* x0, const float* x1, int K,
+                                            float out0[2], float out1[2]) noexcept;
+void nc_mxfp4_gemv_2rows_3tok_f32_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                            const uint8_t* scale_base,  size_t scale_stride,
+                                            const float* x0, const float* x1, const float* x2, int K,
+                                            float out0[2], float out1[2], float out2[2]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 void nc_mxfp4_gemv_4rows_q8_1_avx2_impl(const uint8_t* packed_base, size_t packed_stride,

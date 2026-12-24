@@ -302,7 +302,7 @@ Launch with **1,048,576 (`1M`) context**, **Reasoning Effort `max`**, **unlimite
 # Detached: setsid nohup /home/gopi/strata-deepseek4/tools/nc/restart-nemochonk-1m-clean.sh > /tmp/nc_start.log 2>&1 < /dev/null &
 # Optional DS4-style deep memory cleanup: NC_CLEAN_MEMORY=1 .../restart-nemochonk-1m-clean.sh
 #
-# Recommended (uses nemochonk-nano-1m.json: full-precision BF16 KV/dense/head + FP32 CPU MXFP4 dots, DFlash2 d=1 tap=next_read_rms, --splits 9,12,13,6, --vram-reserve-gb 0.25, mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
+# Recommended (uses nemochonk-nano-1m.json: full-precision BF16 KV/dense/head + FP32 CPU MXFP4 dots, DFlash2 d=2 tap=next_read_rms, --splits 9,12,13,6, --vram-reserve-gb 0.25, mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision):
 cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   "/path/to/project-maya/.venv/bin/python" \
   "/path/to/fast-multi-gpu-cpu-maya/serve/server.py" \
