@@ -1107,7 +1107,7 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
     if (qt == NcQuantType::U27_1) {
         int64_t nblk = total_elems / 128;
         int64_t n = nblk * 128;
-        k_dequant_u27_1<DstT><<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, nblk);
+        k_dequant_u27_1<DstT><<<(int)((n + 127) / 128), 128, 0, stream>>>(src, dst, nblk);
     } else if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);

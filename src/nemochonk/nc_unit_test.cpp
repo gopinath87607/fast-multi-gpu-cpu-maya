@@ -3867,8 +3867,8 @@ static bool test_ternarynet_quant_and_hadamard() {
         ok &= (fok && bok);
     }
 
-    // 4. GPU U27_1 native GEMV (folded Hadamard input path, M=4 and M=16) vs CPU dequant reference.
-    for (int M : {4, 16}) {
+    // 4. GPU U27_1 native GEMV (folded Hadamard input path, M=4,16 GEMV and M=17 dequant-GEMM) vs CPU reference.
+    for (int M : {4, 16, 17}) {
         const int N = 8, K = 512;
         const int nblk = K / 128;
         std::vector<uint8_t> wraw((size_t)N * nblk * 80);
@@ -3888,7 +3888,7 @@ static bool test_ternarynet_quant_and_hadamard() {
         std::vector<float> xbf((size_t)M * K);
         for (size_t i = 0; i < xf.size(); ++i) { xb[i] = f32_to_bf16(xf[i]); xbf[i] = bf16_to_f32(xb[i]); }
 
-        uint8_t* dW = nullptr; __nv_bfloat16 *dA = nullptr, *dC = nullptr, *dScratch = nullptr;
+        uint8_t* dW = nullptr; __nv_bfloat16 *dA = nullptr, *dC = nullptr, *dScratch = nullptr, *dDeq = nullptr;
         uint8_t* dAct = nullptr; float* dSigns = nullptr;
         cudaMalloc(&dW, wraw.size());
         cudaMalloc(&dA, xb.size() * 2);
@@ -3896,6 +3896,7 @@ static bool test_ternarynet_quant_and_hadamard() {
         cudaMalloc(&dScratch, (size_t)M * K * 2);
         cudaMalloc(&dAct, nc_act_img_col_bytes(K) * (size_t)M + 256);
         cudaMalloc(&dSigns, signs.size() * 4);
+        if (M > 16) cudaMalloc(&dDeq, (size_t)N * K * 2);
         cudaMemcpy(dW, wraw.data(), wraw.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dA, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dSigns, signs.data(), signs.size() * 4, cudaMemcpyHostToDevice);
@@ -3903,8 +3904,18 @@ static bool test_ternarynet_quant_and_hadamard() {
         W.qtype = NcQuantType::U27_1;
         W.raw = dW; W.N = N; W.K = K;
         W.hadamard_block = 512; W.d_hadamard_signs = dSigns; W.had_scratch = dScratch;
-        nc_kquant_linear(nullptr, dA, nullptr, W, dC, M, nullptr, dAct, 0);
-        cudaDeviceSynchronize();
+        cublasHandle_t mh = nullptr;
+        if (M > 16) cublasCreate(&mh);
+        nc_kquant_linear(mh, dA, nullptr, W, dC, M, dDeq, dAct, 0);
+        cudaError_t ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) {
+            std::printf("[FAIL] TernaryNet U27_1 folded M=%d CUDA error: %s\n", M, cudaGetErrorString(ce));
+            if (mh) cublasDestroy(mh);
+            cudaFree(dW); cudaFree(dA); cudaFree(dC); cudaFree(dScratch); cudaFree(dAct); cudaFree(dSigns); if (dDeq) cudaFree(dDeq);
+            ok = false;
+            continue;
+        }
+        if (mh) cublasDestroy(mh);
         std::vector<uint16_t> hc((size_t)M * N);
         cudaMemcpy(hc.data(), dC, hc.size() * 2, cudaMemcpyDeviceToHost);
 
@@ -3937,9 +3948,9 @@ static bool test_ternarynet_quant_and_hadamard() {
         }
         const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
         const bool tok = cos > 0.9999;
-        std::printf("[%s] TernaryNet U27_1 folded GPU GEMV M=%d vs CPU reference (cos=%.7f maxerr=%.3e)\n",
-                    tok ? "PASS" : "FAIL", M, cos, maxerr);
-        cudaFree(dW); cudaFree(dA); cudaFree(dC); cudaFree(dScratch); cudaFree(dAct); cudaFree(dSigns);
+        std::printf("[%s] TernaryNet U27_1 folded GPU %s M=%d vs CPU reference (cos=%.7f maxerr=%.3e)\n",
+                    tok ? "PASS" : "FAIL", (M > 16) ? "dequant-GEMM" : "GEMV", M, cos, maxerr);
+        cudaFree(dW); cudaFree(dA); cudaFree(dC); cudaFree(dScratch); cudaFree(dAct); cudaFree(dSigns); if (dDeq) cudaFree(dDeq);
         ok &= tok;
     }
     return ok;

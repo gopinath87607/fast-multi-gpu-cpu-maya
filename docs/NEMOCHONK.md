@@ -306,8 +306,21 @@ Implemented format features:
 
 Config/launcher: `nemochonk-ternary-flash-422b-1m.json` (model path
 `/mnt/nvme/T-NemoChonk-Flash-422B-A24B-Preview-GGUF`, 4-GPU split `11,10,14,17`, GPU order `2,1,0,3`,
-`--kv-fp8 1`, `--chunk 4096`, suffix lookup enabled). Load/throughput numbers for this file are to be recorded
-after a clean GPU run; do not assume the TTGAI Flash timings above apply to the 2-bit ternary checkpoint.
+`--kv-fp8 1`, `--chunk 4096`, suffix lookup enabled). Measured validation on the 4-GPU rig
+(`2x RTX 5060 8 GB + 2x RTX 3060 12 GB`, 247 GiB RAM, with all three shards SHA-256 verified):
+
+- **Load/footprint**: loads cleanly in **~15.8 s** when the 105 GB checkpoint is in host page cache; host expert
+  arena **86.78 GiB** (`43.39 + 43.39 GiB` NUMA-interleaved), dense weights **1.61–4.02 GiB/GPU**, FP8 KV @ `1M`
+  **1.27 / 1.91 / 1.91 / 2.55 GiB** on the four GPUs (fits both 8 GB 5060s and both 12 GB 3060s), **0/18,432**
+  VRAM expert slots. Full `nc_unit_test` passes including all TernaryNet CPU/GPU dequant, AVX2 dot, Hadamard,
+  folded U27_1 GEMV (`M=4,16`) and dequant-GEMM (`M=17`) tests.
+- **Generation smoke**: coherent code output on a Python-function prompt; `Hello!` on a short greeting; 1M-context
+  config loads and generates; suffix lookup repeat prompt **4.73 tok/s** (`79.2%` accept, `3.38 tok/step`) vs
+  **2.95 tok/s** plain decode on the same rig.
+- **Benchmark (`--bench --pp 128,512 --tg 16`, suffix mode)**: prefill **17.32 / 21.20 tok/s**, decode
+  **2.95 tok/s**. This initial port keeps all routed experts on the CPU with 0 VRAM expert slots and Q6_K LM-head
+  GEMV; further speedups would come from GPU tiered-expert kernels and deeper CPU/pipeline tuning. Do not assume
+  the TTGAI Flash timings above apply to the 2-bit ternary checkpoint.
 
 **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607))** —
 [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya).
