@@ -1554,7 +1554,7 @@ void print_usage() {
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
-              << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--gpus 1..8] [--capacity|--ctx N] [--split-layer N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"

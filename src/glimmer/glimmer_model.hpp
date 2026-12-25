@@ -197,28 +197,30 @@ public:
     size_t h_sel_succ_bytes = 0;
     std::vector<DFlashLayerWeights> df_layers;
 
+    static constexpr int kMaxGpus = 8;
     int num_gpus = 1;
-    int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
-    size_t vram_bytes[2] = {0, 0};
+    int split_layer = 52; // backwards-compat boundary between GPU 0 and GPU 1
+    int split_layers[kMaxGpus + 1] = {}; // GPU d owns [split_layers[d], split_layers[d + 1])
+    size_t vram_bytes[kMaxGpus] = {};
 
     ~GlimmerModelData() { free_all(); }
 
     void free_all() {
-        for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
-        for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
-        allocs_dev0_.clear();
-        allocs_dev1_.clear();
+        for (int d = 0; d < kMaxGpus; ++d) {
+            for (void* p : allocs_dev_[d]) { cudaSetDevice(d); cudaFree(p); }
+            allocs_dev_[d].clear();
+            vram_bytes[d] = 0;
+        }
         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
         h_sel_pred_bytes = 0;
         h_sel_succ_bytes = 0;
         selector_on_host = false;
-        vram_bytes[0] = 0;
-        vram_bytes[1] = 0;
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        if (dev < 0 || dev >= kMaxGpus) throw std::runtime_error("Invalid GPU index in gpu_alloc_upload");
+        auto& vec = allocs_dev_[dev];
         vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
@@ -232,7 +234,8 @@ public:
     }
 
     void replace_gpu_alloc(int dev, void* old_ptr, void* new_ptr, size_t old_bytes, size_t new_bytes) {
-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        if (dev < 0 || dev >= kMaxGpus) throw std::runtime_error("Invalid GPU index in replace_gpu_alloc");
+        auto& vec = allocs_dev_[dev];
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         bool replaced = false;
         for (void*& p : vec) {
@@ -650,8 +653,11 @@ public:
     }
 
     void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
-              int split_override = 0, const GlimmerLoadOptions& opts = {}) {
-        if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
+              int split_override = 0, const GlimmerLoadOptions& opts = {},
+              const int* split_bounds = nullptr) {
+        if (gpus < 1 || gpus > kMaxGpus) {
+            throw std::runtime_error("Supported --gpus: 1.." + std::to_string(kMaxGpus));
+        }
         num_gpus = gpus;
 
         auto gm = GgufReader::open(target_gguf);
@@ -718,30 +724,59 @@ public:
             cfg.vocab_size = tok_embd.vocab_size;
         }
 
+        for (int i = 0; i <= kMaxGpus; ++i) split_layers[i] = cfg.n_layers;
+        split_layers[0] = 0;
         if (num_gpus == 1) {
             split_layer = cfg.n_layers;
-        } else if (split_override > 0 && split_override < cfg.n_layers) {
+        } else if (split_bounds != nullptr && split_bounds[0] == 0 && split_bounds[num_gpus] == cfg.n_layers) {
+            for (int d = 0; d <= num_gpus; ++d) split_layers[d] = split_bounds[d];
+            split_layer = split_layers[1];
+        } else if (num_gpus == 2 && split_override > 0 && split_override < cfg.n_layers) {
+            split_layers[1] = split_override;
             split_layer = split_override;
         } else {
-            double bw0 = 1.0, bw1 = 1.0;
-            cudaDeviceProp p0{}, p1{};
-            if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
-                cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
-                bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
-                bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+            double bw[kMaxGpus] = {};
+            double bw_sum = 0.0;
+            for (int d = 0; d < num_gpus; ++d) {
+                cudaDeviceProp pd{};
+                if (cudaGetDeviceProperties(&pd, d) == cudaSuccess) {
+                    bw[d] = std::max(1.0, static_cast<double>(pd.multiProcessorCount) * pd.memoryBusWidth);
+                } else {
+                    bw[d] = 1.0;
+                }
+                bw_sum += bw[d];
             }
-            const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
-            split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
-            std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
-                         split_layer, cfg.n_layers, bw0, bw1);
+            int cur = 0;
+            double accum = 0.0;
+            for (int d = 0; d < num_gpus - 1; ++d) {
+                accum += bw[d];
+                int next = static_cast<int>(std::llround(cfg.n_layers * (accum / bw_sum)));
+                next = std::max(cur + 1, std::min(cfg.n_layers - (num_gpus - 1 - d), next));
+                split_layers[d + 1] = next;
+                cur = next;
+            }
+            split_layer = split_layers[1];
         }
-        const int tail_dev = (num_gpus == 1) ? 0 : 1;
+        if (num_gpus >= 2) {
+            std::fprintf(stderr, "[glimmer] %d-GPU layer split:", num_gpus);
+            for (int d = 0; d < num_gpus; ++d) {
+                std::fprintf(stderr, " GPU%d=[%d..%d)", d, split_layers[d], split_layers[d + 1]);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        const int tail_dev = num_gpus - 1;
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         for (int l = 0; l < cfg.n_layers; ++l) {
-            const int dev = (l < split_layer) ? 0 : 1;
+            int dev = tail_dev;
+            for (int d = 0; d < num_gpus; ++d) {
+                if (l >= split_layers[d] && l < split_layers[d + 1]) {
+                    dev = d;
+                    break;
+                }
+            }
             auto& lw = layers[l];
             lw.device = dev;
             const std::string p = "blk." + std::to_string(l) + ".";
@@ -782,6 +817,7 @@ public:
         const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
         if (env && std::strcmp(env, "tail") == 0) return tail_dev;
         if (env && std::strcmp(env, "0") == 0) return 0;
+        if (num_gpus > 2) return tail_dev;
         int sm0 = 0, sm1 = 0, clk0 = 0, clk1 = 0;
         cudaDeviceGetAttribute(&sm0, cudaDevAttrMultiProcessorCount, 0);
         cudaDeviceGetAttribute(&sm1, cudaDevAttrMultiProcessorCount, tail_dev);
@@ -896,8 +932,7 @@ public:
     }
 
 private:
-    std::vector<void*> allocs_dev0_;
-    std::vector<void*> allocs_dev1_;
+    std::vector<void*> allocs_dev_[kMaxGpus];
 };
 
 } // namespace strata::glimmer

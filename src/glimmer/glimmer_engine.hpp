@@ -113,7 +113,7 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
-    size_t vram_bytes[2] = {0, 0};
+    size_t vram_bytes[8] = {};
     size_t host_ffn_bytes = 0;
 };
 

@@ -288,7 +288,8 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) no
 }
 
 struct GlimmerPlacementRequest {
-    uint64_t vram_bytes[2] = {0, 0};
+    static constexpr int kMaxGpus = 8;
+    uint64_t vram_bytes[kMaxGpus] = {};
     int n_gpus = 1;
     int sm_major = 12;
     int sm_minor = 0;
@@ -335,7 +336,7 @@ struct GlimmerPlacementPlan {
     uint64_t vram_safety_reserve_bytes = 0;
     uint64_t pinned_soft_reserve_bytes = 640ull * kMiB;
     uint64_t pinned_hard_reserve_bytes = 160ull * kMiB;
-    uint64_t usable_vram_bytes[2] = {0, 0};
+    uint64_t usable_vram_bytes[GlimmerPlacementRequest::kMaxGpus] = {};
 
     // KV configuration.
     GlimmerKvFormat swa_kv_format = GlimmerKvFormat::Fp16;
@@ -366,8 +367,9 @@ struct GlimmerPlacementPlan {
     bool enable_bitplane_head = false; // auto-enabled on SM80+ when > 4.5 bpw LM head & >= 1.5 GiB headroom
     size_t tile_deq_pool_bytes = 32ull * kMiB; // 32 MiB default; 96-160 MiB on Blackwell with free VRAM headroom
 
-    // Dual-GPU byte-balanced layer cut: GPU 0 holds [0, split_layer), GPU 1 holds [split_layer, 52).
+    // Multi-GPU byte-balanced layer cut: GPU d holds [split_layers[d], split_layers[d + 1]).
     int split_layer = kGlimmerLayers;
+    std::array<int, GlimmerPlacementRequest::kMaxGpus + 1> split_layers{};
 
     // Human-readable diagnostic summary.
     std::string note;
@@ -397,7 +399,7 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
 // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
 inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
     GlimmerPlacementPlan plan;
-    const int n_gpus = std::clamp(req.n_gpus, 1, 2);
+    const int n_gpus = std::clamp(req.n_gpus, 1, GlimmerPlacementRequest::kMaxGpus);
     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
 
@@ -423,10 +425,18 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
         }
     }
-    const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
+    uint64_t total_usable_vram = 0;
+    uint64_t min_usable_vram = ~uint64_t{0};
+    for (int d = 0; d < n_gpus; ++d) {
+        total_usable_vram += plan.usable_vram_bytes[d];
+        if (plan.usable_vram_bytes[d] > 0) {
+            min_usable_vram = std::min(min_usable_vram, plan.usable_vram_bytes[d]);
+        }
+    }
+    if (min_usable_vram == ~uint64_t{0}) min_usable_vram = 0;
 
-    // 2. Host Selector placement (<= 16 GB VRAM discrete).
-    if (!req.is_uma && req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 16ull * kGiB + 512ull * kMiB) {
+    // 2. Host Selector placement (<= 16 GB total usable VRAM discrete).
+    if (!req.is_uma && total_usable_vram > 0 && total_usable_vram <= 16ull * kGiB + 512ull * kMiB) {
         plan.selector_on_host = true;
     }
 
@@ -553,7 +563,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 (cand == 1024) ? (2560ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
             const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
-            const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
+            const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand) * static_cast<uint64_t>(n_gpus);
+            if (n_gpus > 1 && min_usable_vram > 0 && min_usable_vram < 10ull * kGiB && cand > 1024) continue;
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
             if (total_usable_vram >= cand_need) {
@@ -565,7 +576,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
         plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
-                     estimate_prefill_scratch_bytes(plan.prefill_chunk);
+                     estimate_prefill_scratch_bytes(plan.prefill_chunk) * static_cast<uint64_t>(n_gpus);
     }
 
     // 9. Determine how much global KV stays in VRAM vs zero-copy host-mapped RAM (kv_resident_layers 0..13)
@@ -775,39 +786,74 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         }
     }
 
-    // 11. Dual-GPU byte-balanced layer cut.
-    if (n_gpus == 2 && plan.usable_vram_bytes[0] > 0 && plan.usable_vram_bytes[1] > 0) {
-        std::array<uint64_t, kGlimmerLayers> gpu_layer_bytes{};
-        uint64_t total_gpu_layer_b = 0;
+    // 11. Multi-GPU minimax fill-ratio layer partition (exact DP over [0, 52)).
+    plan.split_layers.fill(kGlimmerLayers);
+    plan.split_layers[0] = 0;
+    bool all_positive_vram = (n_gpus >= 2);
+    for (int d = 0; d < n_gpus; ++d) {
+        if (plan.usable_vram_bytes[d] == 0) all_positive_vram = false;
+    }
+    if (all_positive_vram) {
+        std::array<uint64_t, kGlimmerLayers + 1> pref{};
+        const uint64_t swa_per_layer = plan.swa_kv_bytes / static_cast<uint64_t>(kGlimmerSwaLayers);
+        const uint64_t global_kv_per_layer =
+            (plan.kv_resident_layers > 0)
+                ? (plan.global_kv_vram_bytes / static_cast<uint64_t>(kGlimmerGlobalLayers))
+                : 0ull;
         for (int l = 0; l < kGlimmerLayers; ++l) {
             const uint64_t cpu_b = (ffn_b[l] * static_cast<uint64_t>(plan.cpu_ffn_groups[l])) /
                                    static_cast<uint64_t>(kGlimmerFfnGroups);
-            gpu_layer_bytes[l] = non_ffn_b[l] + (ffn_b[l] - cpu_b);
-            total_gpu_layer_b += gpu_layer_bytes[l];
+            const bool is_global = (l % 4 == 3);
+            const uint64_t lkv_b = is_global ? global_kv_per_layer : swa_per_layer;
+            pref[l + 1] = pref[l] + non_ffn_b[l] + (ffn_b[l] - cpu_b) + lkv_b;
         }
-        // Account for head/norms + draft on GPU 1 (tail device).
         const uint64_t tail_overhead =
-            req.head_and_norms_bytes + (plan.draft_enabled ? req.draft_bytes : 0);
-        const double ratio0 =
-            static_cast<double>(plan.usable_vram_bytes[0]) /
-            static_cast<double>(plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1]);
-        const uint64_t target0 = static_cast<uint64_t>(
-            ratio0 * static_cast<double>(total_gpu_layer_b + tail_overhead));
-        uint64_t accum = 0;
-        int best_cut = kGlimmerLayers / 2;
-        uint64_t best_diff = ~uint64_t{0};
-        for (int cut = 1; cut < kGlimmerLayers; ++cut) {
-            accum += gpu_layer_bytes[cut - 1];
-            const uint64_t diff = (accum > target0) ? (accum - target0) : (target0 - accum);
-            if (diff < best_diff) {
-                best_diff = diff;
-                best_cut = cut;
+            req.head_and_norms_bytes +
+            (plan.draft_enabled ? (req.draft_bytes + (plan.selector_on_host ? 0ull : req.selector_bytes)) : 0ull);
+        const uint64_t per_gpu_ws = estimate_prefill_scratch_bytes(plan.prefill_chunk) + (256ull * kMiB);
+        std::array<double, GlimmerPlacementRequest::kMaxGpus> cap{};
+        for (int d = 0; d < n_gpus; ++d) {
+            const uint64_t fixed_d = per_gpu_ws + ((d == n_gpus - 1) ? tail_overhead : 0ull);
+            const uint64_t avail_d = (plan.usable_vram_bytes[d] > fixed_d)
+                                         ? (plan.usable_vram_bytes[d] - fixed_d)
+                                         : kMiB;
+            cap[d] = static_cast<double>(avail_d);
+        }
+        constexpr double kInf = 1e30;
+        std::array<std::array<double, kGlimmerLayers + 1>, GlimmerPlacementRequest::kMaxGpus + 1> dp{};
+        std::array<std::array<int, kGlimmerLayers + 1>, GlimmerPlacementRequest::kMaxGpus + 1> parent{};
+        for (auto& row : dp) row.fill(kInf);
+        for (auto& row : parent) row.fill(0);
+        dp[0][0] = 0.0;
+        for (int d = 1; d <= n_gpus; ++d) {
+            const int min_end = d;
+            const int max_end = kGlimmerLayers - (n_gpus - d);
+            for (int j = min_end; j <= max_end; ++j) {
+                for (int i = d - 1; i < j; ++i) {
+                    const double seg = static_cast<double>(pref[j] - pref[i]) / cap[d - 1];
+                    const double cost = std::max(dp[d - 1][i], seg);
+                    if (cost < dp[d][j]) {
+                        dp[d][j] = cost;
+                        parent[d][j] = i;
+                    }
+                }
             }
         }
-        plan.split_layer = best_cut;
+        int cur = kGlimmerLayers;
+        plan.split_layers[n_gpus] = kGlimmerLayers;
+        for (int d = n_gpus; d >= 1; --d) {
+            const int prev = parent[d][cur];
+            plan.split_layers[d - 1] = prev;
+            cur = prev;
+        }
+        plan.split_layer = plan.split_layers[1];
     } else {
         plan.split_layer = kGlimmerLayers;
+        plan.split_layers[1] = kGlimmerLayers;
     }
+
+    std::string split_note = std::to_string(plan.split_layers[0]);
+    for (int d = 1; d <= n_gpus; ++d) split_note += "," + std::to_string(plan.split_layers[d]);
 
     plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
                 " swa_kv=" + glimmer_kv_format_name(plan.swa_kv_format) +
@@ -821,7 +867,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 " bitplane_head=" + (plan.enable_bitplane_head ? "1" : "0") +
                 " tile_deq_mib=" + std::to_string(plan.tile_deq_pool_bytes / kMiB) +
                 " layer_outer=" + (plan.use_layer_outer_prefill ? "1" : "0") +
-                " split=" + std::to_string(plan.split_layer);
+                " split=" + split_note;
     return plan;
 }
 
