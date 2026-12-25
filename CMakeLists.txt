@@ -452,3 +452,86 @@ option(MAYA_BUILD_GLIMMER "Build strata-glimmer (Meta Muse-Glimmer 1.5 30B engin
 if(MAYA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/glimmer/CMakeLists.txt")
   add_subdirectory(src/glimmer)
 endif()
+
+option(MAYA_BUILD_HY4 "Build maya-hy4 (Tencent Hy4/Hy4.1-flash multi-GPU + CPU engine)" ON)
+option(MAYA_BUILD_HY4_TESTS "Build maya-hy4 unit tests (hy4_kernels_test, hy4_experts_test)" OFF)
+if(MAYA_BUILD_HY4 AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/hy4/hy4_main.cpp")
+  add_executable(maya-hy4
+    src/hy4/hy4_main.cpp
+    src/hy4/hy4_model.cu
+    src/hy4/hy4_vision.cu
+    src/hy4/hy4_kernels.cu
+    src/hy4/hy4_lane.cpp
+    src/hy4/hy4_lane_bf16.cpp
+    src/hy4/hy4_tp.cpp
+    src/ds4/ds4_iq.cu
+    src/ds4/ds4_iq_cpu.cpp
+    src/ds4/ds4_gguf_cpu.cpp
+    src/ds4/ds4_lt.cu
+    src/platform/memory.cpp)
+  if(MAYA_CPU_X86 AND NOT MSVC)
+    set_source_files_properties(src/hy4/hy4_lane_bf16.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  elseif(MAYA_CPU_X86 AND MSVC)
+    set_source_files_properties(src/hy4/hy4_lane_bf16.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  endif()
+  if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
+    set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
+    target_link_libraries(maya-hy4 PRIVATE roc::hipblaslt)
+  endif()
+  target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3 third_party/ggml)
+  target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
+                                         Threads::Threads)
+  target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane_bf16.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.*
+       src/ds4/ds4_iq512_kern.inc src/kernels/cpu/iq*.cpp src/kernels/cpu/iq*.inc include/maya/kernels/cpu/iq*.hpp)
+  list(SORT _hy4_lane_src)
+  set(_hy4_lane_sum "")
+  foreach(_f IN LISTS _hy4_lane_src)
+    file(MD5 "${_f}" _h)
+    string(APPEND _hy4_lane_sum "${_h}")
+  endforeach()
+  string(MD5 _hy4_lane_sum "${_hy4_lane_sum}")
+  string(SUBSTRING "${_hy4_lane_sum}" 0 12 _hy4_lane_sum)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_lane_src})
+  set_property(SOURCE src/hy4/hy4_lane.cpp APPEND PROPERTY COMPILE_DEFINITIONS HY4_LANE_KERNELS=k${_hy4_lane_sum})
+
+  add_executable(hy4_lane_bench EXCLUDE_FROM_ALL
+    tests/hy4_lane_bench.cpp
+    src/hy4/hy4_lane.cpp
+    src/hy4/hy4_lane_bf16.cpp
+    src/ds4/ds4_iq_cpu.cpp
+    src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(hy4_lane_bench PRIVATE include src/hy4 third_party/ggml)
+  target_link_libraries(hy4_lane_bench PRIVATE maya_kernels_cpu Threads::Threads)
+  target_compile_definitions(hy4_lane_bench PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+
+  if(MAYA_BUILD_HY4_TESTS)
+    add_executable(hy4_experts_test
+      tests/hy4_experts_test.cu
+      src/hy4/hy4_kernels.cu
+      src/hy4/hy4_lane.cpp
+      src/hy4/hy4_lane_bf16.cpp
+      src/ds4/ds4_iq.cu
+      src/ds4/ds4_iq_cpu.cpp
+      src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(hy4_experts_test PRIVATE ${_maya_gpu_include_directories} include src/hy4 third_party/ggml)
+    target_link_libraries(hy4_experts_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} Threads::Threads)
+    target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+
+    add_executable(hy4_kernels_test
+      tests/hy4_kernels_test.cu
+      src/hy4/hy4_kernels.cu)
+    target_include_directories(hy4_kernels_test PRIVATE ${_maya_gpu_include_directories} include src/hy4)
+    target_link_libraries(hy4_kernels_test PRIVATE ${_maya_gpu_runtime_target})
+
+    add_executable(hy4_mix256g_cpu_test
+      tests/hy4_mix256g_cpu_test.cpp
+      src/hy4/hy4_lane.cpp
+      src/hy4/hy4_lane_bf16.cpp
+      src/ds4/ds4_iq_cpu.cpp
+      src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(hy4_mix256g_cpu_test PRIVATE include src/hy4 third_party/ggml)
+    target_link_libraries(hy4_mix256g_cpu_test PRIVATE maya_kernels_cpu Threads::Threads)
+    target_compile_definitions(hy4_mix256g_cpu_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  endif()
+endif()
