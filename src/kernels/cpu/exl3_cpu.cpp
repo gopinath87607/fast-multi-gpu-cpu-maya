@@ -875,6 +875,232 @@ template <int K2, bool S>
 struct Avx2TileSel<K2, S, true> {
     using type = Avx2TileHalf<K2, S>;
 };
+
+// Specialized Broadwell/AVX2 span tiles for K2 = 6 (K = 3.0), K2 = 5 (K = 2.5), and K2 = 8 (K = 4.0) under
+// MAYA_EXL3_AVX2_SHUF=1 (S = true). Static aligned constant tables let GCC fold them directly into fused memory
+// operands (freeing YMM registers on 16-register AVX2), while even/odd 16-bit lane packing (vpblendw of st0 and
+// st1<<16) eliminates both vpand masks and all port-0 shifts at sh == 0 and sh == 8. Bit-identical to Avx2TileInt/Half.
+namespace avx2_fast {
+constexpr int8_t Z = (int8_t) 0x80;
+alignas(32) inline constexpr int16_t kMlo[16] = {
+    (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu),
+    (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu),
+    (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu),
+    (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu), (int16_t) (kMul1 & 0xffffu)};
+alignas(32) inline constexpr int16_t kMhi[16] = {
+    (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16),
+    (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16),
+    (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16),
+    (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16), (int16_t) (kMul1 >> 16)};
+alignas(32) inline constexpr int8_t kOnes8[32] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+alignas(32) inline constexpr int32_t kLow16[8] = {
+    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff};
+alignas(32) inline constexpr int8_t kShufHi16[32] = {
+    2, 3, Z, Z, 6, 7, Z, Z, 10, 11, Z, Z, 14, 15, Z, Z, 2, 3, Z, Z, 6, 7, Z, Z, 10, 11, Z, Z, 14, 15, Z, Z};
+alignas(32) inline constexpr int8_t kShufLoToHi16[32] = {
+    Z, Z, 0, 1, Z, Z, 4, 5, Z, Z, 8, 9, Z, Z, 12, 13, Z, Z, 0, 1, Z, Z, 4, 5, Z, Z, 8, 9, Z, Z, 12, 13};
+alignas(32) inline constexpr int8_t kShufB12Lo[32] = {
+    1, 2, Z, Z, 5, 6, Z, Z, 9, 10, Z, Z, 13, 14, Z, Z, 1, 2, Z, Z, 5, 6, Z, Z, 9, 10, Z, Z, 13, 14, Z, Z};
+alignas(32) inline constexpr int8_t kShufB12Hi[32] = {
+    Z, Z, 1, 2, Z, Z, 5, 6, Z, Z, 9, 10, Z, Z, 13, 14, Z, Z, 1, 2, Z, Z, 5, 6, Z, Z, 9, 10, Z, Z, 13, 14};
+alignas(32) inline constexpr int8_t kSw16[32] = {
+    2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
+alignas(32) inline constexpr int8_t kB123[32] = {
+    1, 2, 3, Z, 5, 6, 7, Z, 9, 10, 11, Z, 13, 14, 15, Z, 1, 2, 3, Z, 5, 6, 7, Z, 9, 10, 11, Z, 13, 14, 15, Z};
+alignas(32) inline constexpr int8_t kA0[32] = {
+    Z, Z, Z, 0, Z, Z, Z, 4, Z, Z, Z, 8, Z, Z, Z, 12, Z, Z, Z, 0, Z, Z, Z, 4, Z, Z, Z, 8, Z, Z, Z, 12};
+alignas(32) inline constexpr int8_t kB3[32] = {
+    3, Z, Z, Z, 7, Z, Z, Z, 11, Z, Z, Z, 15, Z, Z, Z, 3, Z, Z, Z, 7, Z, Z, Z, 11, Z, Z, Z, 15, Z, Z, Z};
+alignas(32) inline constexpr int8_t kA012[32] = {
+    Z, 0, 1, 2, Z, 4, 5, 6, Z, 8, 9, 10, Z, 12, 13, 14, Z, 0, 1, 2, Z, 4, 5, 6, Z, 8, 9, 10, Z, 12, 13, 14};
+
+EXL3_AVX2_INLINE void bsum2_eo(__m256i s, __m256& f0, __m256& f1) {
+    const __m256i mlo = _mm256_load_si256((const __m256i*) kMlo);
+    const __m256i mhi = _mm256_load_si256((const __m256i*) kMhi);
+    const __m256i ones = _mm256_load_si256((const __m256i*) kOnes8);
+    const __m256i lo = _mm256_mullo_epi16(s, mlo);
+    const __m256i hi = _mm256_add_epi16(_mm256_mulhi_epu16(s, mlo), _mm256_mullo_epi16(s, mhi));
+    const __m256i b = _mm256_add_epi16(_mm256_maddubs_epi16(lo, ones), _mm256_maddubs_epi16(hi, ones));
+    f0 = _mm256_cvtepi32_ps(_mm256_and_si256(b, _mm256_load_si256((const __m256i*) kLow16)));
+    f1 = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(b, _mm256_load_si256((const __m256i*) kShufHi16)));
+}
+
+template <int Sh>
+EXL3_AVX2_INLINE __m256i pack_eo(__m256i x0, __m256i x1) {
+    if constexpr (Sh == 0) {
+        return _mm256_blend_epi16(x0, _mm256_shuffle_epi8(x1, _mm256_load_si256((const __m256i*) kShufLoToHi16)), 0xAA);
+    } else if constexpr (Sh == 8) {
+        const __m256i s0 = _mm256_shuffle_epi8(x0, _mm256_load_si256((const __m256i*) kShufB12Lo));
+        const __m256i s1 = _mm256_shuffle_epi8(x1, _mm256_load_si256((const __m256i*) kShufB12Hi));
+        return _mm256_blend_epi16(s0, s1, 0xAA);
+    } else {
+        return _mm256_blend_epi16(_mm256_srli_epi32(x0, Sh), _mm256_slli_epi32(x1, 16 - Sh), 0xAA);
+    }
+}
+
+template <int Sh>
+EXL3_AVX2_INLINE __m256i extract_one(__m256i x, const Avx2Consts& k) {
+    if constexpr (Sh == 0) return _mm256_and_si256(x, k.low16);
+    else if constexpr (Sh == 8) return _mm256_shuffle_epi8(x, _mm256_load_si256((const __m256i*) kShufB12Lo));
+    else return _mm256_and_si256(_mm256_srli_epi32(x, Sh), k.low16);
+}
+}  // namespace avx2_fast
+
+// K = 3.0 (K2 = 6, W = 24 words): 4 vpermd total -> 8 column spans X[0..7] (4 byte/halfword-aligned groups = 0 P0 shifts)
+struct Avx2TileK3 {
+    __m256i X[8];
+    EXL3_AVX2_INLINE void load(const uint32_t* w) {
+        const __m256i r0 = _mm256_loadu_si256((const __m256i*) w);
+        const __m256i r1 = _mm256_loadu_si256((const __m256i*) (w + 8));
+        const __m256i r2 = _mm256_loadu_si256((const __m256i*) (w + 16));
+        const __m256i c0 = _mm256_blend_epi32(_mm256_blend_epi32(r0, r1, 0b10010010), r2, 0b00100100);
+        const __m256i c1 = _mm256_blend_epi32(_mm256_blend_epi32(r0, r1, 0b00100100), r2, 0b01001001);
+        const __m256i c2 = _mm256_blend_epi32(_mm256_blend_epi32(r0, r1, 0b01001001), r2, 0b10010010);
+        alignas(32) static constexpr int32_t p0[8] = {0, 3, 6, 1, 4, 7, 2, 5};
+        alignas(32) static constexpr int32_t p1[8] = {1, 4, 7, 2, 5, 0, 3, 6};
+        alignas(32) static constexpr int32_t p2[8] = {2, 5, 0, 3, 6, 1, 4, 7};
+        alignas(32) static constexpr int32_t p23[8] = {7, 2, 5, 0, 3, 6, 1, 4};
+        const __m256i w0 = _mm256_permutevar8x32_epi32(c0, _mm256_load_si256((const __m256i*) p0));
+        const __m256i w1 = _mm256_permutevar8x32_epi32(c1, _mm256_load_si256((const __m256i*) p1));
+        const __m256i w2 = _mm256_permutevar8x32_epi32(c2, _mm256_load_si256((const __m256i*) p2));
+        const __m256i w23 = _mm256_permutevar8x32_epi32(c2, _mm256_load_si256((const __m256i*) p23));
+        X[0] = _mm256_or_si256(_mm256_srli_epi32(w0, 20), _mm256_slli_epi32(w23, 12));
+        X[1] = _mm256_or_si256(_mm256_shuffle_epi8(w0, _mm256_load_si256((const __m256i*) avx2_fast::kB123)),
+                               _mm256_shuffle_epi8(w23, _mm256_load_si256((const __m256i*) avx2_fast::kA0)));
+        X[2] = _mm256_or_si256(_mm256_srli_epi32(w1, 28), _mm256_slli_epi32(w0, 4));
+        X[3] = _mm256_or_si256(_mm256_shuffle_epi8(w1, _mm256_load_si256((const __m256i*) avx2_fast::kShufHi16)),
+                               _mm256_shuffle_epi8(w0, _mm256_load_si256((const __m256i*) avx2_fast::kShufLoToHi16)));
+        X[4] = _mm256_or_si256(_mm256_srli_epi32(w1, 4), _mm256_slli_epi32(w0, 28));
+        X[5] = _mm256_or_si256(_mm256_shuffle_epi8(w2, _mm256_load_si256((const __m256i*) avx2_fast::kB3)),
+                               _mm256_shuffle_epi8(w1, _mm256_load_si256((const __m256i*) avx2_fast::kA012)));
+        X[6] = _mm256_or_si256(_mm256_srli_epi32(w2, 12), _mm256_slli_epi32(w1, 20));
+        X[7] = w2;
+    }
+    template <int R, int H>
+    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const {
+        constexpr int G = 2 * ((R & 7) >> 1) + H, JJ = (R & 1) + 2 * (R >> 3), Sh = (3 - JJ) * 3;
+        return avx2_bsum(avx2_fast::extract_one<Sh>(X[G], k), k);
+    }
+    template <int R>
+    EXL3_AVX2_INLINE void sums2(const Avx2Consts&, __m256& f0, __m256& f1) const {
+        constexpr int L = (R & 7) >> 1, JJ = (R & 1) + 2 * (R >> 3), Sh = (3 - JJ) * 3;
+        avx2_fast::bsum2_eo(avx2_fast::pack_eo<Sh>(X[2 * L], X[2 * L + 1]), f0, f1);
+    }
+};
+
+// K = 2.5 (K2 = 5, W = 20 words): 7 unique vpermd + 5 CSE (lo, hi) pairs -> 8 column spans X[0..7]
+struct Avx2TileK25 {
+    __m256i X[8];
+    EXL3_AVX2_INLINE void load(const uint32_t* w) {
+        __m256i P[5];
+        half_pairs<5>(w, P);
+        alignas(32) static constexpr int32_t i04[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+        alignas(32) static constexpr int32_t i40[8] = {4, 0, 5, 1, 6, 2, 7, 3};
+        alignas(32) static constexpr int32_t iv0[8] = {3, 4, 0, 5, 1, 6, 2, 7};
+        alignas(32) static constexpr int32_t iv2[8] = {7, 0, 4, 1, 5, 2, 6, 3};
+        const __m256i m04 = _mm256_load_si256((const __m256i*) i04);
+        const __m256i m40 = _mm256_load_si256((const __m256i*) i40);
+        const __m256i V0 = _mm256_permutevar8x32_epi32(P[4], _mm256_load_si256((const __m256i*) iv0));
+        const __m256i V1 = _mm256_permutevar8x32_epi32(P[0], m04);
+        const __m256i V2 = _mm256_permutevar8x32_epi32(P[2], _mm256_load_si256((const __m256i*) iv2));
+        const __m256i V3 = _mm256_permutevar8x32_epi32(P[3], m40);
+        const __m256i V4 = _mm256_permutevar8x32_epi32(P[1], m04);
+        const __m256i V5 = _mm256_permutevar8x32_epi32(P[4], m40);
+        const __m256i V6 = _mm256_permutevar8x32_epi32(P[2], m04);
+        const __m256i sw = _mm256_load_si256((const __m256i*) avx2_fast::kSw16);
+        const __m256i S0 = _mm256_shuffle_epi8(V0, sw), S1 = _mm256_shuffle_epi8(V1, sw);
+        const __m256i S2 = _mm256_shuffle_epi8(V2, sw), S3 = _mm256_shuffle_epi8(V3, sw);
+        const __m256i S4 = _mm256_shuffle_epi8(V4, sw), S5 = _mm256_shuffle_epi8(V5, sw);
+        const __m256i S6 = _mm256_shuffle_epi8(V6, sw);
+        {
+            const __m256i lo = _mm256_blend_epi32(V1, _mm256_blend_epi16(S1, S0, 0xAA), 0x55);
+            const __m256i hi = _mm256_blend_epi32(V0, S0, 0x55);
+            X[0] = _mm256_or_si256(_mm256_srli_epi32(lo, 6), _mm256_slli_epi32(hi, 26));
+        }
+        {
+            const __m256i lo = _mm256_blend_epi32(V3, _mm256_blend_epi16(S3, S2, 0xAA), 0xAA);
+            const __m256i hi = _mm256_blend_epi32(V2, S2, 0xAA);
+            X[1] = _mm256_or_si256(_mm256_srli_epi32(lo, 12), _mm256_slli_epi32(hi, 20));
+            X[2] = _mm256_or_si256(_mm256_srli_epi32(lo, 2), _mm256_slli_epi32(hi, 30));
+        }
+        {
+            const __m256i lo = _mm256_blend_epi32(V4, _mm256_blend_epi16(S4, S1, 0xAA), 0x55);
+            const __m256i hi = _mm256_blend_epi32(V1, S1, 0x55);
+            X[3] = _mm256_or_si256(_mm256_shuffle_epi8(lo, _mm256_load_si256((const __m256i*) avx2_fast::kB123)),
+                                   _mm256_shuffle_epi8(hi, _mm256_load_si256((const __m256i*) avx2_fast::kA0)));
+        }
+        {
+            const __m256i lo = _mm256_blend_epi32(V5, _mm256_blend_epi16(S5, S3, 0xAA), 0xAA);
+            const __m256i hi = _mm256_blend_epi32(V3, S3, 0xAA);
+            X[4] = _mm256_or_si256(_mm256_srli_epi32(lo, 14), _mm256_slli_epi32(hi, 18));
+            X[5] = _mm256_or_si256(_mm256_srli_epi32(lo, 4), _mm256_slli_epi32(hi, 28));
+        }
+        {
+            const __m256i lo = _mm256_blend_epi32(V6, _mm256_blend_epi16(S6, S4, 0xAA), 0x55);
+            const __m256i hi = _mm256_blend_epi32(V4, S4, 0x55);
+            X[6] = _mm256_or_si256(_mm256_srli_epi32(lo, 10), _mm256_slli_epi32(hi, 22));
+            X[7] = lo;
+        }
+    }
+    template <int R, int H>
+    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const {
+        constexpr int G = 2 * ((R & 7) >> 1) + H, JJ = (R & 1) + 2 * (R >> 3);
+        constexpr int dsh[4] = {8, 5, 3, 0};
+        return avx2_bsum(avx2_fast::extract_one<dsh[JJ]>(X[G], k), k);
+    }
+    template <int R>
+    EXL3_AVX2_INLINE void sums2(const Avx2Consts&, __m256& f0, __m256& f1) const {
+        constexpr int L = (R & 7) >> 1, JJ = (R & 1) + 2 * (R >> 3);
+        constexpr int dsh[4] = {8, 5, 3, 0};
+        avx2_fast::bsum2_eo(avx2_fast::pack_eo<dsh[JJ]>(X[2 * L], X[2 * L + 1]), f0, f1);
+    }
+};
+
+// K = 4.0 (K2 = 8, W = 32 words): 5 vpermd + 0 P0 shifts to build all 8 column spans X[0..7]
+struct Avx2TileK4 {
+    __m256i X[8];
+    EXL3_AVX2_INLINE void load(const uint32_t* w) {
+        __m256i o[4];
+        avx2_t4(_mm256_loadu_si256((const __m256i*) w), _mm256_loadu_si256((const __m256i*) (w + 8)),
+                _mm256_loadu_si256((const __m256i*) (w + 16)), _mm256_loadu_si256((const __m256i*) (w + 24)), o);
+        alignas(32) static constexpr int32_t ord[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+        alignas(32) static constexpr int32_t ord31[8] = {7, 0, 4, 1, 5, 2, 6, 3};
+        const __m256i iord = _mm256_load_si256((const __m256i*) ord);
+        const __m256i w0 = _mm256_permutevar8x32_epi32(o[0], iord);
+        const __m256i w1 = _mm256_permutevar8x32_epi32(o[1], iord);
+        const __m256i w2 = _mm256_permutevar8x32_epi32(o[2], iord);
+        const __m256i w3 = _mm256_permutevar8x32_epi32(o[3], iord);
+        const __m256i w31 = _mm256_permutevar8x32_epi32(o[3], _mm256_load_si256((const __m256i*) ord31));
+        const __m256i sw = _mm256_load_si256((const __m256i*) avx2_fast::kSw16);
+        const __m256i s0 = _mm256_shuffle_epi8(w0, sw), s1 = _mm256_shuffle_epi8(w1, sw);
+        const __m256i s2 = _mm256_shuffle_epi8(w2, sw), s3 = _mm256_shuffle_epi8(w3, sw);
+        const __m256i s31 = _mm256_shuffle_epi8(w31, sw);
+        X[0] = _mm256_blend_epi16(s0, s31, 0xAA);
+        X[1] = w0;
+        X[2] = _mm256_blend_epi16(s1, s0, 0xAA);
+        X[3] = w1;
+        X[4] = _mm256_blend_epi16(s2, s1, 0xAA);
+        X[5] = w2;
+        X[6] = _mm256_blend_epi16(s3, s2, 0xAA);
+        X[7] = w3;
+    }
+    template <int R, int H>
+    EXL3_AVX2_INLINE __m256 sums(const Avx2Consts& k) const {
+        constexpr int G = 2 * ((R & 7) >> 1) + H, JJ = (R & 1) + 2 * (R >> 3), Sh = (3 - JJ) * 4;
+        return avx2_bsum(avx2_fast::extract_one<Sh>(X[G], k), k);
+    }
+    template <int R>
+    EXL3_AVX2_INLINE void sums2(const Avx2Consts&, __m256& f0, __m256& f1) const {
+        constexpr int L = (R & 7) >> 1, JJ = (R & 1) + 2 * (R >> 3), Sh = (3 - JJ) * 4;
+        avx2_fast::bsum2_eo(avx2_fast::pack_eo<Sh>(X[2 * L], X[2 * L + 1]), f0, f1);
+    }
+};
+
+template <> struct Avx2TileSel<5, true, true>  { using type = Avx2TileK25; };
+template <> struct Avx2TileSel<6, true, false> { using type = Avx2TileK3; };
+template <> struct Avx2TileSel<8, true, false> { using type = Avx2TileK4; };
+
 template <int K2, bool S = false>
 using Avx2Tile = typename Avx2TileSel<K2, S>::type;
 
@@ -1030,11 +1256,17 @@ EXL3_AVX2 void band_avx2_n(const Exl3Part& m, const float* const* xh, int tc0, i
 // #188's split-K piece (rows_avx512_n) on the AVX2 tier: slices [ks0, ks1) of EVERY column for N activations, the
 // tile rows in memory order, a tile's sums in acc between slices; each row's decode and FMAs are band_avx2's, so acc[i]
 // is the band kernel's for its columns and xh[i] alone, bit for bit (and rows_avx512_n's)
-template <class TileHalf, int R = 0>
-EXL3_AVX2_INLINE void avx2_decode_w16_arr(const TileHalf& T, const Avx2Consts& k, __m256 (&f0)[16], __m256 (&f1)[16]) {
+// Half-buffered W16 pass 0 for N >= 4 activations: decodes both halves with sums2, immediately consumes half 0 in
+// registers into a[0..N-1], and buffers only half 1 (512 B in L1) for the second pass (avx2_fma_arr).
+template <class Tile, int N, int R = 0>
+EXL3_AVX2_INLINE void avx2_rows_w16_p0(const Tile& T, const float* const (&xp)[N], __m256 (&a)[N], __m256 (&f1b)[16],
+                                       const Avx2Consts& k) {
     if constexpr (R < 16) {
-        T.template sums2<R>(k, f0[R], f1[R]);
-        avx2_decode_w16_arr<TileHalf, R + 1>(T, k, f0, f1);
+        __m256 f0, f1;
+        T.template sums2<R>(k, f0, f1);
+        avx2_fma_n<N>(f0, xp, R, a, std::make_integer_sequence<int, N>{});
+        f1b[R] = f1;
+        avx2_rows_w16_p0<Tile, N, R + 1>(T, xp, a, f1b, k);
     }
 }
 template <int N, int R = 0>
@@ -1048,7 +1280,6 @@ EXL3_AVX2_INLINE void avx2_fma_arr(const __m256 (&f)[16], const float* const (&x
 template <int K2, int N, bool W16 = false, bool S = false>
 EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
                            float* const* acc) {
-    static_assert(!W16 || N <= 3, "W16 with 1-3 activations only (band_avx2_n)");
     using Tile = Avx2Tile<K2, S>;
     constexpr int W = 4 * K2;
     const int ld = m.n / 16;
@@ -1073,43 +1304,38 @@ EXL3_AVX2 void rows_avx2_n(const Exl3Part& m, const float* const* xh, int ks0, i
             const uint32_t* w = row + (size_t) t * W;
             const uint32_t* pf = t + 16 < t1 || span == ld ? w + 16 * W : row + row_words + (size_t) (t + 16 - span) * W;
             for (int l = 0; l < W * 4; l += 64) _mm_prefetch((const char*) pf + l, _MM_HINT_T0);
-            if constexpr (N >= 6 && S && (K2 & 1) && kHalfTab<K2>.ok) {
-                alignas(32) __m256 f0[16], f1[16];
-                Avx2TileHalf<K2, S> TH;
-                TH.load(w);
-                avx2_decode_w16_arr<Avx2TileHalf<K2, S>, 0>(TH, k, f0, f1);
+            Tile T;
+            T.load(w);
+            if constexpr (N == 1) {
+                __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
+                avx2_rows<Tile, 0, W16>(T, xp[0], lo, hi, k);
+                _mm256_storeu_ps(acc[0] + t * 16, lo);
+                _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
+            } else if constexpr (N <= 3) {
+                __m256 lo[N], hi[N];
+                for (int i = 0; i < N; ++i)
+                    lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                avx2_rows_n2<Tile, N, 0, W16>(T, xp, lo, hi, k);
+                for (int i = 0; i < N; ++i)
+                    _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
+            } else if constexpr (W16) {
+                alignas(32) __m256 f1b[16];
                 __m256 a[N];
                 for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
-                avx2_fma_arr<N, 0>(f0, xp, a);
+                avx2_rows_w16_p0<Tile, N, 0>(T, xp, a, f1b, k);
                 for (int i = 0; i < N; ++i) {
                     _mm256_storeu_ps(acc[i] + t * 16, a[i]);
                     a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
                 }
-                avx2_fma_arr<N, 0>(f1, xp, a);
+                avx2_fma_arr<N, 0>(f1b, xp, a);
                 for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
             } else {
-                Tile T;
-                T.load(w);
-                if constexpr (N == 1) {
-                    __m256 lo = _mm256_loadu_ps(acc[0] + t * 16), hi = _mm256_loadu_ps(acc[0] + t * 16 + 8);
-                    avx2_rows<Tile, 0, W16>(T, xp[0], lo, hi, k);
-                    _mm256_storeu_ps(acc[0] + t * 16, lo);
-                    _mm256_storeu_ps(acc[0] + t * 16 + 8, hi);
-                } else if constexpr (N <= 3) {
-                    __m256 lo[N], hi[N];
-                    for (int i = 0; i < N; ++i)
-                        lo[i] = _mm256_loadu_ps(acc[i] + t * 16), hi[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                    avx2_rows_n2<Tile, N, 0, W16>(T, xp, lo, hi, k);
-                    for (int i = 0; i < N; ++i)
-                        _mm256_storeu_ps(acc[i] + t * 16, lo[i]), _mm256_storeu_ps(acc[i] + t * 16 + 8, hi[i]);
-                } else {
-                    __m256 a[N];
-                    for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
-                    avx2_rows_n<Tile, N, 0, 0>(T, xp, a, k);
-                    for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
-                    avx2_rows_n<Tile, N, 1, 0>(T, xp, a, k);
-                    for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
-                }
+                __m256 a[N];
+                for (int i = 0; i < N; ++i) a[i] = _mm256_loadu_ps(acc[i] + t * 16);
+                avx2_rows_n<Tile, N, 0, 0>(T, xp, a, k);
+                for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16, a[i]), a[i] = _mm256_loadu_ps(acc[i] + t * 16 + 8);
+                avx2_rows_n<Tile, N, 1, 0>(T, xp, a, k);
+                for (int i = 0; i < N; ++i) _mm256_storeu_ps(acc[i] + t * 16 + 8, a[i]);
             }
         }
     }
@@ -1582,18 +1808,25 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
             default: avx512::rows_avx512_n<K2, 8>(m, xh, ks0, ks1, t0, t1, acc); return;
         }
     }
-    if (tier == kTierW16 && n <= 3) {   // (4 or more: the 32-bit kernels below, as band_avx2_n says)
+    if (tier == kTierW16) {
         if (avx2_shuf() && avx2_shuf_any<K2>()) {
             switch (n) {
                 case 1: rows_avx2_n<K2, 1, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
                 case 2: rows_avx2_n<K2, 2, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
-                default: rows_avx2_n<K2, 3, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 3: rows_avx2_n<K2, 3, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 4: rows_avx2_n<K2, 4, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 5: rows_avx2_n<K2, 5, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 6: rows_avx2_n<K2, 6, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 7: rows_avx2_n<K2, 7, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                default: rows_avx2_n<K2, 8, true, true>(m, xh, ks0, ks1, t0, t1, acc); return;
             }
         }
-        switch (n) {
-            case 1: rows_avx2_n<K2, 1, true>(m, xh, ks0, ks1, t0, t1, acc); return;
-            case 2: rows_avx2_n<K2, 2, true>(m, xh, ks0, ks1, t0, t1, acc); return;
-            default: rows_avx2_n<K2, 3, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+        if (n <= 3) {
+            switch (n) {
+                case 1: rows_avx2_n<K2, 1, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                case 2: rows_avx2_n<K2, 2, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+                default: rows_avx2_n<K2, 3, true>(m, xh, ks0, ks1, t0, t1, acc); return;
+            }
         }
     }
     if ((tier == 1 || tier == kTierW16) && avx2_shuf()) {
@@ -1789,6 +2022,14 @@ void exl3_cpu_band_gemm(const Exl3Part& m, const float* const* xh, int n, int c0
         }
     }
     if (lane_tier() == kTierW16) {
+        if (avx2_shuf()) {
+            switch (m.k2) {
+#define EXL3_CASE(K2) case K2: band_gemm_avx2<K2, true, avx2_shuf_any<K2>()>(m, xh, n, c0 / 16, nb, acc, wc); return;
+                EXL3_LANE_K2(EXL3_CASE)
+#undef EXL3_CASE
+                default: break;
+            }
+        }
         switch (m.k2) {
 #define EXL3_CASE(K2) case K2: band_gemm_avx2<K2, true>(m, xh, n, c0 / 16, nb, acc, wc); return;
             EXL3_LANE_K2(EXL3_CASE)

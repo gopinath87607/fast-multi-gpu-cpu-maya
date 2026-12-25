@@ -181,7 +181,7 @@ __device__ __forceinline__ uint32_t fsh32(uint32_t lo, uint32_t hi, int s) {
 // offsets keep within two words.  f[i]: steps 2i, 2i + 1 as FP16 values.
 // Step lane * 8 + j sits at tile row (lane & 3) * 2 + (j & 1) + 8 (j >> 1 & 1), column (lane >> 2) + 8 (j >> 2).
 // Pk: codebook 2 through decode2h_pk on AMD (the decode GEMV's; its states unmasked - it reads their low halves only)
-template <int cb, bool Pk = false>
+template <int cb, bool Pk = false, bool Masked = false>
 __device__ __forceinline__ void decode_states(const uint32_t (&s)[8], uint32_t (&f)[4]) {
 #if defined(MAYA_USE_HIP)
     if constexpr (Pk && cb == 2) {
@@ -191,11 +191,24 @@ __device__ __forceinline__ void decode_states(const uint32_t (&s)[8], uint32_t (
     }
 #endif
 #pragma unroll
-    for (int i = 0; i < 4; ++i) f[i] = h2u(decode2h<cb>(s[2 * i] & 0xffffu, s[2 * i + 1] & 0xffffu));
+    for (int i = 0; i < 4; ++i) {
+        if constexpr (Masked) f[i] = h2u(decode2h<cb>(s[2 * i], s[2 * i + 1]));
+        else f[i] = h2u(decode2h<cb>(s[2 * i] & 0xffffu, s[2 * i + 1] & 0xffffu));
+    }
 }
 // K = 4: the lane's steps end in its own word b (word lane), the first three reach into a (word lane - 1)
 __device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]) {
     const uint32_t x = fsh32(b, a, 20);
+#if !defined(MAYA_USE_HIP)
+    s[0] = __byte_perm(x, 0u, 0x4421u);
+    s[1] = (x >> 4) & 0xffffu;
+    s[2] = x & 0xffffu;
+    s[3] = b >> 16;
+    s[4] = (b >> 12) & 0xffffu;
+    s[5] = __byte_perm(b, 0u, 0x4421u);
+    s[6] = (b >> 4) & 0xffffu;
+    s[7] = b & 0xffffu;
+#else
     s[0] = x >> 8;
     s[1] = x >> 4;
     s[2] = x;
@@ -204,8 +217,67 @@ __device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]
     s[5] = b >> 8;
     s[6] = b >> 4;
     s[7] = b;
+#endif
 }
 #if !defined(MAYA_USE_HIP)
+// K = 2.5 (K2 = 5, W = 20 words: w_reg in lanes 0..19): exact frag8_half<5> windows via 2 warp shuffles, zero SEL/mod
+__device__ __forceinline__ void states_half5_shfl(uint32_t w_reg, int lane, uint32_t (&s)[8]) {
+    const int q_hi = (5 * lane + 4) >> 3;
+    const int i_lo = q_hi == 0 ? 19 : q_hi - 1;
+    const int sh1 = (12 - 20 * lane) & 31;
+    const uint32_t wa = __shfl_sync(0xffffffffu, w_reg, i_lo);
+    const uint32_t wb = __shfl_sync(0xffffffffu, w_reg, q_hi);
+    const uint32_t x1 = fsh32(wb, wa, sh1);
+    const uint32_t x0 = fsh32(x1, wa >> sh1, 10);
+    s[3] = x0 & 0xffffu;
+    s[2] = (x0 >> 3) & 0xffffu;
+    s[1] = (x0 >> 5) & 0xffffu;
+    s[0] = __byte_perm(x0, 0u, 0x4421u);
+    s[7] = x1 & 0xffffu;
+    s[6] = (x1 >> 3) & 0xffffu;
+    s[5] = (x1 >> 5) & 0xffffu;
+    s[4] = __byte_perm(x1, 0u, 0x4421u);
+}
+// K = 3 (K2 = 6, W = 24 words: w_reg in lanes 0..23): exact frag8_int<3> windows via 2 warp shuffles, zero mod
+__device__ __forceinline__ void states3_shfl(uint32_t w_reg, int lane, uint32_t (&s)[8]) {
+    const int i2 = lane - ((lane + 1) >> 2);
+    const int i0 = i2 == 0 ? 23 : i2 - 1;
+    const int s2 = ((lane + 1) << 3) & 31;
+    const uint32_t a = __shfl_sync(0xffffffffu, w_reg, i0);
+    const uint32_t b = __shfl_sync(0xffffffffu, w_reg, i2);
+    const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[7 - j] = (hi >> (3 * j)) & 0xffffu;
+        s[3 - j] = (lo >> (3 * j)) & 0xffffu;
+    }
+}
+// K = 5 (K2 = 10, W = 40 words: w0_reg in lanes 0..31, w1_reg in lanes 0..7): exact frag8_int<5> windows, zero h0/h1/mod
+__device__ __forceinline__ void states5_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int q0 = (40 * lane + 21) >> 5;
+    const int idx0 = q0 == 0 ? 39 : q0 - 1;
+    const int idx1 = q0;
+    const int idx2 = q0 == 39 ? 0 : q0 + 1;
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 7);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t w0 = get_w(idx0), w1 = get_w(idx1), w2 = get_w(idx2);
+    const int s2_0 = (12 - 8 * lane) & 31;
+    const int s2_1 = (24 - 8 * lane) & 31;
+    const uint32_t t0 = fsh32(w1, w0, s2_0);
+    const bool use01 = (lane & 2) != 0;
+    const uint32_t t1 = fsh32(use01 ? w1 : w2, use01 ? w0 : w1, s2_1);
+    s[3] = t0 & 0xffffu;
+    s[2] = (t0 >> 5) & 0xffffu;
+    s[1] = (t0 >> 10) & 0xffffu;
+    s[0] = (t0 >> 15) & 0xffffu;
+    s[7] = t1 & 0xffffu;
+    s[6] = (t1 >> 5) & 0xffffu;
+    s[5] = (t1 >> 10) & 0xffffu;
+    s[4] = (t1 >> 15) & 0xffffu;
+}
 // K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
 __device__ __forceinline__ void states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
     const int q = lane >> 1;
@@ -529,24 +601,65 @@ struct Words {
     static constexpr int W = 4 * K2, R = (W + 31) / 32;
 };
 
-// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride)
+// the warp's tile of each of a chunk's 8 slices (slice s at tile0_lane + s sstride)
 template <int K2>
-__device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
-                                           uint32_t (&w)[8][Words<K2>::R]) {
+__device__ __forceinline__ void load_tiles_lane(const uint32_t* __restrict__ tile0_lane, size_t sstride, int lane,
+                                                uint32_t (&w)[8][Words<K2>::R]) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
+#if defined(MAYA_USE_HIP)
+    const uint32_t* tile0 = tile0_lane - lane;
 #pragma unroll
     for (int s = 0; s < 8; ++s)
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const int i = lane + 32 * r;
-#if defined(MAYA_USE_HIP)
             // (AMD: every lane loads - a lane past the tile's words its last word again, a value no path reads - so no
             //  exec mask around each load and no select after it)
             w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
-#else
-            w[s][r] = (W % 32 == 0 || i < W) ? __ldcs(tile0 + (size_t) s * sstride + i) : 0u;
-#endif
         }
+#else
+    if constexpr (R == 1 && W < 32) {
+        if (lane < W) {
+            const uint32_t* cur = tile0_lane;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                w[s][0] = __ldcs(cur);
+                cur += sstride;
+            }
+        }
+    } else if constexpr (R == 1) {
+        const uint32_t* cur = tile0_lane;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            w[s][0] = __ldcs(cur);
+            cur += sstride;
+        }
+    } else if constexpr (R == 2 && W < 64) {
+        const uint32_t* cur = tile0_lane;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            w[s][0] = __ldcs(cur);
+            if (lane < W - 32) w[s][1] = __ldcs(cur + 32);
+            cur += sstride;
+        }
+    } else {
+        const uint32_t* cur = tile0_lane;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i = lane + 32 * r;
+                if (W % 32 == 0 || i < W) w[s][r] = __ldcs(cur + 32 * r);
+            }
+            cur += sstride;
+        }
+    }
+#endif
+}
+template <int K2>
+__device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
+                                           uint32_t (&w)[8][Words<K2>::R]) {
+    load_tiles_lane<K2>(tile0 + lane, sstride, lane, w);
 }
 
 // one slice's fragment from the lane's words: K = 4 straight from the registers (the lane's steps end in its own word,
@@ -598,8 +711,20 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
     if constexpr (K2 == 8) {
         uint32_t s[8];
         states4(__shfl_sync(0xffffffffu, w[0], (lane + 31) & 31), w[0], s);
-        decode_states<cb, Pk>(s, f);
 #if !defined(MAYA_USE_HIP)
+        decode_states<cb, Pk, true>(s, f);
+#else
+        decode_states<cb, Pk>(s, f);
+#endif
+#if !defined(MAYA_USE_HIP)
+    } else if constexpr (K2 == 6) {
+        uint32_t s[8];
+        states3_shfl(w[0], lane, s);
+        decode_states<cb, Pk, true>(s, f);
+    } else if constexpr (K2 == 5) {
+        uint32_t s[8];
+        states_half5_shfl(w[0], lane, s);
+        decode_states<cb, Pk, true>(s, f);
     } else if constexpr (K2 == 12) {
         uint32_t s[8];
         states6_shfl(w[0], w[1], lane, s);
@@ -677,6 +802,22 @@ struct BlockSmem<8, Tokens> {
 };
 #if !defined(MAYA_USE_HIP)
 template <int Tokens>
+struct BlockSmem<5, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 5 (__shfl_sync)
+};
+template <int Tokens>
+struct BlockSmem<6, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 6 (__shfl_sync)
+};
+template <int Tokens>
 struct BlockSmem<12, Tokens> {
     union {
         __half xb[2 * Tokens * kCols];
@@ -707,8 +848,11 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g = lane >> 2, t = lane & 3;
     const size_t sstride = (size_t) ld * W;
     const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
+    constexpr bool kRunPtr = (W % 32 != 0);
+    const size_t qstride = (size_t) 8 * sstride;
+    const uint32_t* tp = tile + lane;
 #if !defined(MAYA_USE_HIP)
-    constexpr bool kNoStage = (K2 == 8 || K2 == 12);
+    constexpr bool kNoStage = (K2 == 5 || K2 == 6 || K2 == 8 || K2 == 12);
 #else
     constexpr bool kNoStage = (K2 == 8);
 #endif
@@ -717,7 +861,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const int nq = (k1 - k0) / kCols;
     uint32_t wc[8][R], wn[8][R];
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr bool kDeferX = (K2 == 8 || K2 == 12);
+    constexpr bool kDeferX = (K2 == 5 || K2 == 6 || K2 == 8 || K2 == 12);
 #else
     constexpr bool kDeferX = false;
 #endif
@@ -725,7 +869,12 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     if constexpr (!kDeferX) {
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
-    load_tiles<K2>(tile, sstride, lane, wc);
+    if constexpr (kRunPtr) {
+        load_tiles_lane<K2>(tp, sstride, lane, wc);
+        tp += qstride;
+    } else {
+        load_tiles<K2>(tile, sstride, lane, wc);
+    }
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -755,7 +904,12 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
                 chunk_prefetch(x, suh, nxt, lane);
             }
 #endif
-            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            if constexpr (kRunPtr) {
+                load_tiles_lane<K2>(tp, sstride, lane, wn);
+                tp += qstride;
+            } else {
+                load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            }
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -1709,17 +1863,43 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     // decode: warp w takes the 16-row slices w (8 tiles each)
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
-        uint32_t w_cur = 0u;
-        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+#if !defined(MAYA_USE_HIP)
+        constexpr bool kShfl1 = (K2 == 5 || K2 == 6 || K2 == 8);
+        constexpr bool kShfl2 = (K2 == 10 || K2 == 12);
+#else
+        constexpr bool kShfl1 = (K2 == 8);
+        constexpr bool kShfl2 = false;
+#endif
+        uint32_t w0_cur = 0u, w1_cur = 0u;
+        if constexpr (kShfl1) {
+            if (W == 32 || lane < W) w0_cur = ld_trellis_u32(src + lane);
+        } else if constexpr (kShfl2) {
+            w0_cur = ld_trellis_u32(src + lane);
+            if (lane < W - 32) w1_cur = ld_trellis_u32(src + 32 + lane);
+        }
         for (int t = 0; t < 8; ++t) {
             uint32_t f[4];
-            if constexpr (K2 == 8) {
-                const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
-                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
+            if constexpr (kShfl1) {
+                const uint32_t w0_next = (t + 1 < 8 && (W == 32 || lane < W)) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
                 uint32_t s[8];
-                states4(w_prev, w_cur, s);
+                if constexpr (K2 == 8) states4(__shfl_sync(0xffffffffu, w0_cur, (lane + 31) & 31), w0_cur, s);
+#if !defined(MAYA_USE_HIP)
+                else if constexpr (K2 == 6) states3_shfl(w0_cur, lane, s);
+                else states_half5_shfl(w0_cur, lane, s);
+#endif
                 decode_states<cb, false>(s, f);
-                w_cur = w_next;
+                w0_cur = w0_next;
+            } else if constexpr (kShfl2) {
+#if !defined(MAYA_USE_HIP)
+                const uint32_t w0_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
+                const uint32_t w1_next = (t + 1 < 8 && lane < W - 32) ? ld_trellis_u32(src + (t + 1) * W + 32 + lane) : 0u;
+                uint32_t s[8];
+                if constexpr (K2 == 10) states5_shfl(w0_cur, w1_cur, lane, s);
+                else states6_shfl(w0_cur, w1_cur, lane, s);
+                decode_states<cb, false>(s, f);
+                w0_cur = w0_next;
+                w1_cur = w1_next;
+#endif
             } else {
                 frag8<K2, cb>(src + t * W, lane, f);
             }
@@ -1804,18 +1984,44 @@ __global__ void __launch_bounds__(kThreads) inner_rows_kernel(const uint32_t* __
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
         const int r = ks * 16 + 2 * t;
-        uint32_t w_cur = 0u;
-        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+#if !defined(MAYA_USE_HIP)
+        constexpr bool kShfl1 = (K2 == 5 || K2 == 6 || K2 == 8);
+        constexpr bool kShfl2 = (K2 == 10 || K2 == 12);
+#else
+        constexpr bool kShfl1 = (K2 == 8);
+        constexpr bool kShfl2 = false;
+#endif
+        uint32_t w0_cur = 0u, w1_cur = 0u;
+        if constexpr (kShfl1) {
+            if (W == 32 || lane < W) w0_cur = ld_trellis_u32(src + lane);
+        } else if constexpr (kShfl2) {
+            w0_cur = ld_trellis_u32(src + lane);
+            if (lane < W - 32) w1_cur = ld_trellis_u32(src + 32 + lane);
+        }
 #pragma unroll
         for (int tc = 0; tc < 8; ++tc) {
             uint32_t f[4];
-            if constexpr (K2 == 8) {
-                const uint32_t w_next = (tc + 1 < 8) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
-                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
+            if constexpr (kShfl1) {
+                const uint32_t w0_next = (tc + 1 < 8 && (W == 32 || lane < W)) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
                 uint32_t s[8];
-                states4(w_prev, w_cur, s);
+                if constexpr (K2 == 8) states4(__shfl_sync(0xffffffffu, w0_cur, (lane + 31) & 31), w0_cur, s);
+#if !defined(MAYA_USE_HIP)
+                else if constexpr (K2 == 6) states3_shfl(w0_cur, lane, s);
+                else states_half5_shfl(w0_cur, lane, s);
+#endif
                 decode_states<cb, false>(s, f);
-                w_cur = w_next;
+                w0_cur = w0_next;
+            } else if constexpr (kShfl2) {
+#if !defined(MAYA_USE_HIP)
+                const uint32_t w0_next = (tc + 1 < 8) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
+                const uint32_t w1_next = (tc + 1 < 8 && lane < W - 32) ? ld_trellis_u32(src + (tc + 1) * W + 32 + lane) : 0u;
+                uint32_t s[8];
+                if constexpr (K2 == 10) states5_shfl(w0_cur, w1_cur, lane, s);
+                else states6_shfl(w0_cur, w1_cur, lane, s);
+                decode_states<cb, false>(s, f);
+                w0_cur = w0_next;
+                w1_cur = w1_next;
+#endif
             } else {
                 frag8<K2, cb>(src + tc * W, lane, f);
             }
@@ -1977,14 +2183,29 @@ __device__ __forceinline__ void tile_frags(const uint32_t* st, int lane, uint32_
     for (int i = 0; i < 4; ++i) b[i] = f[i];
 }
 
-// K2 == 8 (K = 4, 32 words/tile): decode one pre-fetched trellis word per lane via warp shuffle (zero SMEM stage)
-template <int cb>
-__device__ __forceinline__ void decode_k2_8_word(uint32_t w_me, int lane, uint32_t* b) {
-    const uint32_t w_prev = __shfl_sync(0xffffffffu, w_me, (lane + 31) & 31);
+// 1-register (K2 = 5, 6, 8) and 2-register (K2 = 10, 12) warp-shuffle decode (zero SMEM stage)
+template <int K2, int cb>
+__device__ __forceinline__ void decode_shfl1(uint32_t w_me, int lane, uint32_t* b) {
     uint32_t s[8];
-    states4(w_prev, w_me, s);
+    if constexpr (K2 == 8) states4(__shfl_sync(0xffffffffu, w_me, (lane + 31) & 31), w_me, s);
+    else if constexpr (K2 == 6) states3_shfl(w_me, lane, s);
+    else states_half5_shfl(w_me, lane, s);
     uint32_t f[4];
-    decode_states<cb, false>(s, f);
+    decode_states<cb, false, true>(s, f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) b[i] = f[i];
+}
+template <int K2, int cb>
+__device__ __forceinline__ void decode_shfl2(uint32_t w0_me, uint32_t w1_me, int lane, uint32_t* b) {
+    uint32_t s[8];
+    uint32_t f[4];
+    if constexpr (K2 == 10) {
+        states5_shfl(w0_me, w1_me, lane, s);
+        decode_states<cb, false, true>(s, f);
+    } else {
+        states6_shfl(w0_me, w1_me, lane, s);
+        decode_states<cb, false, false>(s, f);
+    }
 #pragma unroll
     for (int i = 0; i < 4; ++i) b[i] = f[i];
 }
@@ -2139,7 +2360,9 @@ struct GArgs {
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     constexpr int W = 4 * K2;
-    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
+    constexpr bool kShfl1 = (K2 == 5 || K2 == 6 || K2 == 8);
+    constexpr bool kShfl2 = (K2 == 10 || K2 == 12);
+    constexpr int kStageWords = (kShfl1 || kShfl2) ? 1 : 64;
     __shared__ __align__(16) unsigned char sm[BM * 128 * 4];   // A (BM x AP halves), then the F32 tile
     __shared__ uint32_t stage[kWarps][kStageWords];
     __half* A = reinterpret_cast<__half*>(sm);
@@ -2158,9 +2381,14 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     const size_t s_step = (size_t) a.ld[0] * W;
     const uint32_t* tr_lane = tr + (size_t) (g * 8 + warp) * W + lane;
     const int ks_end = a.k / 16;
-    uint32_t w_cur = 0u;
-    if constexpr (K2 == 8) {
-        if (ks_end > 0) w_cur = __ldcs(tr_lane);
+    uint32_t w_cur = 0u, w1_cur = 0u;
+    if constexpr (kShfl1) {
+        if (ks_end > 0 && (W == 32 || lane < W)) w_cur = __ldcs(tr_lane);
+    } else if constexpr (kShfl2) {
+        if (ks_end > 0) {
+            w_cur = __ldcs(tr_lane);
+            if (lane < W - 32) w1_cur = __ldcs(tr_lane + 32);
+        }
     }
     float acc[MT][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
@@ -2171,10 +2399,10 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
             uint32_t b[4];
-            if constexpr (K2 == 8) {
+            if constexpr (kShfl1) {
                 const int ks_next = ks + 1;
-                const uint32_t w_next = (ks_next < ks_end) ? __ldcs(tr_lane + (size_t) ks_next * s_step) : 0u;
-                decode_k2_8_word<cb>(w_cur, lane, b);
+                const uint32_t w_next = (ks_next < ks_end && (W == 32 || lane < W)) ? __ldcs(tr_lane + (size_t) ks_next * s_step) : 0u;
+                decode_shfl1<K2, cb>(w_cur, lane, b);
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t af[4];
@@ -2183,6 +2411,21 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
                     mma16816(acc[mt][1], af, b[2], b[3]);
                 }
                 w_cur = w_next;
+            } else if constexpr (kShfl2) {
+                const int ks_next = ks + 1;
+                const uint32_t* p_next = tr_lane + (size_t) ks_next * s_step;
+                const uint32_t w0_next = (ks_next < ks_end) ? __ldcs(p_next) : 0u;
+                const uint32_t w1_next = (ks_next < ks_end && lane < W - 32) ? __ldcs(p_next + 32) : 0u;
+                decode_shfl2<K2, cb>(w_cur, w1_cur, lane, b);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    uint32_t af[4];
+                    a_frags(A, mt, s, lane, af);
+                    mma16816(acc[mt][0], af, b[0], b[1]);
+                    mma16816(acc[mt][1], af, b[2], b[3]);
+                }
+                w_cur = w0_next;
+                w1_cur = w1_next;
             } else {
                 const uint32_t* src = tr + ((size_t) ks * a.ld[0] + g * 8 + warp) * W;
                 __syncwarp();
@@ -2225,7 +2468,8 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     constexpr int W = 4 * K2;
-    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
+    constexpr bool kShfl1 = (K2 == 5 || K2 == 6 || K2 == 8);
+    constexpr int kStageWords = kShfl1 ? 1 : 64;
     constexpr size_t kASize = (size_t) 2 * BM * AP * sizeof(__half);
     constexpr size_t kTSize = (size_t) BM * 128 * sizeof(float);
     constexpr size_t kSmBytes = kASize > kTSize ? kASize : kTSize;
@@ -2248,8 +2492,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     const uint32_t* tr1_lane = (const uint32_t*) (blob + a.tr[1]) + (size_t) (g * 8 + warp) * W + lane;
     const int ks_end = a.k / 16;
     uint32_t w0_cur = 0u, w1_cur = 0u;
-    if constexpr (K2 == 8) {
-        if (ks_end > 0) {
+    if constexpr (kShfl1) {
+        if (ks_end > 0 && (W == 32 || lane < W)) {
             w0_cur = __ldcs(tr0_lane);
             w1_cur = __ldcs(tr1_lane);
         }
@@ -2262,12 +2506,12 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
-            if constexpr (K2 == 8) {
+            if constexpr (kShfl1) {
                 const int ks_next = ks + 1;
-                const uint32_t w0_next = (ks_next < ks_end) ? __ldcs(tr0_lane + (size_t) ks_next * s_step0) : 0u;
-                const uint32_t w1_next = (ks_next < ks_end) ? __ldcs(tr1_lane + (size_t) ks_next * s_step1) : 0u;
+                const uint32_t w0_next = (ks_next < ks_end && (W == 32 || lane < W)) ? __ldcs(tr0_lane + (size_t) ks_next * s_step0) : 0u;
+                const uint32_t w1_next = (ks_next < ks_end && (W == 32 || lane < W)) ? __ldcs(tr1_lane + (size_t) ks_next * s_step1) : 0u;
                 uint32_t b0[4];
-                decode_k2_8_word<cb>(w0_cur, lane, b0);
+                decode_shfl1<K2, cb>(w0_cur, lane, b0);
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t af[4];
@@ -2276,7 +2520,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
                     mma16816(acc[0][mt][1], af, b0[2], b0[3]);
                 }
                 uint32_t b1[4];
-                decode_k2_8_word<cb>(w1_cur, lane, b1);
+                decode_shfl1<K2, cb>(w1_cur, lane, b1);
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     uint32_t af[4];
