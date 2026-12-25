@@ -33,7 +33,7 @@ MIT licensed. Copyright © 2026 **Gopi ([@gopinath87607](https://github.com/gopi
 | **DeepSeek-V4.1-Flash-1017 UD-IQ3_XXS** | `DS4_SPLIT=5,5,6,24`, `DS4_TAIL_PREFILL=1`, `DS4_COPY_NUMA=1`, `--mmap-experts off` | — | — | — | 248K prompt **832.8 tok/s** | — | **17.8 tok/s** (474K–888K ctx: 14.2–15.0 tok/s) |
 | **Mistral 5 NemoChonk-Nano-95B (`strata-nemochonk`)** | `4 GPUs` het-DP `10,9,10,11`, `1M` ctx, `--kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --promote 4 --eprof 1 --spec auto --lookup-max-t 12 --vision 1`, NUMA `22.31+22.31 GiB / 13+13t` | **49.86 tok/s** Base (`pp256`, **`+49.0%`** vs `33.47`) / **55.13 tok/s** Spec (`code`) | **49.17 tok/s** (`temp=1.0`, **`59.29`** peak) | `10K+3K`: **1,403.0 / 42.05 tok/s** · `439/476` KV reuse | `4K`: **869.3** · `64K`: **2,999.8** · `300K`: **3,342.5 tok/s** (**43.76 tok/s** @ `10K` dec) | `420x280`: **278.4 / 31.38 tok/s** (`0B` perm VRAM) | **46.9–55.13 tok/s** (`92.0%` warm `.nc_eprof` hit, `0.0%` idle CPU, `VmSwap: 0 kB`) |
 | **Mistral 5 NemoChonk-Flash-422B (`TTGAI`, `strata-nemochonk`)** | `4 GPUs` order `2,1,0,3`, split `11,10,14,17`, `1M` ctx, `--chunk 4096 --promote 0 --kv-fp8 1 --dense-fp8 1 --head-fp8 -1 --borrow 1 --mtp 0 --spec auto --lookup-max-t 16 --spec-max 15`, `mix MIX_T=4096`, `PIPE_CHUNK=4096`, `NUMA_INTERLEAVE=2`, `PIN_HOST=0`, `MOE_TASK_CAP=8192`; fused wide read2/write+read, global wavefront prefill subpools, suffix token-EMA windowing | **14.69 tok/s** warm512 (`14.53` cold512; `13.71` fresh1K; copy/repeat `~22 t/s`) | **+50–54%** cached decode overlap in mix2/mix3; fresh mix decode +3–7%; suffix `spec=59–80%` | `92.1` cold512 / `117.7` fresh1K / `147.9` mix2 fresh / `188.9` mix3 fresh tok/s; 10K `318.7 tok/s` (baseline `319.2`) | `mix2 19.47 s` (baseline `29.54`), `mix3 22.82 s` (baseline `36.10`); 6-slot `27.52 tok/s` agg | `--vision 1` lazy | **`1,450/18,432` VRAM exp (7.9%)**, 173.26 GiB RSS, 0.12% idle CPU, `VmSwap: 0 kB`; load ~318 s |
-| **Hy4.1-Flash-Abliterated `Mix-256G` (`maya-hy4`)** | `4 GPUs` `0,1,2,3`, split `13,22,30` (`main=3`, `--reserve-gb 0.60`), `1M` ctx (`--kv q8 --chunk 4096`, `HY4_ATTN_SUB=512`), **100% lossless (`HY4_Q4X=0`)**, **direct anon 2 MiB THP RAM-pin** (`--mmap-experts off --ram-engram`, `208.85 GiB VmLck`, `Cached 6.3 GiB`, `0 B` swap, `100%` NUMA local, `0.01 ms` full Engram), **zero-copy 4-GPU parallel prefill (`HY4_PREFILL_SPLIT=1`)**, **peer-GPU decode (`HY4_DECODE_PEERS=1`)**, multi-GPU **DFly2.1** (`--dfly2 --draft 7 --draft-floor 0.55 --lookup on`), `HY4_ARENA_BORROW=1` (`+963` slots = `2,349–2,376` decode slots) | **18.2 tok/s** HTTP (`64.1%` hit; **26.4–27.8** code-edit) | **18.0 tok/s** HTTP reasoning (`62.5%` hit; Math **19.6–23.3**) | `pp 512/2048`: **234.3 / 418.3 tok/s** (`3.84×` vs CPU-only) | `pp 4096/8192`: **495.1 / 479.8 tok/s** (**4.66×** vs baseline; `7.7K` HTTP `84s -> 23.3s`) | `384×384` PNG: **13.0–15.2 tok/s** (`0 B` perm VRAM) | **18.80–20.89 tok/s** 4-prompt mean (**26.4–27.8** edit/copy; **0 NVMe reads** & **`VmSwap 0 kB`**) |
+| **Hy4.1-Flash-Abliterated `Mix-256G` (`maya-hy4`)** | `4 GPUs` `0,1,2,3`, split `13,22,30` (`main=3`, `HY4_RESERVE_GB=0.35,0.25,0.22,0.22`), `1M` ctx (`--kv q8 --chunk 4096`, `HY4_ATTN_SUB=512`), **100% lossless (`HY4_Q4X=0`)**, **direct anon 2 MiB THP RAM-pin** (`--mmap-experts off --ram-engram`, `HY4_RAM_CUDA_REG=0` -> `208.85 GiB VmLck`, `Cached 8.5 GiB`, `0 B` swap, `100%` NUMA local, `0.01 ms` full Engram, `357s` load), **pipelined 4-GPU parallel prefill (`HY4_PREFILL_SPLIT=1`)**, **optimal-stopping multi-GPU DFly2.1 (`HY4_DRAFT_OPT=1`)**, `HY4_ARENA_BORROW=1` + `HY4_AB_LIVE=2` (`+982` slots = `2,534–2,547` VRAM slots), fast O(V) penalized sampling (`T=0.7, top_p=0.95, min_p=0.05, pp=1.0`, `thinking_budget=4096`) | **18.6 tok/s** HTTP coding (`52.1%` hit; **25.7–27.4** code-edit) | **18.8 tok/s** live 5.5K sampled reasoning (`50.7%` hit; `69%`/`87%` DFly2.1 accept; Math **18.1–18.6**) | `pp 512/2048`: **160.1 / 323.3 tok/s** (zero-copy `225.2 / 407.9`) | `pp 4096/8192`: **427.4 / 414.0 tok/s** (**4.02×**; zero-copy **495.1 / 479.8**; `7.7K` HTTP `84s -> 26.4s`) | `384×384` PNG: **13.6 tok/s** (`0 B` perm VRAM) | **18.99 tok/s** 4-prompt mean (**18.8** live sampled reasoning, **25.7–27.4** edit; **0 NVMe reads** & **`VmSwap 0 kB`**) |
 | **Meta Muse-Glimmer 1.5 30B `UD-Q6_K_XL` (`strata-glimmer` / `llama.cpp`)** | `4 GPUs` DP split `0,18,29,41,52` (`--gpus 4 --cpu-ffn 0`), `fp16` KV up to `128K` (`28.88 GiB` VRAM; `0.5M` `q4_1` fits in `29.28 GiB`) + DFlash-2 (`dflash-Q4_K_M`); vs `llama.cpp` `-sm layer -ngl 999` (`0.5M`–`832K` **100% GPU**) & `-sm tensor` | `glimmer` **43.59** / `llama -sm layer` **46.16 tok/s** (`q4_0` @ `524K`; `f16` **45.92** @ `131K`) | `3.8K`: **439.8 / 38.62 tok/s** (`llama -sm tensor`: **834.4 / 49.57**; `-sm layer`: **745.2 / 45.11**) | `31.8K`: **463.9 / 36.50** (`llama -sm tensor`: **882.5 / 49.67**) · `63.8K`: **434.7 / 46.61** (`llama`: **828.1 / 52.33**) | `127.8K`: **384.6 / 26.64 tok/s** (`llama -sm tensor`: **732.6 / 59.86**) · `llama -sm layer`: `524K f16` **161.1 tok/s** | `--mmproj` supported (host/GPU lazy) | **26.64–56.47 tok/s** (`glimmer`) · **45.55–46.16 tok/s** (`llama -sm layer` `524K–832K` 100% GPU; `f16` `589K`: **33.14**) |
 
 > [!TIP]
@@ -119,8 +119,8 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Fat-batch EXL3 cuBLAS prefill | `DS4_X3_FAT_ROWS=64` | local opt | Routes EXL3 experts with `>= N` rows through zero-extra-VRAM `reconstruct_inner_rows` + `cublasGemmEx`, skipping them cleanly via `exl3::SetArgs::skip_ge` |
 | Per-GPU prompt slab & ring sizing | `DS4_RING_MB`, `DS4_ATTN_SLAB_MB`, `DS4_W16_MB` | local opt | Accepts comma-separated per-GPU values (e.g. `512,512,384,512`) so fast cards get deeper PCIe/compute workspaces without crowding 8 GB cards |
 | Decoder tail / prefill lending / RAM residency | `DS4_TAIL_PREFILL=1`, `DS4_ENGRAM_RAM=1`, `DS4_REQUIRE_ALL_RAM=1`, `--reserve-pct`, `--prefill-chunk-max`, `--ram-resident` | upstream + prior syncs | Full 1M prompt lending, two-pass encoder/decoder prefill, Engram caching, Monitor dashboard, OpenAI/Anthropic/Responses API |
-| Hy4.1-Flash direct anon RAM-pin & full RAM Engram | `--mmap-experts off --ram-engram`, `HY4_PIN_REQUIRE=1`, `HY4_DROP_DENSE_CACHE=1` | local opt | Loads all 20,992 experts (`176 GB`, `100%` NUMA local, `cudaHostRegister` zero-copy DMA) + 100% full Engram (`47.52 GB`, `0.01 ms/window`) directly into 2 MiB THP `mlock`'d anon RAM (`VmLck 208.85 GiB`, `Cached 6.3 GiB`, `VmSwap 0 kB`, `0` NVMe reads) |
-| Hy4.1-Flash zero-copy 4-GPU prefill & peer-GPU decode | `HY4_PREFILL_SPLIT=1`, `HY4_PREFILL_PEERS=1`, `HY4_ATTN_SUB=512`, `HY4_FAT_ROWS=32`, `HY4_DECODE_PEERS=1`, `HY4_ARENA_BORROW=1` | local opt | Hybrid CPU + 4-GPU NUMA-local zero-copy parallel prefill (`495.1 tok/s` @ `4K`, `4.66×`), zero-copy peer-GPU decode offload (`55–66%` GPU+peer hit), and `+963`-slot (`8.04 GB`) zero-copy prompt-arena borrow |
+| Hy4.1-Flash direct anon RAM-pin & full RAM Engram | `--mmap-experts off --ram-engram`, `HY4_RAM_CUDA_REG=0`, `HY4_RESERVE_GB=0.35,0.25,0.22,0.22`, `HY4_PIN_REQUIRE=1` | local opt | Loads all 20,992 experts (`176 GB`, `100%` NUMA local) + 100% full Engram (`47.52 GB`, `0.01 ms/window`) into 2 MiB THP `mlock`'d anon RAM (`VmLck 208.85 GiB`, `Cached 8.5 GiB`, `VmSwap 0 kB`, `0` NVMe reads); `HY4_RAM_CUDA_REG=0` reclaims `1.41 GiB` GPU page tables (`+185` VRAM slots, `-115 s` load) |
+| Hy4.1-Flash pipelined 4-GPU prefill & optimal DFly2.1 decode | `HY4_PREFILL_SPLIT=1`, `HY4_ATTN_SUB=512`, `HY4_ARENA_BORROW=1`, `HY4_AB_LIVE=2`, `HY4_DRAFT_OPT=1`, `HY4_DECODE_PEERS=0` | local opt | Pipelined CPU + 4-GPU parallel prefill (`427.4 tok/s` @ `4K` staged / `495.1` zero-copy), full-cache live adaptive borrow (`2,534–2,547` slots, `50–61.8%` true VRAM hit), optimal-stopping DFly2.1 (`18.8 tok/s` live sampled reasoning, `18.99` 4-prompt greedy mean, `27.4` code-edit), fast O(V) penalized sampling & `thinking_budget=4096` |
 
 ### Key `DS4_EXL3_STREAM` & Prefill Tuning Knobs
 
@@ -152,7 +152,7 @@ Every optimization below is **opt-in behind its own env var / flag** and preserv
 | Path | Contents |
 | --- | --- |
 | `src/ds4/` | DeepSeek-V4.1-Flash engine (`ds4_model.cu`, `ds4_exl3_stream.cuh`, GGUF/IQ/EXL3/Engram/vision/TP/lend) |
-| `src/hy4/` | Native **Hy4.1-Flash** (`maya-hy4`) heterogeneous CUDA + AVX-2 engine (1M `q8` DSA KV, `Mix-256G` Q8_0/BF16, direct anon 2 MiB THP RAM-pin `--mmap-experts off --ram-engram`, zero-copy 4-GPU parallel prefill `HY4_PREFILL_SPLIT=1`, peer-GPU decode `HY4_DECODE_PEERS=1`, `cuBLAS` BF16 decode, multi-GPU **DFly2.1** drafter, prompt+live adaptive `HY4_ARENA_BORROW`, 4.19M-px vision) |
+| `src/hy4/` | Native **Hy4.1-Flash** (`maya-hy4`) heterogeneous CUDA + AVX-2 engine (1M `q8` DSA KV, `Mix-256G` Q8_0/BF16 single-pass `NT=2..8` AVX2 lane, direct anon 2 MiB THP RAM-pin `--mmap-experts off --ram-engram`, per-GPU `HY4_RESERVE_GB`, pipelined 4-GPU parallel prefill `HY4_PREFILL_SPLIT=1`, shape-aware `cuBLAS`/GEMV BF16 decode, optimal-stopping multi-GPU **DFly2.1** `HY4_DRAFT_OPT=1`, fast O(V) penalized sampling, full-cache live adaptive `HY4_ARENA_BORROW` + `HY4_AB_LIVE=2`, 4.19M-px vision) |
 | `src/nemochonk/` | Native **Mistral 5 NemoChonk-Nano-95B / Flash-422B** CUDA + AVX-2 engine (`strata-nemochonk`), scaled FP8 KV & `1M` DSA, DP GPU balancer, Strata Web UI server |
 | `src/glimmer/` | Native **Meta Muse-Glimmer 1.5 30B** (`strata-glimmer`) cleanroom CUDA / AVX-2 engine ported from Strata (`v0.2.40`) and extended to `--gpus 1..8` DP fill-ratio layer splitting, DFlash-2 drafting, and bit-plane LM head |
 | `src/kernels/` | CUDA kernels (`exl3.cu`, `glm_fast.cu`, …) and CPU lane (`exl3_cpu.cpp`, AVX-512/AVX-2/ggml-cpu dots) |
@@ -402,25 +402,29 @@ cd /path/to/fast-multi-gpu-cpu-maya && exec /usr/bin/numactl --interleave=0,1 \
   --port 8080 --open
 ```
 
-### Run Hy4.1-Flash-Abliterated `Mix-256G` (`maya-hy4`, `1M` Context, Direct RAM-Pin, Zero-Copy 4-GPU Prefill & DFly2.1)
+### Run Hy4.1-Flash-Abliterated `Mix-256G` (`maya-hy4`, `1M` Context, Direct RAM-Pin, 4-GPU Parallel Prefill & Optimal DFly2.1)
 
 Native `1M`-context, **100% lossless (`HY4_Q4X=0`)** multi-GPU + dual-socket CPU inference for
 [`orcarouter/Hy4.1-flash-abliterated-GGUF`](https://huggingface.co/orcarouter/Hy4.1-flash-abliterated-GGUF)
 (`Mix-256G`, 221.86 GiB, Q8_0 + BF16 experts, Engram Q5_1, 4.19M-px vision via `mmproj-Hy4.1-Flash.gguf`, 0 B permanent
 vision VRAM): **direct anonymous 2 MiB THP RAM pinning** (`--mmap-experts off --ram-engram`, `208.85 GiB VmLck`,
-`Cached 6.3 GiB`, **`VmSwap 0 kB`**, `100%` NUMA local via 32-expert contiguous blocks, `100%` full 47.52 GB Engram in
-RAM at **`0.010–0.020 ms/window`** with **0 NVMe reads** during inference, and `41/41` layers `cudaHostRegister`'d for
-`37.4 GB/s` zero-copy PCIe DMA), **zero-copy NUMA-local 4-GPU + CPU parallel prefill (`HY4_PREFILL_SPLIT=1`, `--chunk 4096`,
-`HY4_ATTN_SUB=512`, `HY4_FAT_ROWS=32`)** lifting prefill **4.66×** (`pp 512/2048/4096/8192`: **`234.3 / 418.3 / 495.1 / 479.8 tok/s`**),
-**zero-copy peer-GPU decode offload (`HY4_DECODE_PEERS=1`)** lifting combined GPU+peer hit to `55–66%`, AVX-2+FMA+F16C
-CPU lane (`107–118 GB/s`), `cuBLAS` BF16 Tensor Core decode (`275–416 GB/s`), multi-GPU **DragonFly 2.1 (`DFly2.1`)**
-(`8.92 ms/round`, `4.24×` faster), and **`HY4_ARENA_BORROW=1`** (`+963` slots / `8.04 GB` zero-copy borrowed from idle
-`4K` prompt buffers -> `2,349–2,376` decode VRAM slots with `521–622 MiB` free VRAM headroom per GPU). Verified end-to-end
-over live HTTP `serve/server.py` (`tools/hy4/start-hy4-1m-rampin.sh`): coding (**18.2 tok/s**, `64.1%` hit), high-effort
-reasoning (**18.0 tok/s**, `62.5%` hit), code-edit (**26.4 tok/s**), `7,707`-token prompt (**23.3 s** total vs `84 s`
-before, **`3.6×` faster**), real `384×384` PNG multimodal vision (**13.0 tok/s**, `0 B` permanent VRAM), and sustained
-512-tok decode (**17.1 tok/s**), all with **`0.0 GiB` page-cache drift** and **`0 B` new swap**. Full architecture, tuning
-tables, and hardware bandwidth analysis in [docs/HY4.md](docs/HY4.md).
+`Cached 8.5 GiB`, **`VmSwap 0 kB`**, `100%` NUMA local via 32-expert contiguous blocks, `100%` full 47.52 GB Engram in
+RAM at **`0.010–0.020 ms/window`** with **0 NVMe reads** during inference, `HY4_RAM_CUDA_REG=0` reclaiming `1.41 GiB` of
+GPU page tables for `+185` VRAM slots and `-115 s` faster `357.3 s` load), **pipelined NUMA-local 4-GPU + CPU parallel
+prefill (`HY4_PREFILL_SPLIT=1`, `--chunk 4096`, `HY4_ATTN_SUB=512`, `HY4_FAT_ROWS=32`)** lifting prefill **4.02×** staged
+(`pp 4096/8192`: **`427.4 / 414.0 tok/s`**; **`495.1 / 479.8 tok/s`** with `HY4_RAM_CUDA_REG=1`), single-pass `NT=2..8`
+AVX-2+FMA+F16C CPU lane (`109–118 GB/s`), shape-aware `gemv8_bf16` + `cuBLAS` BF16 decode (`305–421 GB/s`), **optimal-stopping
+multi-GPU DragonFly 2.1 (`HY4_DRAFT_OPT=1`, `HY4_DRAFT_ALPHA=0.30`)** (`8.92 ms/round`), **fast O(V) penalized sampling**
+(`temperature=0.7, top_p=0.95, min_p=0.05, presence_penalty=1.0`) + **`thinking_budget=4096`** (preventing abliterated
+10K-token reasoning spirals while cleanly closing `</think:opensource>`), and **`HY4_ARENA_BORROW=1` + `HY4_AB_LIVE=2`**
+(`+982` slots / `8.21 GB` -> **`2,534–2,547` VRAM slots**, `50–61.8%` true local VRAM hit, `258 / 175 / 159 / 175 MiB` free
+VRAM headroom per GPU). Verified end-to-end over live HTTP `serve/server.py` (`tools/hy4/start-hy4-1m-rampin.sh`): coding
+(**18.6 tok/s**, `52.1%` hit), high-effort math reasoning (**18.1 tok/s**, `53.6%` hit), live 5.5K-token Uniswap v3 C#
+reasoning under default sampling & thinking budget (**18.8 tok/s**, `69.1%`/`87.3%` DFly2.1 accept, clean answer), code-edit
+(**25.7 tok/s**; `27.35` CLI), `7,707`-token prompt (**26.4 s** total vs `84 s` before, **`3.2×` faster**), real `384×384`
+PNG multimodal vision (**13.6 tok/s**, `0 B` permanent VRAM), and sustained 512-tok decode (**17.6 tok/s**), all with
+**`0.0 GiB` page-cache drift** and **`0.00 MiB` swap delta**. Full architecture, tuning tables, and hardware bandwidth
+analysis in [docs/HY4.md](docs/HY4.md).
 Benchmarks & optimization by **Gopi ([@gopinath87607](https://github.com/gopinath87607))** — [`fast-multi-gpu-cpu-maya`](https://github.com/gopinath87607/fast-multi-gpu-cpu-maya).
 
 ```bash

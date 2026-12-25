@@ -2,8 +2,8 @@
 # Stop any running Strata/Maya server & engines, flush stale swap to 0 (when root/sudo available),
 # drop model file page cache, and launch the direct anonymous RAM-pinned 1M Hy4.1-Flash Mix-256G server:
 #   - ~208.8 GiB VmLck direct anon 2 MiB THP RAM (all 20,992 experts + 100% full 47.52 GB Engram + token_embd)
-#   - Zero-copy 4-GPU parallel prefill (~500 tok/s) + zero-copy peer-GPU decode offload
-#   - Zero NVMe reads during inference, buff/cache ~5-6 GiB, VmSwap = 0 kB.
+#   - Pipelined 4-GPU parallel prefill (~427 tok/s) + HY4_AB_LIVE=2 + optimal DFly2.1 decode (~18-27 tok/s lossless)
+#   - Zero NVMe reads during inference, buff/cache ~6-8 GiB, VmSwap = 0 kB, ~2,540 VRAM expert slots.
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 #

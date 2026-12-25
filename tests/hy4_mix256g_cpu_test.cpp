@@ -123,6 +123,69 @@ void test_bf16_rows(std::mt19937& rng) {
     }
 }
 
+void test_q8_0_rows(std::mt19937& rng) {
+    if (!hy4::q8_0_cpu_available()) return;
+    const int K = 1536, N = 256;
+    const size_t rb = (size_t) (K / 32) * 34;
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint8_t> wg((size_t) N * rb), wu((size_t) N * rb);
+    std::vector<double> dg((size_t) N * K), du((size_t) N * K);
+    std::vector<float> tmp((size_t) K);
+    for (int r = 0; r < N; ++r) {
+        for (float& v : tmp) v = nd(rng);
+        quant_q8_0(tmp.data(), K, wg.data() + (size_t) r * rb);
+        dequant_q8_0(wg.data() + (size_t) r * rb, K, dg.data() + (size_t) r * K);
+        for (float& v : tmp) v = nd(rng);
+        quant_q8_0(tmp.data(), K, wu.data() + (size_t) r * rb);
+        dequant_q8_0(wu.data() + (size_t) r * rb, K, du.data() + (size_t) r * K);
+    }
+    for (int nt : {1, 2, 3, 4, 5, 6, 7, 8, 11, 13}) {
+        std::vector<uint8_t> aq((size_t) nt * rb);
+        std::vector<double> ad((size_t) nt * K);
+        std::vector<const void*> ap((size_t) nt);
+        for (int t = 0; t < nt; ++t) {
+            for (float& v : tmp) v = nd(rng);
+            quant_q8_0(tmp.data(), K, aq.data() + (size_t) t * rb);
+            dequant_q8_0(aq.data() + (size_t) t * rb, K, ad.data() + (size_t) t * K);
+            ap[(size_t) t] = aq.data() + (size_t) t * rb;
+        }
+        std::vector<float> out((size_t) nt * N, -999.0f), ff((size_t) nt * N, -999.0f);
+        std::vector<float*> op((size_t) nt), fp((size_t) nt);
+        for (int t = 0; t < nt; ++t) {
+            op[(size_t) t] = out.data() + (size_t) t * N;
+            fp[(size_t) t] = ff.data() + (size_t) t * N;
+        }
+        // Odd row range [31, 224) tests both 2-row main loop and odd-row tail.
+        hy4::q8_0_cpu_rows(wg.data(), rb, K, ap.data(), nt, op.data(), 31, 224);
+        hy4::q8_0_cpu_gate_up(wg.data(), wu.data(), rb, K, ap.data(), nt, fp.data(), 31, 224, 10.0f);
+        std::vector<float> sub, fsub;
+        std::vector<double> ref, fref;
+        for (int t = 0; t < nt; ++t) {
+            for (int r = 0; r < N; ++r) {
+                if (r < 31 || r >= 224) {
+                    CHECK(out[(size_t) t * N + r] == -999.0f);
+                    CHECK(ff[(size_t) t * N + r] == -999.0f);
+                    continue;
+                }
+                double sg = 0.0, su = 0.0;
+                for (int j = 0; j < K; ++j) {
+                    sg += dg[(size_t) r * K + j] * ad[(size_t) t * K + j];
+                    su += du[(size_t) r * K + j] * ad[(size_t) t * K + j];
+                }
+                sub.push_back(out[(size_t) t * N + r]);
+                ref.push_back(sg);
+                const double gc = std::min(sg, 10.0), uc = std::max(-10.0, std::min(10.0, su));
+                fsub.push_back(ff[(size_t) t * N + r]);
+                fref.push_back((gc / (1.0 + std::exp(-gc))) * uc);
+            }
+        }
+        const double er = rel_err(sub, ref), ef = rel_err(fsub, fref);
+        std::printf("  q8_0_cpu_rows/gu nt=%2d: rows=%.2e  gu=%.2e\n", nt, er, ef);
+        CHECK(er < 1e-6);
+        CHECK(ef < 1e-5);
+    }
+}
+
 void test_mixed_lane(hy4::Lane& lane, int tg, int tu, int td, int T, std::mt19937& rng) {
     const int E = 1536, F = 1536, n_exp = 6;
     const float limit = 10.0f;
@@ -234,6 +297,7 @@ void test_mixed_lane(hy4::Lane& lane, int tg, int tu, int td, int T, std::mt1993
 int main() {
     std::mt19937 rng(12345);
     test_bf16_rows(rng);
+    test_q8_0_rows(rng);
     hy4::Lane lane(4);
     for (int T : {1, 5}) {
         test_mixed_lane(lane, 8, 30, 8, T, rng);    // Mix-256G 12 layers: Q8_0 gate, BF16 up, Q8_0 down

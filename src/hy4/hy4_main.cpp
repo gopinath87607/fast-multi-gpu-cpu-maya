@@ -93,6 +93,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -590,13 +591,82 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
 }
 
 // A row's next-token distribution, as mm3::sample::dist gives it, without a copy of the whole row where it is not
-// needed: greedy without penalties is the row's argmax (ties: the lower id); sampling without penalties takes the
-// tokens within 40 nats of the top (temperature-scaled) - the rest hold under 1e-12 of the mass - to mm3's candidate
-// form.  Penalties: the whole row, as before.
+// needed: greedy without penalties is the row's argmax (ties: the lower id); sampling (with or without penalties)
+// takes the tokens within 40 nats of the top (temperature-scaled) - the rest hold under 1e-12 of the mass - to mm3's
+// candidate form, avoiding O(V) hash-map builds and full-vocabulary sorts when penalties are active.
 // (top: the row's largest value's index when the engine has it - Model::row_top - else -1, the walk)
 std::vector<std::pair<int, double>> row_dist(const float* row, int V, const mm3::sample::Req& r,
                                              const std::vector<int>& hist, int top = -1) {
-    if (mm3::sample::penalised(r)) return mm3::sample::dist(row, V, r, hist);
+    if (mm3::sample::penalised(r)) {
+        const size_t n = r.pen_n < 0 ? hist.size() : std::min(hist.size(), (size_t) r.pen_n);
+        if (n > 0) {
+            thread_local std::vector<int> pen_cnt;
+            if ((int) pen_cnt.size() < V) pen_cnt.assign((size_t) V, 0);
+            std::vector<int> touched;
+            touched.reserve(std::min<size_t>(n, 256));
+            for (size_t i = hist.size() - n; i < hist.size(); ++i) {
+                const int t = hist[i];
+                if ((unsigned) t < (unsigned) V) {
+                    if (pen_cnt[(size_t) t] == 0) touched.push_back(t);
+                    ++pen_cnt[(size_t) t];
+                }
+            }
+            auto apply_pen = [&](float x, int k) -> float {
+                if (r.pen_repeat > 0.0f && r.pen_repeat != 1.0f) x = x > 0 ? x / r.pen_repeat : x * r.pen_repeat;
+                return x - (r.pen_freq * (float) k + r.pen_present);
+            };
+            const bool mono_down =
+                (r.pen_repeat <= 0.0f || r.pen_repeat >= 1.0f) && r.pen_freq >= 0.0f && r.pen_present >= 0.0f;
+            int b = -1;
+            float max_v = -std::numeric_limits<float>::infinity();
+            if (mono_down && top >= 0 && top < V && pen_cnt[(size_t) top] == 0) {
+                b = top;
+                max_v = row[top];
+            } else {
+                for (int i = 0; i < V; ++i) {
+                    float x = row[i];
+                    if (mono_down && x < max_v) continue;
+                    const int k = pen_cnt[(size_t) i];
+                    if (k > 0) x = apply_pen(x, k);
+                    if (x > max_v || (x == max_v && (b < 0 || i < b))) {
+                        max_v = x;
+                        b = i;
+                    }
+                }
+            }
+            if (!(r.temperature > 0.0f)) {
+                for (int t : touched) pen_cnt[(size_t) t] = 0;
+                return {{b, 1.0}};
+            }
+            const float cut = max_v - 40.0f * r.temperature;
+            std::vector<std::pair<int, float>> c;
+            c.reserve(256);
+            if (mono_down) {
+                for (int i = 0; i < V; ++i) {
+                    float x = row[i];
+                    if (x < cut) continue;
+                    const int k = pen_cnt[(size_t) i];
+                    if (k > 0) {
+                        x = apply_pen(x, k);
+                        if (x < cut) continue;
+                    }
+                    c.push_back({i, x});
+                }
+            } else {
+                for (int i = 0; i < V; ++i) {
+                    float x = row[i];
+                    const int k = pen_cnt[(size_t) i];
+                    if (k > 0) x = apply_pen(x, k);
+                    if (x >= cut) c.push_back({i, x});
+                }
+            }
+            if (c.empty()) c.push_back({b, max_v});
+            for (int t : touched) pen_cnt[(size_t) t] = 0;
+            mm3::sample::Req rn = r;
+            rn.pen_n = 0;
+            return mm3::sample::dist_c(std::move(c), {}, {}, rn, hist);
+        }
+    }
     int b = top;
     if (b < 0) {
         b = 0;
@@ -1480,6 +1550,44 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             return produced < r.max_new && (int64_t) state.size() + 2 < m.max_ctx();
         };
+        // Optimal-stopping DFly2 draft length selector for CPU-lane MoE models (HY4_DRAFT_OPT=1, default ON when
+        // DFly2 runs with partial VRAM experts): maximizes E[tokens(k)] / (1 + alpha * k^0.88) using cumulative
+        // survival probability S_j = prod_{m<=j} (cal * confs[m]), where `cal` tracks online EMA calibration of
+        // DFly2's greedy confidence head under the request's actual sampling temperature/penalties. 100% lossless
+        // (only selects verify window length k; never alters target logits or rejection probabilities).
+        static const int draft_opt_env = [] {
+            const char* e = std::getenv("HY4_DRAFT_OPT");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        static const double draft_alpha = [] {
+            const char* e = std::getenv("HY4_DRAFT_ALPHA");
+            if (e && *e) {
+                const double v = std::atof(e);
+                if (v >= 0.0 && v <= 2.0) return v;
+            }
+            return 0.30;
+        }();
+        const bool draft_opt = draft_opt_env != 0 && m.has_dfly2() &&
+                               m.stats().experts_all > 0 && m.stats().experts_vram < m.stats().experts_all;
+        double cal_ema = r.temperature > 0.0f ? 0.85 : 0.95;
+        double cal_w = 4.0;
+        auto pick_opt_k = [&](const std::vector<float>& cs) -> int {
+            double best_score = 1.0;   // k = 0: E[tok] = 1.0, cost = 1.0
+            int best_k = 0;
+            double surv = 1.0, etok = 1.0;
+            for (int j = 0; j < (int) cs.size(); ++j) {
+                const double pj = std::min(0.995, std::max(0.0, cal_ema * (double) cs[(size_t) j]));
+                surv *= pj;
+                etok += surv;
+                const double cost = 1.0 + draft_alpha * std::pow((double) (j + 1), 0.88);
+                const double sc = etok / cost;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_k = j + 1;
+                }
+            }
+            return best_k;
+        };
         for (;;) {
             if (in.stop.load()) {
                 finish = "cancel";
@@ -1498,12 +1606,17 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             drafts.clear();
             bool lk_round = nl > 0 && lk.take(nl, false, spec, drafts, k);
             if (!lk_round && spec && room > 0) {
-                if (!m.draft(tok, pos, (int) std::min<long long>(room, n_draft + extra.now()), floor,
+                const float df_floor = draft_opt ? std::min(floor, 0.25f) : floor;
+                if (!m.draft(tok, pos, (int) std::min<long long>(room, n_draft + extra.now()), df_floor,
                              drafts, confs, err, n_draft, sure)) {
                     fail = err;
                     break;
                 }
-                while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
+                if (draft_opt) {
+                    k = pick_opt_k(confs);
+                } else {
+                    while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
+                }
                 lk_round = lk.take(nl, true, true, drafts, k);
             }
             if (k == 0) {
@@ -1585,8 +1698,23 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 more = emit(x);
                 state.push_back(x);
             }
-            if (lk_round) lk.seen(k, (int) (d_acc - acc0));
-            else extra.seen(k, (int) (d_acc - acc0), n_draft);
+            const int kept_now = (int) (d_acc - acc0);
+            if (lk_round) lk.seen(k, kept_now);
+            else {
+                extra.seen(k, kept_now, n_draft);
+                if (draft_opt && k > 0) {
+                    // Online EMA calibration of DFly2 confidence vs realized acceptance on observed slots 0..min(kept_now, k-1).
+                    const int obs = std::min(k, kept_now + 1);
+                    double pred = 0.0;
+                    for (int j = 0; j < obs && j < (int) confs.size(); ++j) pred += (double) confs[(size_t) j];
+                    if (pred > 0.15) {
+                        const double ratio = std::min(1.15, std::max(0.35, (double) kept_now / pred));
+                        cal_w = std::min(32.0, cal_w + pred);
+                        cal_ema += (pred / cal_w) * (ratio - cal_ema);
+                        cal_ema = std::min(1.05, std::max(0.45, cal_ema));
+                    }
+                }
+            }
             if (lk_log)
                 std::fprintf(stderr, "LK %s pos %lld nl %d match %d hot %d k %d kept %d\n", lk_round ? "copy" : "mtp",
                              (long long) pos, nl, nl > 0 ? lk.match() : 0, lk.hot, k, (int) (d_acc - acc0));
@@ -2258,7 +2386,24 @@ int main(int argc, char** argv) {
             const std::string v = next();
             o.layer_split = v == "auto" ? std::vector<int>{} : parse_list(v);
         }
-        else if (a == "--reserve-gb") o.reserve_gb = std::atof(next().c_str()), o.reserve_given = true;
+        else if (a == "--reserve-gb") {
+            const std::string v = next();
+            o.reserve_gb_per_gpu.clear();
+            const char* p = v.c_str();
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+                if (!*p) break;
+                char* end = nullptr;
+                const double dv = std::strtod(p, &end);
+                if (end == p) break;
+                o.reserve_gb_per_gpu.push_back(std::max(0.0, dv));
+                p = end;
+            }
+            if (!o.reserve_gb_per_gpu.empty()) o.reserve_gb = o.reserve_gb_per_gpu[0];
+            else o.reserve_gb = std::atof(v.c_str());
+            if (o.reserve_gb_per_gpu.size() <= 1) o.reserve_gb_per_gpu.clear();
+            o.reserve_given = true;
+        }
         else if (a == "--room-report") o.room_report = true;
         else if (a == "--chunk") {   // (auto, the default: the engine's plan picks it)
             const std::string v = next();

@@ -27,6 +27,7 @@ struct Options {
     int ring_slack = 16384;       // positions a sliding-window ring keeps beyond its window (how far a rewind may go
                                   // without starting over)
     double reserve_gb = 0.75;     // VRAM each GPU keeps free beyond the plan
+    std::vector<double> reserve_gb_per_gpu; // optional per-GPU reserve overrides (comma-separated --reserve-gb or HY4_RESERVE_GB)
     bool reserve_given = false;   // (--reserve-gb given: #1026 keeps what the run allocates after the plan beside it)
     bool pin_experts = false;     // --pin-experts: the routed experts' mapped pages locked in RAM (the CPU lane's
                                   // reads then never fault the page out to the disk; RAM held for the run)

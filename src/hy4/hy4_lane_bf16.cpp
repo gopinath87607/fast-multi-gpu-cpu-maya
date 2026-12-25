@@ -275,7 +275,82 @@ void q8_0_gate_up_avx2_1(const uint8_t* gate, const uint8_t* up, size_t rb, int 
     }
 }
 
-// Multi-token Q8_0 rows: decodes weight block (qx, abs(qx), dx) ONCE and reuses across all NT tokens (NT = 2, 4, 8).
+// 2-row unrolled multi-token Q8_0 rows for NT = 2, 3: 2 output rows x NT tokens (4 or 6 YMM accumulators, zero
+// spills), SIMD f16x4 scale conversion (2 blocks/row at once for NT=2, 1 block x 2 rows), reuses every activation
+// vector across both weight rows and reads each weight matrix ONCE (eliminating 2x DRAM traffic on nt=3).
+template <int NT>
+void q8_0_rows_avx2_2row_nt(const uint8_t* w, size_t rb, int nb, const uint8_t* const* y, float* const* out, int r0,
+                            int r1, int out_base) {
+    float yd_stk[NT][512];
+    thread_local std::vector<float> yd_vec;
+    float* yd[NT];
+    if (nb <= 512) {
+        for (int t = 0; t < NT; ++t) yd[t] = yd_stk[t];
+    } else {
+        yd_vec.resize((size_t) NT * (size_t) nb);
+        for (int t = 0; t < NT; ++t) yd[t] = yd_vec.data() + (size_t) t * (size_t) nb;
+    }
+    for (int t = 0; t < NT; ++t) extract_q8_scales(y[t], nb, yd[t]);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint8_t* w0 = w + (size_t) r * rb;
+        const uint8_t* w1 = w0 + rb;
+        __m256 a0[NT], a1[NT];
+        for (int t = 0; t < NT; ++t) {
+            a0[t] = _mm256_setzero_ps();
+            a1[t] = _mm256_setzero_ps();
+        }
+        for (int ib = 0; ib < nb; ++ib) {
+            const uint8_t* q0 = w0 + (size_t) ib * 34;
+            const uint8_t* q1 = w1 + (size_t) ib * 34;
+            _mm_prefetch((const char*) (q0 + 8 * 34), _MM_HINT_T0);
+            _mm_prefetch((const char*) (q1 + 8 * 34), _MM_HINT_T0);
+            const float dx0 = f16_to_f32(rd16(q0));
+            const float dx1 = f16_to_f32(rd16(q1));
+            const __m256i qx0 = _mm256_loadu_si256((const __m256i*) (q0 + 2));
+            const __m256i qx1 = _mm256_loadu_si256((const __m256i*) (q1 + 2));
+            const __m256i ax0 = _mm256_sign_epi8(qx0, qx0);
+            const __m256i ax1 = _mm256_sign_epi8(qx1, qx1);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i qy = _mm256_loadu_si256((const __m256i*) (y[t] + (size_t) ib * 34 + 2));
+                const float ydt = yd[t][ib];
+                const __m256i sy0 = _mm256_sign_epi8(qy, qx0);
+                const __m256i sy1 = _mm256_sign_epi8(qy, qx1);
+                const __m256 pf0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(ax0, sy0), ones16));
+                const __m256 pf1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(ax1, sy1), ones16));
+                a0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * ydt), pf0, a0[t]);
+                a1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * ydt), pf1, a1[t]);
+            }
+        }
+        const int orow = r - out_base;
+        for (int t = 0; t < NT; ++t) {
+            out[t][orow] = hsum256(a0[t]);
+            out[t][orow + 1] = hsum256(a1[t]);
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * rb;
+        __m256 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        for (int ib = 0; ib < nb; ++ib) {
+            const uint8_t* qb = wr + (size_t) ib * 34;
+            const float dx = f16_to_f32(rd16(qb));
+            const __m256i qx = _mm256_loadu_si256((const __m256i*) (qb + 2));
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i qy = _mm256_loadu_si256((const __m256i*) (y[t] + (size_t) ib * 34 + 2));
+                const __m256i sy = _mm256_sign_epi8(qy, qx);
+                const __m256 pf = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones16));
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * yd[t][ib]), pf, acc[t]);
+            }
+        }
+        const int orow = r - out_base;
+        for (int t = 0; t < NT; ++t) out[t][orow] = hsum256(acc[t]);
+    }
+}
+
+// Multi-token Q8_0 rows: decodes weight block (qx, abs(qx), dx) ONCE and reuses across all NT tokens (NT = 4..8).
 template <int NT>
 void q8_0_rows_avx2_nt(const uint8_t* w, size_t rb, int nb, const uint8_t* const* y, float* const* out, int r0,
                        int r1, int out_base) {
@@ -340,11 +415,23 @@ void q8_0_rows_dispatch(const uint8_t* w, size_t row_bytes, int k, const void* c
         if (rem >= 8) {
             q8_0_rows_avx2_nt<8>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
             t0 += 8;
-        } else if (rem >= 4) {
+        } else if (rem == 7) {
+            q8_0_rows_avx2_nt<7>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
+            t0 += 7;
+        } else if (rem == 6) {
+            q8_0_rows_avx2_nt<6>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
+            t0 += 6;
+        } else if (rem == 5) {
+            q8_0_rows_avx2_nt<5>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
+            t0 += 5;
+        } else if (rem == 4) {
             q8_0_rows_avx2_nt<4>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
             t0 += 4;
-        } else if (rem >= 2) {
-            q8_0_rows_avx2_nt<2>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
+        } else if (rem == 3) {
+            q8_0_rows_avx2_2row_nt<3>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
+            t0 += 3;
+        } else if (rem == 2) {
+            q8_0_rows_avx2_2row_nt<2>(w, row_bytes, nb, y + t0, out + t0, r0, r1, out_base);
             t0 += 2;
         } else {
             q8_0_rows_avx2_1_off(w, row_bytes, nb, y[t0], out[t0], r0, r1, out_base);
@@ -422,7 +509,10 @@ void bf16_cpu_rows(const uint16_t* w, int k, const float* const* x, int nt, floa
         } else if (rem >= 4) {
             bf16_rows_avx2_nt<4>(w, k, x + t0, out + t0, r0, r1);
             t0 += 4;
-        } else if (rem >= 2) {
+        } else if (rem == 3) {
+            bf16_rows_avx2_nt<3>(w, k, x + t0, out + t0, r0, r1);
+            t0 += 3;
+        } else if (rem == 2) {
             bf16_rows_avx2_nt<2>(w, k, x + t0, out + t0, r0, r1);
             t0 += 2;
         } else {

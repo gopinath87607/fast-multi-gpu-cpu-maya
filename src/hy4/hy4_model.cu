@@ -237,6 +237,27 @@ static bool dec_peers_env_on() {
     const char* e = std::getenv("HY4_DECODE_PEERS");
     return e && *e && std::atoi(e) != 0;
 }
+static std::vector<double> parse_reserve_list(const char* s) {
+    std::vector<double> out;
+    if (!s || !*s) return out;
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        const double v = std::strtod(p, &end);
+        if (end == p) break;
+        out.push_back(std::max(0.0, v));
+        p = end;
+    }
+    return out;
+}
+static double reserve_gb_for(const hy4::Options& o, size_t gi) {
+    const std::vector<double> env_r = parse_reserve_list(std::getenv("HY4_RESERVE_GB"));
+    if (!env_r.empty()) return env_r[std::min(gi, env_r.size() - 1)];
+    if (!o.reserve_gb_per_gpu.empty()) return o.reserve_gb_per_gpu[std::min(gi, o.reserve_gb_per_gpu.size() - 1)];
+    return o.reserve_gb;
+}
 // Allocate private anonymous RAM backed by 2 MiB Transparent Huge Pages (HY4_RAM_THP=0 disables), bound to `node`
 // via MPOL_PREFERRED (matching ds4_os.hpp #507; HY4_MBIND_BIND=1 forces MPOL_BIND) or MPOL_INTERLEAVE when `node < 0`.
 static void* alloc_anon_numa(size_t bytes, int node, int nodes) {
@@ -2700,17 +2721,21 @@ struct Model::Impl {
             late.init("hy4", o.pack, "MAYA_HY4_LATE_FILE", "MAYA_HY4_LATE_MB", devs.size());
             late_devs = devs;
             const std::string key = "hy4 late|" + draft_key(o);
+            const bool res_given = o.reserve_given || !o.reserve_gb_per_gpu.empty() ||
+                                   (std::getenv("HY4_RESERVE_GB") != nullptr && std::getenv("HY4_RESERVE_GB")[0] != '\0');
             for (size_t i = 0; i < devs.size(); ++i) {
                 int integrated = 0;
                 if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, devs[i]) != cudaSuccess) cudaGetLastError();
+                const size_t res_b = (size_t) std::max(0.0, reserve_gb_for(o, i) * 1e9);
                 if (integrated == 0)
-                    (void) late.read(i, key + "|gpu " + std::to_string(i), (size_t) std::max(0.0, o.reserve_gb * 1e9),
-                                     maya::vramlate::asked(o.reserve_given, (size_t) std::max(0.0, o.reserve_gb * 1e9)),
+                    (void) late.read(i, key + "|gpu " + std::to_string(i), res_b,
+                                     maya::vramlate::asked(res_given, res_b),
                                      devs[i]);
             }
         }
-        for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
-                                                       (double) late.gpus[i].g.late;
+        for (size_t i = 0; i < devs.size(); ++i)
+            free_b[i] = free0[i] - reserve_gb_for(o, i) * 1e9 - (double) scratch_bytes() -
+                        (double) late.gpus[i].g.late;
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
@@ -6031,7 +6056,8 @@ struct Model::Impl {
             return true;
         }
         if (M.type == kBF16) {
-            if (T >= 2 && bf16_native && gp.blas != nullptr && gp.xh16 != nullptr &&
+            const bool prefer_gemv = (T <= 3 && M.n >= 16384 && M.k <= 4096 && M.k % 256 == 0);
+            if (T >= 2 && !prefer_gemv && bf16_native && gp.blas != nullptr && gp.xh16 != nullptr &&
                 (!M.f32_src || M.n >= 32768) && (size_t) M.n * (size_t) M.k >= 1048576 && bf16_blas_on())
                 return gemm(gp, M, x, ldx, T, y, ldy, alpha);
             k::gemv_bf16w((const uint16_t*) M.w, M.ld / 2, M.k, M.n, x, ldx, T, y, ldy, alpha, gp.s);
@@ -8645,8 +8671,8 @@ struct Model::Impl {
             const int e = S.h_ids[i];
             if ((unsigned) e < (unsigned) ne && e < 1024) in_win[e] = 1;
         }
-        static const float min_hits = std::getenv("HY4_AB_MIN_HITS") ? (float) std::atof(std::getenv("HY4_AB_MIN_HITS")) : 3.0f;
-        static const float min_margin = std::getenv("HY4_AB_MARGIN") ? (float) std::atof(std::getenv("HY4_AB_MARGIN")) : 2.5f;
+        static const float min_hits = std::getenv("HY4_AB_MIN_HITS") ? (float) std::atof(std::getenv("HY4_AB_MIN_HITS")) : 2.0f;
+        static const float min_margin = std::getenv("HY4_AB_MARGIN") ? (float) std::atof(std::getenv("HY4_AB_MARGIN")) : 1.5f;
         int best_in = -1;
         float best_in_sc = min_hits - 0.01f;
         for (int i = 0; i < T * nu; ++i) {
@@ -10099,18 +10125,25 @@ struct Model::Impl {
                         if (fail(cudaEventRecord(gg.ev_in[b], gg.cs), "rec ev_in")) return false;
                         return true;
                     }
+                    // Pipeline expert-by-expert CPU bounce memcpy with async PCIe H2D on gg.cs so expert i's DMA
+                    // overlaps with expert i+1's host memcpy (no extra threads, zero CPU-lane contention).
+                    if (fail(cudaStreamWaitEvent(gg.cs, gg.ev_used[b], 0), "wait ev_used")) return false;
                     uint8_t* bounce = pfs.stage[(size_t) gi] + (size_t) b * (size_t) half * l.blob;
+                    uint8_t* dst_base = gg.stage + (size_t) b * (size_t) half * l.blob;
                     for (int i = 0; i < np; ++i) {
                         const size_t e = (size_t) u[p0 + (size_t) i];
-                        uint8_t* dst = bounce + (size_t) i * l.blob;
-                        std::memcpy(dst + l.tr[0], cx.G(e), gb);
-                        std::memcpy(dst + l.tr[1], cx.U(e), ub);
-                        std::memcpy(dst + l.tr[2], cx.D(e), db);
+                        uint8_t* bdst = bounce + (size_t) i * l.blob;
+                        if (cx.blobp && cx.blobp[e]) {
+                            std::memcpy(bdst, cx.blobp[e], copy_b);
+                        } else {
+                            std::memcpy(bdst + l.tr[0], cx.G(e), gb);
+                            std::memcpy(bdst + l.tr[1], cx.U(e), ub);
+                            std::memcpy(bdst + l.tr[2], cx.D(e), db);
+                        }
+                        if (fail(cudaMemcpyAsync(dst_base + (size_t) i * l.blob, bdst, copy_b,
+                                                 cudaMemcpyHostToDevice, gg.cs), "stage H2D"))
+                            return false;
                     }
-                    if (fail(cudaStreamWaitEvent(gg.cs, gg.ev_used[b], 0), "wait ev_used")) return false;
-                    if (fail(cudaMemcpyAsync(gg.stage + (size_t) b * (size_t) half * l.blob, bounce,
-                                             (size_t) np * l.blob, cudaMemcpyHostToDevice, gg.cs), "stage H2D"))
-                        return false;
                     if (fail(cudaEventRecord(gg.ev_in[b], gg.cs), "rec ev_in")) return false;
                     return true;
                 };
@@ -10372,7 +10405,8 @@ struct Model::Impl {
 
         sst().cpu_ms += wall_ms;
         if (prof) prof_acc[" lane: the CPU's experts (token)"] += wall_ms * 1e-3;
-        sst().cpu_experts += (int64_t) cpu_ents.size();
+        // Count every non-VRAM expert (CPU + streamed peer) as a VRAM cache miss so reported vram_hit stays truthful.
+        sst().cpu_experts += (int64_t) S.lane_entries.size();
         sst().streamed += (int64_t) assigned;
         ++pfs.dec_layers;
         pfs.dec_gpu_exps += assigned;
@@ -12822,6 +12856,16 @@ struct Model::Impl {
             } else if (T > W) {
                 for (float& v : ab_req_score) v *= 0.5f;
                 ab_req_tok /= 2;
+            } else if (ab_req_tok > 64) {
+                static const float ab_decay = [] {
+                    const char* e = std::getenv("HY4_AB_DECAY");
+                    if (!e || !*e) return 0.992f;
+                    const float v = (float) std::atof(e);
+                    return v > 0.0f && v <= 1.0f ? v : 1.0f;
+                }();
+                if (ab_decay < 1.0f) {
+                    for (float& v : ab_req_score) v *= ab_decay;
+                }
             }
         }
         if (T > W) {
@@ -15841,10 +15885,25 @@ std::string draft_key(const Options& o) {
     }
     std::string split;
     for (int v : o.layer_split) split += std::to_string(v) + ",";
+    std::string rstr;
+    if (const char* er = std::getenv("HY4_RESERVE_GB"); er && *er) {
+        rstr = er;
+    } else if (!o.reserve_gb_per_gpu.empty()) {
+        for (size_t i = 0; i < o.reserve_gb_per_gpu.size(); ++i) {
+            if (i) rstr += ",";
+            char rb[32];
+            std::snprintf(rb, sizeof rb, "%.2f", o.reserve_gb_per_gpu[i]);
+            rstr += rb;
+        }
+    } else {
+        char rb[32];
+        std::snprintf(rb, sizeof rb, "%.2f", o.reserve_gb);
+        rstr = rb;
+    }
     const char* hot = std::getenv("HY4_HOT");
-    std::snprintf(buf, sizeof buf, "driver %d|pack %s %lld|ctx %lld chunk %d experts %.3f reserve %.2f tp %d main %d "
+    std::snprintf(buf, sizeof buf, "driver %d|pack %s %lld|ctx %lld chunk %d experts %.3f reserve %s tp %d main %d "
                   "kv %d streaming %d resident %lld vision %d split %s fetch %s|HY4_HOT %s", drv, o.pack.c_str(), tsz,
-                  (long long) o.max_ctx, o.prefill_chunk, o.vram_experts, o.reserve_gb, o.tp, o.main_gpu, o.kv,
+                  (long long) o.max_ctx, o.prefill_chunk, o.vram_experts, rstr.c_str(), o.tp, o.main_gpu, o.kv,
                   o.kv_streaming, (long long) o.kv_resident, o.vision ? 1 : 0, split.c_str(), o.gpu_fetch.c_str(),
                   hot ? hot : "");
     d += buf;

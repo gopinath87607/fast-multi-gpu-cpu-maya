@@ -16,7 +16,7 @@
     "--main-gpu",
     "3",
     "--reserve-gb",
-    "0.60",
+    "0.35",
     "--cpu-threads",
     "27",
     "--tp",
@@ -44,8 +44,10 @@
     "MAYA_IQ_MV_REG": "0",
     "HY4_MMAP_EXPERTS": "0",
     "HY4_RAM_ENGRAM": "1",
+    "HY4_RAM_CUDA_REG": "0",
     "HY4_PIN_REQUIRE": "1",
     "HY4_DROP_DENSE_CACHE": "1",
+    "HY4_RESERVE_GB": "0.35,0.25,0.22,0.22",
     "HY4_KV_GROW": "1",
     "HY4_HOT": "1",
     "HY4_HOT_FILE": "/mnt/nvme/Hy4.1-flash-abliterated-GGUF/maya-hy4/expert-hot.bin",
@@ -58,16 +60,15 @@
     "HY4_BF16_BLAS": "1",
     "HY4_ARENA_BORROW": "1",
     "HY4_ARENA_BORROW_ADAPT": "1",
-    "HY4_AB_LIVE": "1",
+    "HY4_AB_LIVE": "2",
+    "HY4_DRAFT_OPT": "1",
+    "HY4_DRAFT_ALPHA": "0.30",
     "HY4_ROUTE": "lane",
     "HY4_PREFILL_SPLIT": "1",
     "HY4_PREFILL_PEERS": "1",
     "HY4_ATTN_SUB": "512",
     "HY4_FAT_ROWS": "32",
-    "HY4_DECODE_PEERS": "1",
-    "HY4_DECODE_PEERS_MIN_T": "2",
-    "HY4_DECODE_PEERS_X16": "3",
-    "HY4_DECODE_PEERS_X8": "2",
+    "HY4_DECODE_PEERS": "0",
     "MAYA_VRAM_LATE_MB": "0"
   },
   "gpu": [
@@ -77,10 +78,16 @@
     3
   ],
   "sampling": {
-    "temperature": 0.9,
-    "top_p": 1.0
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "min_p": 0.05,
+    "presence_penalty": 1.0
   },
   "reasoning_effort": "high",
+  "thinking_budget": 4096,
+  "installer": {
+    "thinking_budget_set": true
+  },
   "lib_dirs": [
     "/usr/local/cuda-13.2/lib64",
     "/usr/local/cuda-13.2/targets/x86_64-linux/lib"
