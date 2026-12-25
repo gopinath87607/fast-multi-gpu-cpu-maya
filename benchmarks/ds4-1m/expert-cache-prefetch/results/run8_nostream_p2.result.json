@@ -1,0 +1,202 @@
+{
+  "tag": "run8_nostream_p2",
+  "env_overrides": [
+    "DS4_PACKED_INTERLEAVE=3",
+    "DS4_EXL3_DIRECT_SWAPS_PP=1",
+    "DS4_COPY_IDLE_HEAD=1",
+    "DS4_EXL3_STREAM=0"
+  ],
+  "prompts": [
+    {
+      "name": "code_cold",
+      "wall_s": 33.486,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 512,
+        "total_tokens": 1069,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft complete production-quality C++20 header implementing MPSC ring buffer. Need infer design. Need answer likely code + proof. Need be careful. User repeated context 5 times maybe emphasis. Need implement robust MPSC bounded wait-free push? Need define semantics. Ring fixed-size 64-byte c",
+      "prompt_toks": 557,
+      "reused_toks": 0,
+      "read_toks": 557,
+      "pp_ms": 4240,
+      "pp_tps": 131.4,
+      "gen_toks": 512,
+      "tg_ms": 29233,
+      "tg_tps": 17.51,
+      "cpu_pct": 19.2,
+      "hit_pct": 69.9,
+      "drafts_kept": 157,
+      "drafts_tot": 201,
+      "dspark_kept": 154,
+      "dspark_tot": 191
+    },
+    {
+      "name": "code_warm",
+      "wall_s": 27.358,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 512,
+        "total_tokens": 1069,
+        "prompt_tokens_details": {
+          "cached_tokens": 556
+        }
+      },
+      "sample": "We need craft complete production-quality C++20 header implementing MPSC ring buffer. Need infer design. Need answer likely code + proof. Need be careful. User repeated context 5 times maybe emphasis. Need implement robust MPSC bounded wait-free push? MPSC ring with fixed-size 64-byte cacheline alig",
+      "prompt_toks": 557,
+      "reused_toks": 556,
+      "read_toks": 1,
+      "pp_ms": 107,
+      "pp_tps": 9.3,
+      "gen_toks": 512,
+      "tg_ms": 27245,
+      "tg_tps": 18.79,
+      "cpu_pct": 27.8,
+      "hit_pct": 72.3,
+      "drafts_kept": 190,
+      "drafts_tot": 238,
+      "dspark_kept": 183,
+      "dspark_tot": 230
+    },
+    {
+      "name": "ocean",
+      "wall_s": 32.154,
+      "usage": {
+        "prompt_tokens": 330,
+        "completion_tokens": 512,
+        "total_tokens": 842,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft detailed well-structured scientific essay. Need explain mechanisms: mesoscale eddies, geothermal seafloor heating, abyssal mixing sustain global overturning; paleoclimate sediment proxies reconstruct past slowdowns. Need likely integrate. Need be scientifically accurate nuanced. Need m",
+      "prompt_toks": 330,
+      "reused_toks": 0,
+      "read_toks": 330,
+      "pp_ms": 3191,
+      "pp_tps": 103.4,
+      "gen_toks": 512,
+      "tg_ms": 28956,
+      "tg_tps": 17.68,
+      "cpu_pct": 21.7,
+      "hit_pct": 69.9,
+      "drafts_kept": 149,
+      "drafts_tot": 181,
+      "dspark_kept": 147,
+      "dspark_tot": 177
+    },
+    {
+      "name": "math_long",
+      "wall_s": 48.779,
+      "usage": {
+        "prompt_tokens": 145,
+        "completion_tokens": 1024,
+        "total_tokens": 1169,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft full solution. Need parse. Need solve step by step verify edge cases. p odd prime. S monic cubic over F_p no roots in F_p. 1 |S| exact two independent methods inclusion-exclusion and Frobenius orbits in F_{p^3}. 2 exact sum x^2 coefficients over all f in S, prove whether sum constant t",
+      "prompt_toks": 145,
+      "reused_toks": 0,
+      "read_toks": 145,
+      "pp_ms": 2686,
+      "pp_tps": 54.0,
+      "gen_toks": 1024,
+      "tg_ms": 46086,
+      "tg_tps": 22.22,
+      "cpu_pct": 23.8,
+      "hit_pct": 73.4,
+      "drafts_kept": 557,
+      "drafts_tot": 648,
+      "dspark_kept": 556,
+      "dspark_tot": 640
+    },
+    {
+      "name": "prefill_2k",
+      "wall_s": 8.622,
+      "usage": {
+        "prompt_tokens": 2230,
+        "completion_tokens": 16,
+        "total_tokens": 2246,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need answer. Need parse: All sections identical except numbering. Final section ",
+      "prompt_toks": 2230,
+      "reused_toks": 0,
+      "read_toks": 2230,
+      "pp_ms": 7548,
+      "pp_tps": 295.4,
+      "gen_toks": 16,
+      "tg_ms": 1057,
+      "tg_tps": 15.13,
+      "cpu_pct": 0.7,
+      "hit_pct": 46.5,
+      "drafts_kept": 6,
+      "drafts_tot": 6,
+      "dspark_kept": 6,
+      "dspark_tot": 6
+    },
+    {
+      "name": "prefill_10k",
+      "wall_s": 17.605,
+      "usage": {
+        "prompt_tokens": 11315,
+        "completion_tokens": 16,
+        "total_tokens": 11331,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need answer. Need identify final section = Section 98 same text. Primary",
+      "prompt_toks": 11315,
+      "reused_toks": 0,
+      "read_toks": 11315,
+      "pp_ms": 16544,
+      "pp_tps": 684.0,
+      "gen_toks": 16,
+      "tg_ms": 1031,
+      "tg_tps": 15.52,
+      "cpu_pct": 0.1,
+      "hit_pct": 62.4,
+      "drafts_kept": 8,
+      "drafts_tot": 14,
+      "dspark_kept": 8,
+      "dspark_tot": 14
+    }
+  ],
+  "load_wall_s": 350.11,
+  "pin_s": 21.5,
+  "engine_load_s": 19.8,
+  "dma_gbps_0": 9.6,
+  "dma_gbps_1": 7.0,
+  "dma_gbps_2": 6.9,
+  "dma_gbps_3": 10.9,
+  "x3s_lines": [
+    "ds4: host experts NUMA bind (DS4_PACKED_INTERLEAVE=3): 43/43 layers GPU-local (node0: 89.9 GB, node1: 106.9 GB)",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (557 tokens max), live <= 26736 / 81344077 rows, zone 0 KiB, up to 3.4 MiB scratch/layer",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (330 tokens max), live <= 15840 / 81344077 rows, zone 0 KiB, up to 2.0 MiB scratch/layer",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (145 tokens max), live <= 6960 / 81344077 rows, zone 0 KiB, up to 0.9 MiB scratch/layer",
+    "ds4: Engram prefetch: auto whole, chunk-major, 4 units, chunk 8384, ahead 2 (2230 tokens max), live <= 107040 / 81344077 rows, zone 0 KiB, up to 13.5 MiB scratch/layer",
+    "ds4: Engram prefetch: auto whole, chunk-major, 6 units, chunk 8384, ahead 3 (11315 tokens max), live <= 543120 / 81344077 rows, zone 0 KiB, up to 68.4 MiB scratch/layer"
+  ],
+  "slot_lines": [
+    "ds4: group 0 (1 GPUs): 5.65 GB a member for experts, 560 of 4224 in VRAM",
+    "ds4: group 1 (1 GPUs): 4.33 GB a member for experts, 325 of 3072 in VRAM",
+    "ds4: group 2 (1 GPUs): 4.07 GB a member for experts, 305 of 3072 in VRAM",
+    "ds4: group 3 (1 GPUs): 7.56 GB a member for experts, 592 of 5376 in VRAM",
+    "ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 7.34 GB (267 of 4224 in VRAM), caches 0.58 GB, 421 MiB free",
+    "ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 4.33 GB (93 of 3072 in VRAM), caches 0.73 GB, 393 MiB free",
+    "ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.06 GB (73 of 3072 in VRAM), caches 0.65 GB, 401 MiB free",
+    "ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 7.55 GB (186 of 5376 in VRAM), caches 0.54 GB, 393 MiB free",
+    "ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 7.34 GB (267 of 4224 in VRAM), caches 0.58 GB, 421 MiB free",
+    "ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 4.33 GB (93 of 3072 in VRAM), caches 0.73 GB, 393 MiB free",
+    "ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.06 GB (73 of 3072 in VRAM), caches 0.65 GB, 401 MiB free",
+    "ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 7.55 GB (186 of 5376 in VRAM), caches 0.54 GB, 393 MiB free"
+  ]
+}

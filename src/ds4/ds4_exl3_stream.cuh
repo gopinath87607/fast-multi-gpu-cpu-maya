@@ -26,7 +26,9 @@ struct Pull {
     unsigned dma_done;
     unsigned n;
     unsigned copy;   // 1: copy into vram staging slots; 0: write host-mapped ptr in place
+    unsigned pf_n;   // [0 .. pf_n) already prefetched into dst[sl] (skip SM copy)
     unsigned long long src[kSlots];
+    unsigned long long dst[kSlots]; // optional explicit VRAM device ptr per slot (0 -> vram + sl * stride)
     unsigned bytes[kSlots];
     unsigned pad[kSlots];
     signed char ent[kEnt];
@@ -91,12 +93,15 @@ __device__ __forceinline__ void nap() {
 __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, unsigned seq,
                                                         unsigned* dflag, uint8_t* vram,
                                                         size_t stride, unsigned long long* wplan,
+                                                        unsigned long long* oplan,
                                                         int went, unsigned* bad,
                                                         unsigned long long wait_ns) {
     __shared__ unsigned long long s_src[kSlots];
+    __shared__ unsigned long long s_dst[kSlots];
     __shared__ unsigned s_bytes[kSlots];
     __shared__ unsigned s_n;
     __shared__ unsigned s_copy;
+    __shared__ unsigned s_pf_n;
     __shared__ int s_ok;
 
     const int tid = threadIdx.x;
@@ -138,24 +143,32 @@ __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, 
         }
     }
     __syncthreads();
-    if (!s_ok) return;
+    if (!s_ok) {
+        if (blockIdx.x == 0 && oplan != nullptr) {
+            for (int e = tid; e < went; e += blockDim.x) oplan[e] = 0ull;
+        }
+        return;
+    }
 
     if (tid == 0) {
         s_n = vp->n;
         s_copy = vp->copy;
+        s_pf_n = vp->pf_n;
     }
     if (tid < kSlots) {
         s_src[tid] = vp->src[tid];
+        s_dst[tid] = vp->dst[tid];
         s_bytes[tid] = vp->bytes[tid];
     }
     __syncthreads();
 
     const unsigned n = s_n <= (unsigned) kSlots ? s_n : (unsigned) kSlots;
+    const unsigned pf_n = s_pf_n <= n ? s_pf_n : n;
     if (s_copy != 0u) {
-        for (unsigned i = 0; i < n; ++i) {
+        for (unsigned i = pf_n; i < n; ++i) {
             if (s_src[i] == 0ull || s_bytes[i] == 0u) continue;
             const uint4* src = (const uint4*) s_src[i];
-            uint4* dst = (uint4*) (vram + (size_t) i * stride);
+            uint4* dst = (uint4*) (s_dst[i] != 0ull ? s_dst[i] : (unsigned long long) (vram + (size_t) i * stride));
             const size_t n16 = ((size_t) s_bytes[i] + 15u) >> 4;
             const size_t gid = (size_t) blockIdx.x * blockDim.x + tid;
             const size_t gstr = (size_t) gridDim.x * blockDim.x;
@@ -183,13 +196,29 @@ __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, 
             __threadfence_system();
         }
     }
-    if (blockIdx.x == 0 && n > 0u) {
-        for (int e = tid; e < went; e += blockDim.x) {
-            const int sl = (int) vp->ent[e];
-            if (sl >= 0 && sl < (int) n && s_src[sl] != 0ull) {
-                wplan[e] = s_copy != 0u
-                               ? (unsigned long long) (vram + (size_t) sl * stride)
-                               : s_src[sl];
+    if (blockIdx.x == 0) {
+        if (oplan != nullptr) {
+            for (int e = tid; e < went; e += blockDim.x) {
+                unsigned long long ptr = 0ull;
+                if (n > 0u) {
+                    const int sl = (int) vp->ent[e];
+                    if (sl >= 0 && sl < (int) n && (s_dst[sl] != 0ull || s_src[sl] != 0ull)) {
+                        ptr = s_dst[sl] != 0ull
+                                  ? s_dst[sl]
+                                  : (s_copy != 0u ? (unsigned long long) (vram + (size_t) sl * stride) : s_src[sl]);
+                        wplan[e] = ptr;
+                    }
+                }
+                oplan[e] = ptr;
+            }
+        } else if (n > 0u) {
+            for (int e = tid; e < went; e += blockDim.x) {
+                const int sl = (int) vp->ent[e];
+                if (sl >= 0 && sl < (int) n && (s_dst[sl] != 0ull || s_src[sl] != 0ull)) {
+                    wplan[e] = s_dst[sl] != 0ull
+                                   ? s_dst[sl]
+                                   : (s_copy != 0u ? (unsigned long long) (vram + (size_t) sl * stride) : s_src[sl]);
+                }
             }
         }
     }
@@ -197,10 +226,11 @@ __global__ void __launch_bounds__(256) fetch_win_kernel(Pull* ring, int ring_n, 
 
 inline void fetch_win(Pull* ring, int ring_n, unsigned seq, unsigned* dflag, uint8_t* vram,
                       size_t stride, unsigned long long* wplan, int T, int blocks,
-                      unsigned* bad, cudaStream_t s, unsigned long long wait_ns = kWaitNs) {
+                      unsigned* bad, cudaStream_t s, unsigned long long* oplan = nullptr,
+                      unsigned long long wait_ns = kWaitNs) {
     graphs::Dyn dyn;
     raw_launch(fetch_win_kernel, blocks, 256, 0, s, ring, ring_n, seq, dflag, vram, stride,
-               wplan, T * 8, bad, wait_ns);
+               wplan, oplan, T * 8, bad, wait_ns);
 }
 
 // Lock-free enqueue-stream peer protocol for DS4_EXL3_STREAM=2:
@@ -357,11 +387,12 @@ __global__ void __launch_bounds__(32) stamp_done_kernel(unsigned* flag, unsigned
     }
 }
 
-// CE-DMA owner wait kernel (DS4_EXL3_STREAM_CE=1|3): waits for serve_lane's seq and, if n > 0,
-// waits for stamp_done_kernel on the Copy Engine stream, then writes VRAM slot pointers into wplan.
+// CE-DMA owner wait kernel (DS4_EXL3_STREAM_CE=1|3 or pure prefetch): waits for serve_lane's seq and, if n > 0,
+// waits for dma_done, then writes VRAM slot pointers into wplan (and optional oplan for split-pass overlap).
 __global__ void __launch_bounds__(256) fetch_wait_dma_kernel(Pull* ring, int ring_n, unsigned seq,
                                                              uint8_t* vram, size_t stride,
-                                                             unsigned long long* wplan, int went,
+                                                             unsigned long long* wplan,
+                                                             unsigned long long* oplan, int went,
                                                              unsigned* bad,
                                                              unsigned long long wait_ns) {
     __shared__ unsigned s_n;
@@ -421,21 +452,30 @@ __global__ void __launch_bounds__(256) fetch_wait_dma_kernel(Pull* ring, int rin
         }
     }
     __syncthreads();
-    if (!s_ok || s_n == 0u) return;
+    if (!s_ok || s_n == 0u) {
+        if (oplan != nullptr) {
+            for (int e = tid; e < went; e += blockDim.x) oplan[e] = 0ull;
+        }
+        return;
+    }
     const unsigned n = s_n <= (unsigned) kSlots ? s_n : (unsigned) kSlots;
     for (int e = tid; e < went; e += blockDim.x) {
+        unsigned long long ptr = 0ull;
         const int sl = (int) vp->ent[e];
-        if (sl >= 0 && sl < (int) n && vp->src[sl] != 0ull) {
-            wplan[e] = (unsigned long long) (vram + (size_t) sl * stride);
+        if (sl >= 0 && sl < (int) n && (vp->dst[sl] != 0ull || vp->src[sl] != 0ull)) {
+            ptr = vp->dst[sl] != 0ull ? vp->dst[sl] : (unsigned long long) (vram + (size_t) sl * stride);
+            wplan[e] = ptr;
         }
+        if (oplan != nullptr) oplan[e] = ptr;
     }
 }
 
 inline void fetch_wait_dma(Pull* ring, int ring_n, unsigned seq, uint8_t* vram, size_t stride,
                            unsigned long long* wplan, int T, unsigned* bad, cudaStream_t s,
+                           unsigned long long* oplan = nullptr,
                            unsigned long long wait_ns = kWaitNs) {
     graphs::Dyn dyn;
-    raw_launch(fetch_wait_dma_kernel, 1, 256, 0, s, ring, ring_n, seq, vram, stride, wplan, T * 8,
+    raw_launch(fetch_wait_dma_kernel, 1, 256, 0, s, ring, ring_n, seq, vram, stride, wplan, oplan, T * 8,
                bad, wait_ns);
 }
 
@@ -470,7 +510,6 @@ __global__ void __launch_bounds__(256) peer_wait_dma_kernel(PeerPull* ring, int 
         }
         if (s_ok) {
             __threadfence_system();
-            vp->t_beg = clk_ns();
             s_n = vp->n_ex;
             s_T = vp->T;
             s_x = (const float*) vp->x_host;
@@ -517,7 +556,10 @@ __global__ void __launch_bounds__(256) peer_wait_dma_kernel(PeerPull* ring, int 
             }
             nap();
         }
-        if (s_ok) __threadfence_system();
+        if (s_ok) {
+            __threadfence_system();
+            vp->t_beg = clk_ns();
+        }
     }
     __syncthreads();
     if (!s_ok) {

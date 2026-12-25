@@ -109,6 +109,8 @@ Drafter must stay on GPU0 with 32 slots/block; all four GPUs are required.
 - `engram_bench.py` — Engram row-cache vs expert-cache side-by-side + lookup stats.
 - `restart_cfg.sh` — stop old engine, start config via numactl, wait for `/health`.
 - `results/` — raw sweep outputs captured on the host.
+- `expert-cache-prefetch/` — 2026-12-25 1M RAM-pin multi-GPU expert-cache, GPU-NUMA binding, and back-to-back Copy Engine prefetch A/B suite (`bench_ds4.py`, `bench_ds4_live.py`, 12 raw `.result.json` runs, and `MAYA_DS4_LOAD_CHECKS=1` verification log; active winner `20.52 tok/s` mean).
+- `exl3-kernels/` — standalone AVX2 CPU & CUDA (`sm_86`/`sm_120`) EXL3 microbenchmark and golden-parity harnesses (`bench_cpu_ds4.cpp`, `bench_cuda_ds4.cu`, `cuda_verify_bench.cu`).
 
 Raw results from earlier sweeps that predate the 08:53 host reboot were summarized into this
 README and `docs/DS4-SPEED-OPT.md`; the saved `.out` files here are the post-reboot runs.

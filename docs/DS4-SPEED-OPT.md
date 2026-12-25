@@ -264,3 +264,62 @@ scripts: `benchmarks/ds4-1m/`.
 
 Speculative-decoding research beyond DSpark (DFly2, DFlash2, copy drafting, EAGLE/Medusa,
 lookahead, DSpark tunables) is in `docs/DS4-SPECULATION.md`.
+
+---
+
+## 2026-12-25: 1M RAM-pinned multi-GPU expert cache, GPU-NUMA binding & back-to-back Copy Engine prefetch
+
+> Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
+
+Following the multi-GPU expert-cache / PCIe / NUMA / lookahead study on the 1M RAM-pinned config
+(`maya-ds4-1214-1m-rampin.json`, `--mmap-experts off`, 4 GPUs: 2× RTX 3060 12 GB + 2× RTX 5060 8 GB,
+2× Xeon E5-2680 v4, 247 GiB RAM, `pin_scales` locking 6 GB Engram scale tables), the following engine
+optimizations were added in `src/ds4/ds4_model.cu` and `src/ds4/ds4_exl3_stream.cuh`:
+
+1. **Parallel `cudaHostRegister` startup pinning (`DS4_PIN_THREADS`, default `8`)**: cuts 196 GB
+   anonymous expert RAM pinning from **`152.5 s` → `21.2 s`** (**7.2× faster**).
+2. **GPU-NUMA-local layer pinning (`DS4_PACKED_INTERLEAVE=3`)**: binds each layer's pinned host
+   experts to the owning GPU's NUMA node (`43/43` layers GPU-local: Node 0 `89.9 GB`, Node 1
+   `106.9 GB` vs baseline `21/43`), boosting owner/prefill DMA and lifting `code_cold` prefill by
+   **+17.7%** (`111.7 → 131.5 tok/s`).
+3. **Zero-copy PP static swaps (`DS4_EXL3_DIRECT_SWAPS_PP=1`) & cyclic `head_dev` idle window
+   (`DS4_COPY_IDLE_HEAD=1`)**: removes 26.6 MB CPU staging `memcpy` per static swap on `--tp 1`
+   and opens GPU3's post-pass-2 idle copy window.
+4. **Dual local/remote EMA peer routing (`DS4_EXL3_STREAM_NUMA_PEER=1`)**: learns per-GPU
+   `(dma_gbps_loc, dma_gbps_rem)` separately — automatically discovering PHB root-complex contention
+   (on `CUDA0`, remote Node 1 layers stream faster than active local `CUDA1` layers, while `CUDA2`/`CUDA3`
+   stream `+25–50%` faster from local Node 1).
+5. **Back-to-back Copy Engine decode prefetch (`DS4_EXL3_PREFETCH=2,1,1,2`, `DS4_EXL3_PREFETCH_READY_ONLY=1`,
+   `DS4_EXL3_PREFETCH_T2=4`, `DS4_EXL3_PREFETCH_BACKPRESSURE=2`) + `DS4_EXL3_STREAM_MAX=0` +
+   `DS4_EXL3_STREAM_LAZY=1`**:
+   - Enables existing `DS4_ROUTE_FUSE=2` (`route_pair`) next-layer lookahead across the `32/39`
+     intra-GPU transitions in RAM-pinned mode (63–66% of actual misses appear in top-8 lookahead).
+   - Uses a 2-bank ping-pong VRAM prefetch ring on each GPU's idle Copy Engine stream (`OD.cst`) to
+     pre-stage next-layer cold misses while layer `l` executes; ping-pong backpressure (`=2`) cuts
+     `busy_skip` by ~3× (`~1,400 → ~450`), delivering **100% stall-free instant hits** (`ready=100%`,
+     `tail=0`) that offload **12.7–13.5% of CPU-lane units** for free.
+   - Turning off on-demand owner pull (`DS4_EXL3_STREAM_MAX=0`) removes the 2.5–3.5 ms resident-VRAM
+     stall while idle SM-pull peers (`DS4_EXL3_STREAM=2`, `CE=0`, `PEER_MAX=2,1,1,2`, `PEER_OVH_MS=0.15`)
+     absorb heavy miss bursts with `0.01–0.10 ms` wait.
+   - `DS4_EXL3_STREAM_LAZY=1` (with automatic `EAGER` safety guard if `CE != 0` or `READY_ONLY=0`)
+     avoids `CUDA_MODULE_LOADING=EAGER`'s 1.16 GB VRAM overhead, keeping all **1,782** resident VRAM
+     expert slots (+82 slots over `EAGER`) and `~300–343 MiB` free per GPU.
+
+### Controlled 1M RAM-pin A/B benchmarks (`temp=0`, cold page cache dropped before each server start)
+
+Deterministic 6-prompt suite on port 18080 (`code_cold` 557→512, `code_warm` 1→512, `ocean` 330→512,
+`math_long` 145→1024, `prefill_2k` 2230→16, `prefill_10k` 11315→16):
+
+| Run / Config | VRAM slots | Pin (s) | `code_cold` | `code_warm` | `ocean` | `math_long` | **4-Prompt Mean** | `pp 557 / 2K / 10K` | Notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Baseline (`INT=2, STREAM=2, CE=0`) | 1,781 | 22.2 | 17.81 (73.0%) | 18.65 (73.5%) | 18.04 (73.7%) | 21.60 (76.4%) | **19.03** | 111.7 / 296.5 / 679.9 | `21/43` GPU-local; old pin was 152.5 s |
+| P2 + No-Stream (`INT=3, STREAM=0`) | 1,782 | 21.5 | 17.51 (69.9%) | 18.79 (72.3%) | 17.68 (69.9%) | 22.22 (73.4%) | **19.05** | 131.4 / 295.4 / 684.0 | `43/43` GPU-local; +17.6% `pp 557` |
+| P2 + `LAZY`, `PF=1,1,1,1`, `RO=1` (no peers) | 1,782 | 21.6 | 17.77 (73.1%) | 20.44 (71.8%) | 17.72 (73.3%) | 22.07 (77.0%) | **19.50** (+2.5%) | 127.1 / 299.1 / 688.4 | 0 timeouts; prefetch alone +2.5% |
+| P2 + `EAGER`, `CE=2`, `PF=2,1,1,2`, `SMART` | 1,700 | 22.4 | 18.28 (75.2%) | 21.23 (75.1%) | 18.04 (76.1%) | 23.39 (79.0%) | **20.24** (+6.4%) | 130.2 / 291.2 / 680.0 | -82 VRAM slots (`CUDA0` 273 MiB free) |
+| P2 + `LAZY`, `PF=2,1,1,2`, `RO=1`, `BP=1`, SM peers | 1,782 | 21.8 | 18.41 (74.3%) | 20.00 (74.0%) | 19.17 (76.2%) | 23.42 (78.9%) | **20.25** (+6.4%) | 130.1 / 287.1 / 684.0 | 0 timeouts; 311–343 MiB free |
+| **Winner: P2 + `LAZY`, `PF=2,1,1,2`, `RO=1`, `T2=4`, `BP=2`, `PEER_MAX=2,1,1,2`** | **1,782** | **21.2** | **17.84** (75.0%) | **21.28** (75.2%) | **19.47** (77.3%) | **23.47** (79.6%) | **20.52 (+7.8%)** | **131.5 / 295.5 / 684.2** | **Active in `maya-ds4-1214-1m-rampin.json`; 0 timeouts, 299–343 MiB free, `VmSwap: 0 kB`** |
+
+Rejected / superseded variants from the sweep:
+- `DS4_AHEAD_EXTRA=4` (widening lookahead from top-8 to top-12): lifted `in ahead` recall (`64% → 79%`) but diluted top candidate precision (`51.5% → 40.4%`) and reduced saved CPU units (`12.5% → 11.1%`); keep default `0`.
+- `DS4_EXL3_STREAM_CE=1/2` under `CUDA_MODULE_LOADING=LAZY`: `x3s_ce_th` polling `cudaEventQuery` deadlocks against spinning GPU wait kernels under NVIDIA's lazy module loader; guarded in code to require `EAGER`. Under `EAGER`, `CE=2` + `SMART` tail reached 20.24 mean but lost 82 VRAM slots and was outperformed by the `LAZY` + `READY_ONLY=1` + `BP=2` winner (`20.52`).
+- Unthrottled prefetch (`BACKPRESSURE=0`): piled up FIFO transfers on `OD.cst`, dropping ready rate to 16–33% and stalling `code_warm`/`ocean` (`18.63` mean); fixed by `BACKPRESSURE=2` + `READY_ONLY=1`.

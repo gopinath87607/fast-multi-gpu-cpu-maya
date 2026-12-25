@@ -1,0 +1,15 @@
+# DeepSeek-V4.1-Flash 2.9bpw 1M RAM-pin Expert Cache / Prefetch A/B Sweep (2026-12-25)
+# Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
+
+run1_baseline                | slots=1781 | pin=22.2 s | cc=17.81(73.0%) cw=18.65(73.5%) oc=18.04(73.7%) ma=21.60(76.4%) | mean=19.02 | pp=111.7/296.5/679.9
+run2_p2_numa_probe           | slots=1781 | pin=21.0 s | cc=17.61(73.5%) cw=18.54(74.2%) oc=17.92(74.4%) ma=21.92(77.4%) | mean=19.00 | pp=127.1/295.5/682.1
+run3_p3_p4_ce_prefetch       | slots=1694 | pin=21.6 s | cc=19.25(77.5%) cw=16.45(80.3%) oc=16.66(81.1%) ma=22.16(82.7%) | mean=18.63 | pp=131.8/295.6/674.1
+run4_smart_pf1_ce_lazy       | slots=1779 | pin=21.8 s | cc=11.45(71.0%) cw=20.26(68.8%) oc=17.85(71.1%) ma=21.70(74.3%) | mean=17.82 | pp=108.7/275.2/670.2
+run5_lazy_pf_only            | slots=1776 | pin=23.6 s | cc=11.72(70.4%) cw=18.30(71.9%) oc=17.99(72.5%) ma=21.71(74.1%) | mean=17.43 | pp=130.0/293.0/682.3
+run6_lazy_ro_pf1111          | slots=1782 | pin=21.6 s | cc=17.77(73.1%) cw=20.44(71.8%) oc=17.72(73.3%) ma=22.07(77.0%) | mean=19.50 | pp=127.1/299.1/688.4
+run7_lazy_ro_pf2112_smpeer   | slots=1782 | pin=21.8 s | cc=18.41(74.3%) cw=20.00(74.0%) oc=19.17(76.2%) ma=23.42(78.9%) | mean=20.25 | pp=130.1/287.1/684.0
+run8_nostream_p2             | slots=1782 | pin=21.5 s | cc=17.51(69.9%) cw=18.79(72.3%) oc=17.68(69.9%) ma=22.22(73.4%) | mean=19.05 | pp=131.4/295.4/684.0
+run9_lazy_ro_pf_tuned        | slots=1784 | pin=21.7 s | cc=17.92(73.6%) cw=19.41(77.0%) oc=20.32(78.4%) ma=22.79(78.0%) | mean=20.11 | pp=128.6/297.1/686.3
+run10_eager_ce2_pf_smart     | slots=1700 | pin=22.4 s | cc=18.28(75.2%) cw=21.23(75.1%) oc=18.04(76.1%) ma=23.39(79.0%) | mean=20.23 | pp=130.2/291.2/680.0
+run11_lazy_ro_pf_pp2         | slots=1782 | pin=21.2 s | cc=17.84(75.0%) cw=21.28(75.2%) oc=19.47(77.3%) ma=23.47(79.6%) | mean=20.52 | pp=131.5/295.5/684.2
+run12_eager_ce2_pf_pp2       | slots=1698 | pin=22.2 s | cc=18.54(75.2%) cw=19.43(76.7%) oc=18.03(76.2%) ma=23.18(80.0%) | mean=19.80 | pp=125.8/293.2/674.0
