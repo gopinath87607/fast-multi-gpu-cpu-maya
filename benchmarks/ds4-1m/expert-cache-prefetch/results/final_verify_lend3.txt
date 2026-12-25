@@ -1,0 +1,230 @@
+[maya] sampling defaults from the config: temperature=1.0, top_p=0.95, ablate=True
+loading the model (the first start takes a minute or two) ...
+[maya] layer split across GPUs [0, 1, 2, 3] (auto)
+[maya] starting the engine: reading the model's weights ...
+ds4: build 29d84ef7ce5a-dirty (Maya 1.2.16)
+ds4: CUDA0 keeps 320 MiB free beside the 450 MiB reserve (MAYA_VRAM_LATE_MB)
+ds4: CUDA1 keeps 320 MiB free beside the 450 MiB reserve (MAYA_VRAM_LATE_MB)
+ds4: CUDA2 keeps 320 MiB free beside the 450 MiB reserve (MAYA_VRAM_LATE_MB)
+ds4: CUDA3 keeps 320 MiB free beside the 450 MiB reserve (MAYA_VRAM_LATE_MB)
+ds4: a decoded token's HC split and norm in one launch, the layer's pre copy by its FFN split (DS4_HC_FUSE); a decode window's rows too (DS4_HC_FUSE=2)
+ds4: a decode window's HC mix, split and norm in one launch, the attention's and the FFN's (DS4_HC_MSN)
+ds4: a decode window's x into the request beside the router's dots (DS4_X_EARLY=1)
+ds4: q's and the attention output's finish in their neighbours' launches (DS4_FIN_FOLD=1)
+ds4: the window's KV rows in one launch (DS4_KV_ONE=1)
+ds4: the late answer's add and the MoE's hc_post in one launch (DS4_LATE_POST=1)
+ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the drafts may change, the verified tokens do not (DS4_MARKOV_Q8)
+ds4: DS4_DECODE_TRIM=12: the snapshot / latent copies one kernel each; the drafter's hand-offs by xfer;
+ds4: a decoded token's router stage on the lead in two launches: its gate and the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE); a decode window's rows too (DS4_ROUTE_FUSE=2)
+ds4: vision tower (32 blocks) for CUDA0: its weights 926 MiB in host RAM, a picture's room 319 MiB (lent for each picture), up to 9189 patches, 3.9 s
+ds4: cyclic wrap-back runs (DS4_SPLIT_CYCLIC=1): 21-25->CUDA0, 26-28->CUDA1, 29-31->CUDA2, 32-39->CUDA3
+ds4: DS4_AR2=1: no group of two takes prompt chunks - not used
+[maya] still starting (20 s) - please wait ...
+ds4: dense weights loaded in 19.9 s
+ds4: Engram layer 1 scale table mapped for direct reads (3.07 GB)
+ds4: Engram layer 14 scale table mapped for direct reads (3.07 GB)
+ds4: Engram rows read on 64 threads, issued with the tokens, collected before their layer; row cache 20480 MB (81344077 rows)
+ds4: expert profile /home/gopi/strata-deepseek4/data/expert-profile-1214-2.9bpw-workload.bin
+ds4: CUDA0 prompt slabs: the attention 512 rows, the dense weights' FP16 scratch 32 MB
+ds4: CUDA0 DS4_PREFILL_CPU: a streamed expert 1.10-1.35 ms at its 9.9 GB/s link (DS4_PREFILL_CPU_EXPERT_MS sets one for every GPU)
+ds4: CUDA1 prompt slabs: the attention 512 rows, the dense weights' FP16 scratch 32 MB
+ds4: CUDA1 DS4_PREFILL_CPU: a streamed expert 1.90-1.90 ms at its 7.0 GB/s link (DS4_PREFILL_CPU_EXPERT_MS sets one for every GPU)
+ds4: CUDA2 prompt slabs: the attention 512 rows, the dense weights' FP16 scratch 32 MB
+ds4: CUDA2 DS4_PREFILL_CPU: a streamed expert 1.90-1.90 ms at its 7.0 GB/s link (DS4_PREFILL_CPU_EXPERT_MS sets one for every GPU)
+ds4: CUDA3 prompt slabs: the attention 512 rows, the dense weights' FP16 scratch 32 MB
+ds4: CUDA3 DS4_PREFILL_CPU: a streamed expert 1.00-1.20 ms at its 11.2 GB/s link (DS4_PREFILL_CPU_EXPERT_MS sets one for every GPU)
+ds4: CPU lane: EXL3 codebook products in 16-bit lanes on (DS4_CPU_W16)
+ds4: CPU lane: 28 threads, MXFP4 rows avx2 ()
+ds4: CUDA0 at the expert plan: 8540 MiB free, 254 MiB gone to others since the start
+ds4: group 0 (1 GPUs): 6.44 GB a member for experts, 626 of 4224 in VRAM
+ds4: CUDA1 at the expert plan: 5669 MiB free, 212 MiB gone to others since the start
+ds4: group 1 (1 GPUs): 5.14 GB a member for experts, 385 of 3072 in VRAM
+ds4: CUDA2 at the expert plan: 5455 MiB free, 210 MiB gone to others since the start
+ds4: group 2 (1 GPUs): 4.91 GB a member for experts, 368 of 3072 in VRAM
+ds4: CUDA3 at the expert plan: 8695 MiB free, 313 MiB gone to others since the start
+ds4: group 3 (1 GPUs): 8.31 GB a member for experts, 652 of 5376 in VRAM
+ds4: CUDA0 lends the prompt path up to 2.81 GB of its experts' VRAM (23 slots a layer+ring+fixed) while a prompt runs: chunks of up to 8384 tokens
+ds4: CUDA1 lends the prompt path up to 2.66 GB of its experts' VRAM (25 slots a layer+ring+fixed) while a prompt runs: chunks of up to 8384 tokens
+ds4: CUDA2 lends the prompt path up to 2.77 GB of its experts' VRAM (26 slots a layer+ring+fixed) while a prompt runs: chunks of up to 8384 tokens
+ds4: CUDA3 lends the prompt path up to 2.70 GB of its experts' VRAM (15 slots a layer+ring+fixed) while a prompt runs: chunks of up to 8384 tokens
+ds4: DS4_RECENT_FIT=2, each layer:
+  layer 0: 48 slots - 19 statics, 28 recent, 1 spare (the default rule: 48 slots - 19 statics, 28 recent)
+ds4: NUMA expert allocations use MPOL_BIND (DS4_MBIND_BIND=1)
+  layer 1: 58 slots - 29 statics, 28 recent, 1 spare (the default rule: 58 slots - 29 statics, 28 recent)
+  layer 2: 47 slots - 18 statics, 28 recent, 1 spare (the default rule: 47 slots - 18 statics, 28 recent)
+  layer 3: 50 slots - 21 statics, 28 recent, 1 spare (the default rule: 50 slots - 21 statics, 28 recent)
+  layer 4: 45 slots - 16 statics, 28 recent, 1 spare (the default rule: 45 slots - 16 statics, 28 recent)
+  layer 5: 44 slots - 15 statics, 28 recent, 1 spare (the default rule: 44 slots - 15 statics, 28 recent)
+  layer 6: 54 slots - 25 statics, 28 recent, 1 spare (the default rule: 54 slots - 25 statics, 28 recent)
+  layer 7: 56 slots - 27 statics, 28 recent, 1 spare (the default rule: 56 slots - 27 statics, 28 recent)
+  layer 8: 44 slots - 15 statics, 28 recent, 1 spare (the default rule: 44 slots - 15 statics, 28 recent)
+  layer 9: 53 slots - 24 statics, 28 recent, 1 spare (the default rule: 53 slots - 24 statics, 28 recent)
+  layer 10: 46 slots - 17 statics, 28 recent, 1 spare (the default rule: 46 slots - 17 statics, 28 recent)
+  layer 11: 49 slots - 20 statics, 28 recent, 1 spare (the default rule: 49 slots - 20 statics, 28 recent)
+  layer 12: 46 slots - 17 statics, 28 recent, 1 spare (the default rule: 46 slots - 17 statics, 28 recent)
+  layer 13: 46 slots - 17 statics, 28 recent, 1 spare (the default rule: 46 slots - 17 statics, 28 recent)
+  layer 14: 47 slots - 18 statics, 28 recent, 1 spare (the default rule: 47 slots - 18 statics, 28 recent)
+  layer 15: 43 slots - 14 statics, 28 recent, 1 spare (the default rule: 43 slots - 14 statics, 28 recent)
+  layer 16: 48 slots - 19 statics, 28 recent, 1 spare (the default rule: 48 slots - 19 statics, 28 recent)
+  layer 17: 44 slots - 15 statics, 28 recent, 1 spare (the default rule: 44 slots - 15 statics, 28 recent)
+  layer 18: 56 slots - 27 statics, 28 recent, 1 spare (the default rule: 56 slots - 27 statics, 28 recent)
+  layer 19: 64 slots - 35 statics, 28 recent, 1 spare (the default rule: 64 slots - 35 statics, 28 recent)
+  layer 20: 50 slots - 21 statics, 28 recent, 1 spare (the default rule: 50 slots - 21 statics, 28 recent)
+  layer 21: 58 slots - 29 statics, 28 recent, 1 spare (the default rule: 58 slots - 29 statics, 28 recent)
+  layer 22: 65 slots - 36 statics, 28 recent, 1 spare (the default rule: 65 slots - 36 statics, 28 recent)
+  layer 23: 54 slots - 25 statics, 28 recent, 1 spare (the default rule: 54 slots - 25 statics, 28 recent)
+  layer 24: 53 slots - 24 statics, 28 recent, 1 spare (the default rule: 53 slots - 24 statics, 28 recent)
+  layer 25: 52 slots - 23 statics, 28 recent, 1 spare (the default rule: 52 slots - 23 statics, 28 recent)
+  layer 26: 46 slots - 17 statics, 28 recent, 1 spare (the default rule: 46 slots - 17 statics, 28 recent)
+  layer 27: 42 slots - 13 statics, 28 recent, 1 spare (the default rule: 42 slots - 13 statics, 28 recent)
+  layer 28: 46 slots - 17 statics, 28 recent, 1 spare (the default rule: 46 slots - 17 statics, 28 recent)
+  layer 29: 52 slots - 23 statics, 28 recent, 1 spare (the default rule: 52 slots - 23 statics, 28 recent)
+  layer 30: 41 slots - 12 statics, 28 recent, 1 spare (the default rule: 41 slots - 12 statics, 28 recent)
+  layer 31: 41 slots - 12 statics, 28 recent, 1 spare (the default rule: 41 slots - 12 statics, 28 recent)
+  layer 32: 39 slots - 10 statics, 28 recent, 1 spare (the default rule: 39 slots - 10 statics, 28 recent)
+  layer 33: 47 slots - 18 statics, 28 recent, 1 spare (the default rule: 47 slots - 18 statics, 28 recent)
+  layer 34: 44 slots - 15 statics, 28 recent, 1 spare (the default rule: 44 slots - 15 statics, 28 recent)
+  layer 35: 41 slots - 12 statics, 28 recent, 1 spare (the default rule: 41 slots - 12 statics, 28 recent)
+  layer 36: 39 slots - 10 statics, 28 recent, 1 spare (the default rule: 39 slots - 10 statics, 28 recent)
+  layer 37: 44 slots - 15 statics, 28 recent, 1 spare (the default rule: 44 slots - 15 statics, 28 recent)
+  layer 38: 40 slots - 11 statics, 28 recent, 1 spare (the default rule: 40 slots - 11 statics, 28 recent)
+  layer 39: 53 slots - 24 statics, 28 recent, 1 spare (the default rule: 53 slots - 24 statics, 28 recent)
+  layer 40: 32 slots - 31 statics, 0 recent, 1 spare (the default rule: 32 slots - 31 statics, 0 recent)
+  layer 41: 32 slots - 31 statics, 0 recent, 1 spare (the default rule: 32 slots - 31 statics, 0 recent)
+  layer 42: 32 slots - 31 statics, 0 recent, 1 spare (the default rule: 32 slots - 31 statics, 0 recent)
+ds4: host experts NUMA bind (DS4_PACKED_INTERLEAVE=3): 43/43 layers GPU-local (node0: 88.3 GB, node1: 105.3 GB)
+ds4: DS4_RECENT_FIT=2: every layer keeps its whole recent set or none can (DS4_RECENT 28), 868 experts stay in VRAM (the default: 868)
+ds4: DSpark block 0: 32 of its 128 experts' slots in VRAM, at most 32 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 1: 32 of its 128 experts' slots in VRAM, at most 32 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: DSpark block 2: 32 of its 128 experts' slots in VRAM, at most 32 (DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane
+ds4: loading 15744 experts (regions up to 17.7 MB, blobs up to 17.7 MB)
+ds4: experts 0 / 15744 (0.0 GB, 0.06 GB/s)
+ds4: experts 1024 / 15744 (13.4 GB, 0.79 GB/s)
+[maya] still starting (40 s) - please wait ...
+ds4: experts 2048 / 15744 (26.6 GB, 0.80 GB/s)
+[maya] still starting (60 s) - please wait ...
+ds4: experts 3072 / 15744 (39.9 GB, 0.80 GB/s)
+[maya] still starting (80 s) - please wait ...
+ds4: experts 4096 / 15744 (53.2 GB, 0.80 GB/s)
+[maya] still starting (100 s) - please wait ...
+ds4: experts 5120 / 15744 (66.5 GB, 0.80 GB/s)
+[maya] still starting (120 s) - please wait ...
+ds4: experts 6144 / 15744 (79.8 GB, 0.80 GB/s)
+ds4: experts 7168 / 15744 (93.1 GB, 0.80 GB/s)
+[maya] still starting (140 s) - please wait ...
+ds4: experts 8192 / 15744 (106.4 GB, 0.80 GB/s)
+[maya] still starting (160 s) - please wait ...
+ds4: experts 9216 / 15744 (119.7 GB, 0.80 GB/s)
+[maya] still starting (180 s) - please wait ...
+ds4: experts 10240 / 15744 (133.0 GB, 0.80 GB/s)
+[maya] still starting (200 s) - please wait ...
+ds4: experts 11264 / 15744 (146.3 GB, 0.80 GB/s)
+ds4: experts 12288 / 15744 (159.4 GB, 0.80 GB/s)
+[maya] still starting (220 s) - please wait ...
+ds4: experts 13312 / 15744 (172.6 GB, 0.80 GB/s)
+[maya] still starting (240 s) - please wait ...
+ds4: experts 14336 / 15744 (185.8 GB, 0.80 GB/s)
+[maya] still starting (260 s) - please wait ...
+ds4: experts 15360 / 15744 (199.0 GB, 0.80 GB/s)
+EXL3 CPU lane: MAYA_EXL3_AVX2_SHUF=1, the AVX2 tier's byte-aligned windows by byte shuffles: start check 0 of 152064 outputs differ - on
+ds4: DS4_PREFILL_CPU: the CPU lane 0.2694 ms a call + 0.0870 a row (layer 0: 64 experts of one row, 32 of four, the fastest of 5 passes each - the slowest 0.3609 / 0.6269 ms a call), the GPUs idle: the first prompts' own lane times correct it (DS4_PREFILL_CPU_ROW_MS sets a row's time alone)
+[maya] still starting (280 s) - please wait ...
+ds4: CPU lane's experts pinned in 20.7 s (8 threads)
+ds4: CUDA0 HC fuse check: 18 runs (layers 0 2 25; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA1 HC fuse check: 18 runs (layers 5 8 28; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA2 HC fuse check: 18 runs (layers 10 14 31; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA3 HC fuse check: 18 runs (layers 15 20 39; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA0 HC fuse check (16 rows): 18 runs (layers 0 2 25; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA1 HC fuse check (16 rows): 18 runs (layers 5 8 28; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA2 HC fuse check (16 rows): 18 runs (layers 10 14 31; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA3 HC fuse check (16 rows): 18 runs (layers 15 20 39; attention and FFN; random / edges / ties): pre, post, comb, the pre copy, x (x as F32: an EXL3 pack's GEMVs take it so) the old kernels' bit for bit, all finite, every guard intact (DS4_HC_FUSE=2)
+ds4: CUDA0 HC msn check (1 rows): 12 runs (layers 0 25; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA1 HC msn check (1 rows): 12 runs (layers 5 28; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA2 HC msn check (1 rows): 12 runs (layers 10 31; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA3 HC msn check (1 rows): 12 runs (layers 15 39; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA0 HC msn check (3 rows): 12 runs (layers 0 25; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA1 HC msn check (3 rows): 12 runs (layers 5 28; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA2 HC msn check (3 rows): 12 runs (layers 10 31; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA3 HC msn check (3 rows): 12 runs (layers 15 39; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA0 HC msn check (16 rows): 12 runs (layers 0 25; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA1 HC msn check (16 rows): 12 runs (layers 5 28; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA2 HC msn check (16 rows): 12 runs (layers 10 31; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA3 HC msn check (16 rows): 12 runs (layers 15 39; attention and FFN; random / edges / large): the mixes, pre, post, comb, the pre copy, x the two launches' bit for bit (DS4_HC_MSN)
+ds4: CUDA0 route fuse check: 11 runs (gates of layers 0 24 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE)
+ds4: CUDA1 route fuse check: 11 runs (gates of layers 5 27 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE)
+ds4: CUDA2 route fuse check: 11 runs (gates of layers 10 30 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE)
+ds4: CUDA3 route fuse check: 11 runs (gates of layers 15 38 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE)
+ds4: CUDA0 DS4_DECODE_TRIM check: copy_regions (4 regions, 1 .. 4099 floats) the runtime copies' bytes, every guard intact
+ds4: CUDA1 DS4_DECODE_TRIM check: copy_regions (4 regions, 1 .. 4099 floats) the runtime copies' bytes, every guard intact
+ds4: CUDA2 DS4_DECODE_TRIM check: copy_regions (4 regions, 1 .. 4099 floats) the runtime copies' bytes, every guard intact
+ds4: CUDA3 DS4_DECODE_TRIM check: copy_regions (4 regions, 1 .. 4099 floats) the runtime copies' bytes, every guard intact
+ds4: DS4_DECODE_TRIM check: the drafter's hand-offs by xfer, 12 device pairs (both regions, 1311232 + 327680 bytes): every row as put
+ds4: CUDA0 route fuse check (3 rows): 11 runs (gates of layers 0 24 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA1 route fuse check (3 rows): 11 runs (gates of layers 5 27 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA2 route fuse check (3 rows): 11 runs (gates of layers 10 30 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA3 route fuse check (3 rows): 11 runs (gates of layers 15 38 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA0 route fuse check (16 rows): 11 runs (gates of layers 0 24 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA1 route fuse check (16 rows): 11 runs (gates of layers 5 27 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA2 route fuse check (16 rows): 11 runs (gates of layers 10 30 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: CUDA3 route fuse check (16 rows): 11 runs (gates of layers 15 38 and their next; the routing: real, tied, past 20 and negative logits, the request's x copied and not, the image bias off / on / given and off, n 257, m 1 .. 16): both logits, the picks, weights, plan and the whole request the old launches' bit for bit, all finite, every guard intact (DS4_ROUTE_FUSE=2)
+ds4: exl3 stream mode=2: 40 trunk layers, owner_max=0 (slots=2, zero=0), peer_max=[2,1,1,2], ce=0(sync=0), overlap=0, numa_peer=1, prefetch=[2,1,1,2](min_tok=1, probe=0), max_blob=13.32 MB, cpu_ms=0.380, peer_ovh=0.150, owner_ovh=0.000
+ds4 smcopy: 10 boundary inputs on SM copies (window embedding rows, Engram rows, drafter embedding rows, drafter block hand-off, drafter head rows, drafter markov inputs, drafter seed taps, verify draft ids, penalty rows, logprob ids; at most 16 blocks of 256 threads, pinned host memory read in place); on the copy engines still: the copies back, a sampled verify's draft lists (pageable), the cache's swaps and fills
+ds4: loaded in 297.5 s
+ds4: abliteration: /home/gopi/maya-ds4-1214-rnd/ds4-1214-ablate-r25.gguf direction.1, scale 3, projected out of every layer's attention and MoE writes
+ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 8.14 GB (333 of 4224 in VRAM), caches 0.58 GB, 310 MiB free
+ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 5.13 GB (153 of 3072 in VRAM), caches 0.73 GB, 351 MiB free
+ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.90 GB (136 of 3072 in VRAM), caches 0.65 GB, 351 MiB free
+ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 8.31 GB (246 of 5376 in VRAM), caches 0.54 GB, 297 MiB free
+ds4: 14876 routed experts on the CPU lane (193.1 GB of RAM, 1 NUMA parts), 28 threads
+ds4: abliteration: /home/gopi/maya-ds4-1214-rnd/ds4-1214-ablate-r25.gguf direction.1, scale 3, projected out of every layer's attention and MoE writes
+ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 8.14 GB (333 of 4224 in VRAM), caches 0.58 GB, 310 MiB free
+ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 5.13 GB (153 of 3072 in VRAM), caches 0.73 GB, 351 MiB free
+ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.90 GB (136 of 3072 in VRAM), caches 0.65 GB, 351 MiB free
+ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 8.31 GB (246 of 5376 in VRAM), caches 0.54 GB, 297 MiB free
+ds4: 14876 routed experts on the CPU lane (193.1 GB of RAM, 1 NUMA parts), 28 threads
+ds4: the prompt path's GEMMs warmed up on 4 GPUs in 1 ms
+maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the same tokens)
+maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT
+[maya] images: the model's vision tower runs in the engine (GPU 0: none between pictures, ~318 MiB while one is read, lent by expert slots), up to 1024 tokens a picture
+[maya] thinking level when a request names none: max
+[maya] thinking budget: unlimited (model closes </think> itself)
+[maya] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:18080/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 1048576 tokens, images on)
+       open http://127.0.0.1:18080/ in a browser to chat; close this window to stop the model
+ds4: prompt skip: layers 20-39 from CUDA3, 990 early rows KV-only, 128 kept
+ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (1118 tokens max), live <= 53664 / 81344077 rows, zone 0 KiB, up to 6.8 MiB scratch/layer
+ds4: CUDA0 prompt attention on the tensor cores (sm_86)
+ds4: CUDA1 prompt attention on the tensor cores (sm_120)
+ds4: CUDA2 prompt attention on the tensor cores (sm_120)
+ds4: CUDA3 prompt attention on the tensor cores (sm_86)
+maya ds4 serve: prompt read: 1118 tokens in 5.3 s; VRAM free CUDA0 0.3 of 11.6, CUDA1 0.3 of 7.5, CUDA2 0.3 of 7.5, CUDA3 0.3 of 11.6 GB before, 0.3, 0.3, 0.3, 0.3 after
+[maya] reading the prompt: 1,118 of 1,118 tokens, 5 s so far
+[maya] thinking: 16 of max 128 tokens, 16.1 tok/s, 6 s
+[maya] thinking: 28 of max 128 tokens, 13.6 tok/s, 7 s
+[maya] thinking: 48 of max 128 tokens, 15.4 tok/s, 8 s
+[maya] thinking: 69 of max 128 tokens, 16.5 tok/s, 10 s
+[maya] thinking: 86 of max 128 tokens, 16.4 tok/s, 11 s
+[maya] thinking: 104 of max 128 tokens, 16.7 tok/s, 12 s
+[maya] thinking: 124 of max 128 tokens, 17.1 tok/s, 13 s
+maya ds4 serve: prompt 1118 tokens = 0 reused + 1118 read in 5352 ms (208.9 tok/s), 128 generated in 7483 ms (17.11 tok/s); CPU lane 6.4% of the experts
+maya ds4 serve: drafts 64 of 81 kept (DSpark 55 of 60); per position (kept / reached): 1: 31/35 89% 2: 11/12 92% 3: 9/9 100% 4: 6/6 100% 5: 5/5 100% 6: 1/1 100% 7: 1/1 100% 8: 0/1 0%
+maya ds4 serve: drafter experts: 2205 picks, 135 of them on the CPU lane (this request's decode; DS4_DRAFT_VRAM)
+maya ds4 serve: prompt lookup: 3 rounds (0 without a draft), 9 of its 21 drafts kept (in the above)
+maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: alone ctx<8K: 1:78.3(14) 2:104.1(22) 3:160.4(3) 4:203.5(3) 5:235.6(1) 6:233.6(5) 16:553.5(1)
+[maya] done: 128 tokens in 13 s (17.1 tok/s) (length, cancel=False), expert cache 67.5% hit
+maya ds4 serve: prompt read: 42 tokens in 1.7 s; VRAM free CUDA0 0.3 of 11.6, CUDA1 0.3 of 7.5, CUDA2 0.3 of 7.5, CUDA3 0.3 of 11.6 GB before, 0.3, 0.3, 0.3, 0.3 after
+[maya] reading the prompt: 42 of 42 tokens, 2 s so far
+[maya] thinking: 22 of max 128 tokens, 22.4 tok/s, 3 s
+[maya] thinking: 41 of max 128 tokens, 19.8 tok/s, 4 s
+[maya] thinking: 68 of max 128 tokens, 21.9 tok/s, 5 s
+[maya] thinking: 88 of max 128 tokens, 21.0 tok/s, 6 s
+[maya] thinking: 107 of max 128 tokens, 20.4 tok/s, 7 s
+maya ds4 serve: prompt 42 tokens = 0 reused + 42 read in 1729 ms (24.3 tok/s), 128 generated in 6120 ms (20.92 tok/s); CPU lane 27.0% of the experts
+maya ds4 serve: drafts 50 of 57 kept (DSpark 48 of 55); per position (kept / reached): 1: 32/39 82% 2: 5/5 100% 3: 5/5 100% 4: 5/5 100% 5: 3/3 100%
+maya ds4 serve: drafter experts: 2610 picks, 159 of them on the CPU lane (this request's decode; DS4_DRAFT_VRAM)
+maya ds4 serve: prompt lookup: 2 rounds (0 without a draft), 2 of its 2 drafts kept (in the above)
+maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: alone ctx<8K: 1:63.8(33) 2:84.1(56) 3:160.4(3) 4:203.5(3) 5:171.2(3) 6:218.0(8) 16:553.5(1)
+[maya] done: 128 tokens in 8 s (20.9 tok/s) (length, cancel=False), expert cache 77.7% hit
+[maya] stopping (SIGTERM): the engine ends
+[maya] the GPU readings' NVML reader stopped (its pipe broke ([Errno 32] Broken pipe): it had ended, killed by SIGTERM); starting it again
+[maya] the engine did not end within 50 s: stopped

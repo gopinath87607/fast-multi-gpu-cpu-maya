@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash 2.9bpw 1M RAM-pin Expert Cache / Prefetch A/B Sweep (2026-12-25)
+# DeepSeek-V4.1-Flash 2.9bpw 1M RAM-pin Expert Cache / Prefetch / LEND=3 A/B Sweep (2026-12-25)
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 
 run1_baseline                | slots=1781 | pin=22.2 s | cc=17.81(73.0%) cw=18.65(73.5%) oc=18.04(73.7%) ma=21.60(76.4%) | mean=19.02 | pp=111.7/296.5/679.9
@@ -13,3 +13,6 @@ run9_lazy_ro_pf_tuned        | slots=1784 | pin=21.7 s | cc=17.92(73.6%) cw=19.4
 run10_eager_ce2_pf_smart     | slots=1700 | pin=22.4 s | cc=18.28(75.2%) cw=21.23(75.1%) oc=18.04(76.1%) ma=23.39(79.0%) | mean=20.23 | pp=130.2/291.2/680.0
 run11_lazy_ro_pf_pp2         | slots=1782 | pin=21.2 s | cc=17.84(75.0%) cw=21.28(75.2%) oc=19.47(77.3%) ma=23.47(79.6%) | mean=20.52 | pp=131.5/295.5/684.2
 run12_eager_ce2_pf_pp2       | slots=1698 | pin=22.2 s | cc=18.54(75.2%) cw=19.43(76.7%) oc=18.03(76.2%) ma=23.18(80.0%) | mean=19.80 | pp=125.8/293.2/674.0
+run13_lend3_all              | slots=2031 | pin=22.0 s | cc=20.10(75.5%) cw=19.44(78.7%) oc=18.42(75.5%) ma=23.89(80.0%) | mean=20.46 | pp=120.0/293.4/680.9
+run14_lend3_draft48          | slots=2009 | pin=20.9 s | cc=18.82(76.2%) cw=19.22(78.0%) oc=18.94(78.3%) ma=23.62(79.7%) | mean=20.15 | pp=120.1/286.6/672.2
+run15_lend3_rec32            | slots=2031 | pin=22.9 s | cc=18.72(76.7%) cw=19.61(79.1%) oc=19.20(78.4%) ma=23.88(80.2%) | mean=20.35 | pp=119.8/288.6/680.5

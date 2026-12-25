@@ -263,4 +263,8 @@ All P1–P4 optimizations plus parallel startup pinning were implemented in [ds4
     - `ocean`: `18.04 → 19.47 tok/s` (**+7.9%**)
     - `math_long`: `21.60 → 23.47 tok/s` (**+8.7%**)
     - `prefill_2k / 10k`: `296.5 / 679.9 → 295.5 / 684.2 tok/s`
+- **Follow-up: `DS4_EXL3_LEND=3` (`c.ring` + `c.own` fixed prefill buffers lent inside `Dev::tail`) + `DS4_RECENT=32`**:
+  - Reclaimed **`~2.8 GB`** of idle prefill-only VRAM (`c.ring` `1.41 GB` + fixed part-1 chunk slabs `~1.4 GB`), growing total VRAM expert capacity from **`1,782 → 2,031` slots (+249 slots, +14.0%; `CUDA0` +66, `CUDA1` +60, `CUDA2` +63, `CUDA3` +60)** while keeping `8,384` chunk size, `24/28/28/24` ring, and `n_main` prefill resident floor unchanged (vision automatically uses `kVisTail`).
+  - Pairing `DS4_EXL3_LEND=3` with `DS4_RECENT=32` keeps **708 permanent static slots + 1,280 dynamic recent slots**, lifting 4-prompt mean VRAM hit to **`78.60%`** (`80.2%` on `math_long`), cutting CPU-lane call time **`-9.5%`** (`1.312 → 1.187 ms/call`), and dropping verification latency to **`81.68 ms/round`** (`2r: 90.8 ms`, `3r: 110.9 ms`, `4r: 125.6 ms`, `5r: 129.7 ms`).
+  - Verified **100% bit-exact** across chunked prefill lend/restore with `DS4_CHECK_LEND=1` + `MAYA_DS4_LOAD_CHECKS=1` (`0` mismatches, `VmSwap: 0 kB`, `294 / 340 / 340 / 281 MiB` free VRAM).
 - Updated production config: [maya-ds4-1214-1m-rampin.json](../maya-ds4-1214-1m-rampin.json) and [DS4-SPEED-OPT.md](../docs/DS4-SPEED-OPT.md).

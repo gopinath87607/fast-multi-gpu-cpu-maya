@@ -1,0 +1,242 @@
+{
+  "tag": "run13_lend3_all",
+  "env_overrides": [
+    "DS4_EXL3_LEND=3"
+  ],
+  "prompts": [
+    {
+      "name": "code_cold",
+      "wall_s": 30.126,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 512,
+        "total_tokens": 1069,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft complete production-quality C++20 header implementing MPSC ring buffer. Need infer design. Need answer likely code + proof. Need be careful. User repeated context 5 times maybe emphasis. Need implement robust MPSC ring buffer fixed-size 64-byte cacheline aligned descriptors, monotonic ",
+      "prompt_toks": 557,
+      "reused_toks": 0,
+      "read_toks": 557,
+      "pp_ms": 4640,
+      "pp_tps": 120.0,
+      "gen_toks": 512,
+      "tg_ms": 25473,
+      "tg_tps": 20.1,
+      "cpu_pct": 15.9,
+      "hit_pct": 75.5,
+      "drafts_kept": 261,
+      "drafts_tot": 340,
+      "dspark_kept": 250,
+      "dspark_tot": 305
+    },
+    {
+      "name": "code_warm",
+      "wall_s": 26.453,
+      "usage": {
+        "prompt_tokens": 557,
+        "completion_tokens": 512,
+        "total_tokens": 1069,
+        "prompt_tokens_details": {
+          "cached_tokens": 556
+        }
+      },
+      "sample": "We need craft complete production-quality C++20 header implementing MPSC ring buffer. Need infer design. Need answer likely code + proof. Need be careful. User repeated context 5 times maybe emphasis. Need implement robust MPSC ring buffer fixed-size 64-byte cacheline aligned descriptors, monotonic ",
+      "prompt_toks": 557,
+      "reused_toks": 556,
+      "read_toks": 1,
+      "pp_ms": 104,
+      "pp_tps": 9.6,
+      "gen_toks": 512,
+      "tg_ms": 26342,
+      "tg_tps": 19.44,
+      "cpu_pct": 21.4,
+      "hit_pct": 78.7,
+      "drafts_kept": 167,
+      "drafts_tot": 212,
+      "dspark_kept": 165,
+      "dspark_tot": 209
+    },
+    {
+      "name": "ocean",
+      "wall_s": 31.126,
+      "usage": {
+        "prompt_tokens": 330,
+        "completion_tokens": 512,
+        "total_tokens": 842,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft detailed well-structured scientific essay. Need explain how mesoscale eddies, geothermal seafloor heating, abyssal mixing sustain global overturning circulation, and paleoclimate sediment proxies reconstruct past slowdowns. Need likely integrate. Need be scientifically accurate nuanced",
+      "prompt_toks": 330,
+      "reused_toks": 0,
+      "read_toks": 330,
+      "pp_ms": 3322,
+      "pp_tps": 99.3,
+      "gen_toks": 512,
+      "tg_ms": 27795,
+      "tg_tps": 18.42,
+      "cpu_pct": 17.7,
+      "hit_pct": 75.5,
+      "drafts_kept": 159,
+      "drafts_tot": 195,
+      "dspark_kept": 159,
+      "dspark_tot": 195
+    },
+    {
+      "name": "math_long",
+      "wall_s": 45.723,
+      "usage": {
+        "prompt_tokens": 145,
+        "completion_tokens": 1024,
+        "total_tokens": 1169,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need craft solve. Need be careful. Need parse.\n\np odd prime. S monic cubic polynomials over F_p degree 3 no roots in F_p. Need 1 |S| exact two independent methods inclusion-exclusion and Frobenius orbits in F_{p^3}. 2 exact sum x^2 coefficients over all f in S, prove whether sum constant terms al",
+      "prompt_toks": 145,
+      "reused_toks": 0,
+      "read_toks": 145,
+      "pp_ms": 2850,
+      "pp_tps": 50.9,
+      "gen_toks": 1024,
+      "tg_ms": 42864,
+      "tg_tps": 23.89,
+      "cpu_pct": 18.0,
+      "hit_pct": 80.0,
+      "drafts_kept": 570,
+      "drafts_tot": 684,
+      "dspark_kept": 569,
+      "dspark_tot": 682
+    },
+    {
+      "name": "prefill_2k",
+      "wall_s": 8.549,
+      "usage": {
+        "prompt_tokens": 2230,
+        "completion_tokens": 16,
+        "total_tokens": 2246,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need answer. Need parse: All sections identical? User gives Section 1",
+      "prompt_toks": 2230,
+      "reused_toks": 0,
+      "read_toks": 2230,
+      "pp_ms": 7601,
+      "pp_tps": 293.4,
+      "gen_toks": 16,
+      "tg_ms": 936,
+      "tg_tps": 17.09,
+      "cpu_pct": 0.6,
+      "hit_pct": 61.5,
+      "drafts_kept": 8,
+      "drafts_tot": 10,
+      "dspark_kept": 8,
+      "dspark_tot": 10
+    },
+    {
+      "name": "prefill_10k",
+      "wall_s": 17.476,
+      "usage": {
+        "prompt_tokens": 11315,
+        "completion_tokens": 16,
+        "total_tokens": 11331,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "sample": "We need answer. Need identify final section = Section 98 same text. Primary",
+      "prompt_toks": 11315,
+      "reused_toks": 0,
+      "read_toks": 11315,
+      "pp_ms": 16617,
+      "pp_tps": 680.9,
+      "gen_toks": 16,
+      "tg_ms": 827,
+      "tg_tps": 19.35,
+      "cpu_pct": 0.1,
+      "hit_pct": 71.4,
+      "drafts_kept": 8,
+      "drafts_tot": 11,
+      "dspark_kept": 8,
+      "dspark_tot": 11
+    }
+  ],
+  "load_wall_s": 362.13,
+  "pin_s": 22.0,
+  "engine_load_s": 46.8,
+  "dma_gbps_0": 10.0,
+  "dma_gbps_1": 7.0,
+  "dma_gbps_2": 6.9,
+  "dma_gbps_3": 11.1,
+  "x3s_lines": [
+    "ds4: host experts NUMA bind (DS4_PACKED_INTERLEAVE=3): 43/43 layers GPU-local (node0: 88.3 GB, node1: 105.3 GB)",
+    "ds4: exl3 stream mode=2: 40 trunk layers, owner_max=0 (slots=2, zero=0), peer_max=[2,1,1,2], ce=0(sync=0), overlap=0, numa_peer=1, prefetch=[2,1,1,2](min_tok=1, probe=0), max_blob=13.32 MB, cpu_ms=0.380, peer_ovh=0.150, owner_ovh=0.000",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (557 tokens max), live <= 26736 / 81344077 rows, zone 0 KiB, up to 3.4 MiB scratch/layer",
+    "ds4: exl3 stream: 5536 reqs (5169 cpu), 23569 ex: owner=0 peer=1103 pf_hit=2252 (14% gpu); cpu 1.590 ms/call 0.392 ms/unit (now 0.392)",
+    "ds4: exl3 prefetch: 4369 wins, 18201 misses (11877=65.3% in ahead), issued=4404 (busy_skip=301), hits=2252 (prec=51.1%, recall=12.4%, ready=100.0%, tail=0, unready_skip=1135), saved 3231 tok-ex (12.9% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 394 jobs 437 ex wait 0.040 ms/job | gpu 3.247 ms/job (4.41 GB/s eff, loc=3.90[54] rem=4.51[340], sm=10.80 dma=5.19)",
+    "ds4: exl3 stream peer CUDA1: 231 jobs 231 ex wait 0.034 ms/job | gpu 3.551 ms/job (3.62 GB/s eff, loc=3.27[75] rem=3.82[156], sm=5.90 dma=3.70)",
+    "ds4: exl3 stream peer CUDA2: 208 jobs 208 ex wait 0.037 ms/job | gpu 3.441 ms/job (3.72 GB/s eff, loc=4.05[171] rem=2.72[37], sm=5.90 dma=3.93)",
+    "ds4: exl3 stream peer CUDA3: 206 jobs 227 ex wait 0.053 ms/job | gpu 3.771 ms/job (3.85 GB/s eff, loc=4.73[122] rem=2.99[84], sm=10.80 dma=4.13)",
+    "ds4: exl3 stream: 8760 reqs (7785 cpu), 29203 ex: owner=0 peer=968 pf_hit=3082 (14% gpu); cpu 1.331 ms/call 0.394 ms/unit (now 0.385)",
+    "ds4: exl3 prefetch: 7008 wins, 23199 misses (14496=62.5% in ahead), issued=6603 (busy_skip=534), hits=3082 (prec=46.7%, recall=13.3%, ready=100.0%, tail=0, unready_skip=1739), saved 4030 tok-ex (13.6% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 402 jobs 423 ex wait 0.045 ms/job | gpu 3.020 ms/job (4.52 GB/s eff, loc=3.85[39] rem=4.61[363], sm=10.80 dma=5.04)",
+    "ds4: exl3 stream peer CUDA1: 192 jobs 192 ex wait 0.074 ms/job | gpu 3.873 ms/job (3.35 GB/s eff, loc=2.94[84] rem=3.76[108], sm=5.90 dma=3.66)",
+    "ds4: exl3 stream peer CUDA2: 190 jobs 190 ex wait 0.040 ms/job | gpu 3.596 ms/job (3.61 GB/s eff, loc=4.08[148] rem=2.58[42], sm=5.90 dma=4.13)",
+    "ds4: exl3 stream peer CUDA3: 154 jobs 163 ex wait 0.020 ms/job | gpu 3.840 ms/job (3.64 GB/s eff, loc=4.63[89] rem=2.80[65], sm=10.80 dma=4.33)",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (330 tokens max), live <= 15840 / 81344077 rows, zone 0 KiB, up to 2.0 MiB scratch/layer",
+    "ds4: exl3 stream: 9504 reqs (7648 cpu), 19743 ex: owner=0 peer=117 pf_hit=2222 (12% gpu); cpu 0.971 ms/call 0.401 ms/unit (now 0.385)",
+    "ds4: exl3 prefetch: 7604 wins, 15920 misses (9892=62.1% in ahead), issued=5977 (busy_skip=693), hits=2222 (prec=37.2%, recall=14.0%, ready=100.0%, tail=0, unready_skip=1894), saved 2447 tok-ex (14.0% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 98 jobs 98 ex wait 0.108 ms/job | gpu 2.381 ms/job (5.35 GB/s eff, loc=0.00[0] rem=5.35[98], sm=10.80 dma=5.57)",
+    "ds4: exl3 stream peer CUDA1: 3 jobs 3 ex wait 0.004 ms/job | gpu 3.886 ms/job (3.43 GB/s eff, loc=3.43[3] rem=0.00[0], sm=5.90 dma=3.63)",
+    "ds4: exl3 stream peer CUDA2: 11 jobs 11 ex wait 0.053 ms/job | gpu 2.942 ms/job (4.32 GB/s eff, loc=4.32[11] rem=0.00[0], sm=5.90 dma=4.24)",
+    "ds4: exl3 stream peer CUDA3: 5 jobs 5 ex wait 0.006 ms/job | gpu 2.805 ms/job (4.75 GB/s eff, loc=4.75[5] rem=0.00[0], sm=10.80 dma=4.44)",
+    "ds4: exl3 stream: 9476 reqs (8234 cpu), 28420 ex: owner=0 peer=1047 pf_hit=2914 (14% gpu); cpu 1.225 ms/call 0.394 ms/unit (now 0.392)",
+    "ds4: exl3 prefetch: 7580 wins, 22239 misses (14562=65.5% in ahead), issued=6597 (busy_skip=571), hits=2914 (prec=44.2%, recall=13.1%, ready=100.0%, tail=0, unready_skip=1947), saved 4141 tok-ex (13.6% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 481 jobs 493 ex wait 0.062 ms/job | gpu 2.843 ms/job (4.68 GB/s eff, loc=3.94[54] rem=4.79[427], sm=10.80 dma=5.41)",
+    "ds4: exl3 stream peer CUDA1: 171 jobs 171 ex wait 0.089 ms/job | gpu 3.537 ms/job (3.60 GB/s eff, loc=3.12[54] rem=3.86[117], sm=5.90 dma=3.78)",
+    "ds4: exl3 stream peer CUDA2: 182 jobs 182 ex wait 0.025 ms/job | gpu 3.184 ms/job (4.01 GB/s eff, loc=4.23[163] rem=2.81[19], sm=5.90 dma=4.33)",
+    "ds4: exl3 stream peer CUDA3: 197 jobs 201 ex wait 0.052 ms/job | gpu 3.388 ms/job (3.90 GB/s eff, loc=4.75[83] rem=3.42[114], sm=10.80 dma=4.10)",
+    "ds4: Engram prefetch: auto whole, chunk-major, 2 units, chunk 8384, ahead 1 (145 tokens max), live <= 6960 / 81344077 rows, zone 0 KiB, up to 0.9 MiB scratch/layer",
+    "ds4: exl3 stream: 8316 reqs (7251 cpu), 24482 ex: owner=0 peer=851 pf_hit=2485 (14% gpu); cpu 1.194 ms/call 0.393 ms/unit (now 0.388)",
+    "ds4: exl3 prefetch: 6653 wins, 19071 misses (12302=64.5% in ahead), issued=5804 (busy_skip=501), hits=2485 (prec=42.8%, recall=13.0%, ready=100.0%, tail=0, unready_skip=1776), saved 3202 tok-ex (13.4% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 382 jobs 387 ex wait 0.060 ms/job | gpu 2.800 ms/job (4.71 GB/s eff, loc=4.02[46] rem=4.82[336], sm=10.80 dma=4.77)",
+    "ds4: exl3 stream peer CUDA1: 132 jobs 132 ex wait 0.072 ms/job | gpu 3.522 ms/job (3.61 GB/s eff, loc=3.13[48] rem=3.94[84], sm=5.90 dma=3.82)",
+    "ds4: exl3 stream peer CUDA2: 144 jobs 144 ex wait 0.028 ms/job | gpu 3.219 ms/job (3.97 GB/s eff, loc=4.26[125] rem=2.76[19], sm=5.90 dma=4.24)",
+    "ds4: exl3 stream peer CUDA3: 186 jobs 188 ex wait 0.052 ms/job | gpu 3.237 ms/job (3.98 GB/s eff, loc=4.74[69] rem=3.62[117], sm=10.80 dma=4.23)",
+    "ds4: exl3 stream: 9170 reqs (8026 cpu), 27177 ex: owner=0 peer=790 pf_hit=2905 (14% gpu); cpu 1.211 ms/call 0.392 ms/unit (now 0.389)",
+    "ds4: exl3 prefetch: 7336 wins, 20965 misses (12542=59.8% in ahead), issued=6478 (busy_skip=584), hits=2905 (prec=44.8%, recall=13.9%, ready=100.0%, tail=0, unready_skip=1631), saved 3810 tok-ex (14.2% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 383 jobs 385 ex wait 0.062 ms/job | gpu 2.709 ms/job (4.81 GB/s eff, loc=4.04[32] rem=4.90[351], sm=10.80 dma=4.74)",
+    "ds4: exl3 stream peer CUDA1: 148 jobs 148 ex wait 0.056 ms/job | gpu 3.575 ms/job (3.63 GB/s eff, loc=3.37[76] rem=3.96[72], sm=5.90 dma=3.75)",
+    "ds4: exl3 stream peer CUDA2: 159 jobs 159 ex wait 0.029 ms/job | gpu 3.313 ms/job (3.91 GB/s eff, loc=4.24[135] rem=2.75[24], sm=5.90 dma=4.13)",
+    "ds4: exl3 stream peer CUDA3: 97 jobs 98 ex wait 0.080 ms/job | gpu 3.742 ms/job (3.52 GB/s eff, loc=4.84[31] rem=3.12[66], sm=10.80 dma=3.57)",
+    "ds4: Engram prefetch: auto whole, chunk-major, 4 units, chunk 8384, ahead 2 (2230 tokens max), live <= 107040 / 81344077 rows, zone 0 KiB, up to 13.5 MiB scratch/layer",
+    "ds4: exl3 stream: 5238 reqs (4757 cpu), 19686 ex: owner=0 peer=731 pf_hit=2144 (15% gpu); cpu 1.437 ms/call 0.387 ms/unit (now 0.383)",
+    "ds4: exl3 prefetch: 4191 wins, 15157 misses (8804=58.1% in ahead), issued=4323 (busy_skip=231), hits=2144 (prec=49.6%, recall=14.1%, ready=100.0%, tail=0, unready_skip=751), saved 2887 tok-ex (14.6% cpu-units)",
+    "ds4: exl3 stream peer CUDA0: 344 jobs 344 ex wait 0.045 ms/job | gpu 2.792 ms/job (4.67 GB/s eff, loc=4.09[32] rem=4.74[312], sm=10.80 dma=4.80)",
+    "ds4: exl3 stream peer CUDA1: 125 jobs 125 ex wait 0.079 ms/job | gpu 3.876 ms/job (3.35 GB/s eff, loc=2.92[58] rem=3.84[67], sm=5.90 dma=3.68)",
+    "ds4: exl3 stream peer CUDA2: 165 jobs 165 ex wait 0.032 ms/job | gpu 3.535 ms/job (3.69 GB/s eff, loc=4.10[136] rem=2.54[29], sm=5.90 dma=4.05)",
+    "ds4: exl3 stream peer CUDA3: 97 jobs 97 ex wait 0.031 ms/job | gpu 3.631 ms/job (3.64 GB/s eff, loc=4.85[53] rem=2.78[44], sm=10.80 dma=4.26)",
+    "ds4: Engram prefetch: auto whole, chunk-major, 6 units, chunk 8384, ahead 3 (11315 tokens max), live <= 543120 / 81344077 rows, zone 0 KiB, up to 68.4 MiB scratch/layer"
+  ],
+  "slot_lines": [
+    "ds4: group 0 (1 GPUs): 6.44 GB a member for experts, 626 of 4224 in VRAM",
+    "ds4: group 1 (1 GPUs): 5.14 GB a member for experts, 385 of 3072 in VRAM",
+    "ds4: group 2 (1 GPUs): 4.91 GB a member for experts, 368 of 3072 in VRAM",
+    "ds4: group 3 (1 GPUs): 8.31 GB a member for experts, 652 of 5376 in VRAM",
+    "ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 8.14 GB (333 of 4224 in VRAM), caches 0.58 GB, 310 MiB free",
+    "ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 5.13 GB (153 of 3072 in VRAM), caches 0.73 GB, 351 MiB free",
+    "ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.90 GB (136 of 3072 in VRAM), caches 0.65 GB, 351 MiB free",
+    "ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 8.31 GB (246 of 5376 in VRAM), caches 0.54 GB, 297 MiB free",
+    "ds4: CUDA0 layers [0, 4] and [21, 42]: weights 1.77 GB, experts 8.14 GB (333 of 4224 in VRAM), caches 0.58 GB, 310 MiB free",
+    "ds4: CUDA1 layers [5, 9] and [26, 28]: weights 0.93 GB, experts 5.13 GB (153 of 3072 in VRAM), caches 0.73 GB, 351 MiB free",
+    "ds4: CUDA2 layers [10, 14] and [29, 31]: weights 1.24 GB, experts 4.90 GB (136 of 3072 in VRAM), caches 0.65 GB, 351 MiB free",
+    "ds4: CUDA3 layers [15, 20] and [32, 39] + head: weights 2.20 GB, experts 8.31 GB (246 of 5376 in VRAM), caches 0.54 GB, 297 MiB free"
+  ]
+}

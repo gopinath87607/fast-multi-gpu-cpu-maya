@@ -24,8 +24,11 @@ Each run drops page cache for all 43 model shards, launches `build-check/maya-ds
 | `run8_nostream_p2` | P2 + `DS4_EXL3_STREAM=0` (no-stream reference) | 1,782 | 21.5 | 17.51 (69.9%) | 18.79 (72.3%) | 17.68 (69.9%) | 22.22 (73.4%) | **19.05** | 131.4 / 295.4 / 684.0 | Zero-streaming reference with P2 NUMA |
 | `run9_lazy_ro_pf_tuned` | Run 7 + `T2=4, PEER_MAX=2,1,1,2, OVH=0.05, AHEAD_EXTRA=4` | 1,784 | 21.7 | 17.92 (73.6%) | 19.41 (77.0%) | 20.32 (78.4%) | 22.79 (78.0%) | **20.11** | 128.6 / 297.1 / 686.3 | `AHEAD_EXTRA=4` diluted precision (`51%→40%`) |
 | `run10_eager_ce2_pf_smart` | P2 + `EAGER, CE=2, MAX=0, PF=2,1,1,2, SMART, T2=4, AHEAD_EXTRA=4` | 1,700 | 22.4 | 18.28 (75.2%) | 21.23 (75.1%) | 18.04 (76.1%) | 23.39 (79.0%) | **20.24** | 130.2 / 291.2 / 680.0 | -82 VRAM slots (`CUDA0` 273 MiB free) |
-| **`run11_lazy_ro_pf_pp2`** | **Winner: P2 + `LAZY=1, CE=0, MAX=0, PF=2,1,1,2, RO=1, T2=4, BP=2, PEER_MAX=2,1,1,2, OVH=0.15`** | **1,782** | **21.2** | **17.84** (75.0%) | **21.28** (75.2%) | **19.47** (77.3%) | **23.47** (79.6%) | **20.52 (+7.8%)** | **131.5 / 295.5 / 684.2** | **Active in `maya-ds4-1214-1m-rampin.json`; 0 timeouts, `VmSwap: 0 kB`** |
-| `run12_eager_ce2_pf_pp2` | P2 + `EAGER, CE=2, MAX=0, PF=2,1,1,2, SMART, T2=4, BP=2, PEER_MAX=1` | 1,698 | 22.2 | 18.54 (75.2%) | 19.43 (76.7%) | 18.03 (76.2%) | 23.18 (80.0%) | **19.80** | 125.8 / 293.2 / 674.0 | Outperformed by `run11` across decode & prefill |
+| `run11_lazy_ro_pf_pp2` | P2 + `LAZY=1, CE=0, MAX=0, PF=2,1,1,2, RO=1, T2=4, BP=2, PEER_MAX=2,1,1,2, OVH=0.15` | 1,782 | 21.2 | 17.84 (75.0%) | 21.28 (75.2%) | 19.47 (77.3%) | 23.47 (79.6%) | **20.52** (20.87 wgt) | 131.5 / 295.5 / 684.2 | `88.90 ms/rnd`, `1.289 ms` CPU/call |
+| `run12_eager_ce2_pf_pp2` | P2 + `EAGER, CE=2, MAX=0, PF=2,1,1,2, SMART, T2=4, BP=2, PEER_MAX=1` | 1,698 | 22.2 | 18.54 (75.2%) | 19.43 (76.7%) | 18.03 (76.2%) | 23.18 (80.0%) | **19.80** | 125.8 / 293.2 / 674.0 | Outperformed by `LAZY` across decode & prefill |
+| `run13_lend3_all` | Run 11 + **`DS4_EXL3_LEND=3`** (`c.ring` + fixed part-1 lent in `Dev::tail`), `RECENT=28` | **2,031** | 21.6 | **20.10** (75.5%) | 19.44 (78.7%) | 18.42 (75.5%) | **23.89** (80.0%) | **20.46** (**20.90 wgt**) | 120.0 / 293.4 / 680.9 | **+249 slots** (`868` static); `87.29 ms/rnd` (`1r: 65.7 ms`, `2r: 92.9 ms`) |
+| `run14_lend3_draft48` | Run 13 + `MAYA_DS4_DRAFT_VRAM=48` | 2,009 | 21.3 | 18.82 (76.2%) | 19.22 (78.0%) | 18.94 (78.3%) | 23.62 (79.7%) | **20.15** (20.61 wgt) | 120.1 / 286.6 / 672.2 | Traded 22 CUDA0 trunk slots; keep `DRAFT_VRAM=32` |
+| **`run15_lend3_rec32`** | **Winner (active): Run 11 + `DS4_EXL3_LEND=3` + `DS4_RECENT=32`** | **2,031** | **21.5** | **18.72** (76.7%) | **19.61** (79.1%) | **19.20** (78.4%) | **23.88** (80.2%) | **20.35** (20.81 wgt) | 119.8 / 288.6 / 680.5 | **Active in `maya-ds4-1214-1m-rampin.json`! `78.60%` mean hit, `1.187 ms` CPU/call (-9.5%), `81.68 ms/rnd` (`2r: 90.8 ms`, `3r: 110.9 ms`, `4r: 125.6 ms`, `5r: 129.7 ms`); `DS4_CHECK_LEND=1` verified bit-exact** |
 
 ## Reproducing
 
@@ -42,6 +45,7 @@ python3 benchmarks/ds4-1m/expert-cache-prefetch/bench_ds4.py \
 
 - `bench_ds4.py` — controlled cold-page-cache A/B benchmark runner.
 - `bench_ds4_live.py` — quick live-server benchmark against `http://127.0.0.1:8080`.
-- `results/summary.txt` — compact table of all 12 runs.
-- `results/run{1..12}_*.result.json` — raw structured metrics, slot allocations, and `x3s` telemetry for all 12 runs.
-- `results/final_verify_checks.txt` — full `MAYA_DS4_LOAD_CHECKS=1` bit-exact verification log on the active config.
+- `results/summary.txt` — compact table of all 15 runs.
+- `results/run{1..15}_*.result.json` — raw structured metrics, slot allocations, and `x3s` telemetry for all 15 runs.
+- `results/final_verify_checks.txt` — full `MAYA_DS4_LOAD_CHECKS=1` bit-exact verification log on Run 11 (`LEND=1`).
+- `results/final_verify_lend3.txt` — full `MAYA_DS4_LOAD_CHECKS=1` + `DS4_CHECK_LEND=1` byte-for-byte lend/restore verification log on `DS4_EXL3_LEND=3`.

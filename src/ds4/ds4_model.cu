@@ -925,6 +925,8 @@ struct Chunk {
     // member (DS4_TP_BORROW=1: each member its own part of the group's last slots, the group's members all or none)
     bool borrow = false, tp_lend = false;
     bool x3_lend = false;   // (DS4_EXL3_LEND) an EXL3 lender: the expert cache's slots lent, their experts copied back
+    bool ring_lend = false; // (DS4_EXL3_LEND>=2) c.ring also lent inside Dev::tail (reclaims ~1.4 GB = +104 decode slots)
+    bool own_lend = false;  // (DS4_EXL3_LEND>=3) fixed part-1 chunk buffers also lent inside Dev::tail (+~100 more slots)
     uint8_t* own = nullptr;
     // its largest buffers' region of its own (all of them, or a lending device's fixed part): between prompts the
     // vision tower's room for a picture (Impl::take_vis_room), zeroed again after it
@@ -3183,11 +3185,12 @@ struct Model::Impl {
     // page-cache mapping of the model files (--mmap-experts on); not on one GPU: lent there, the answers came out
     // wrong (not found yet).  Opt-in until a DeepSeek EXL3 pack has run it on our machines (a layer split that lends
     // refuses to load where its layers keep too few recent slots for the chunk)
-    bool exl3_lend_on() const {
+    int exl3_lend_level() const {
         const char* v = ds4_env("DS4_EXL3_LEND");
-        return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !pk.gguf && o.expert_cache &&
-               recent_n > 0;
+        const int lv = v != nullptr ? std::atoi(v) : 0;
+        return (lv > 0 && devs.size() > 1 && !pk.gguf && o.expert_cache && recent_n > 0) ? lv : 0;
     }
+    bool exl3_lend_on() const { return exl3_lend_level() > 0; }
     static bool tp_borrow_on() {
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
         return on(ds4_env("DS4_TP_BORROW")) && on(std::getenv("DS4_FLOW_TP"));
@@ -6304,7 +6307,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 std::vector<int> n_exp_dev(chunks.size(), 0);
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
-                    if (cp == nullptr || cp->ring == nullptr) continue;
+                    if (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend)) continue;
                     cp->stage_stride = (mr + 4095) & ~(size_t) 4095;
                     // the flow: every trunk layer of the device a GGUF's (alone or a tensor-parallel group's member)
                     bool fl = flow_on;
@@ -6331,7 +6334,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     std::vector<std::thread> sth;
                     for (size_t di = 0; di < chunks.size(); ++di) {
                         Chunk* cp = chunks[di].get();
-                        if (cp == nullptr || cp->ring == nullptr) continue;
+                        if (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend)) continue;
                         sth.emplace_back([this, cp, &s_err, di] {
                             std::string e;
                             if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, e)) s_err[di] = e;
@@ -6347,7 +6350,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 std::vector<size_t> reader_off(core_threads.size(), 0);
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
-                    if (cp == nullptr || cp->ring == nullptr) continue;
+                    if (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend)) continue;
                     const bool fl = fl_dev[di] != 0;
                     const int n_exp_max = n_exp_dev[di];
                     // the flow's readers pinned on the GPU's own node (a host of two nodes or more: left where the OS
@@ -6388,13 +6391,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 // takes the chunked path too (one pass, where windows of 16 read the CPU lane's picks again for each
                 // window, a page fault at a time) - DS4_CHUNK_MIN still overrides
                 bool all_flow = true;
-                for (const auto& cp : chunks) all_flow = all_flow && (cp == nullptr || cp->ring == nullptr || cp->flow);
+                for (const auto& cp : chunks) all_flow = all_flow && (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend) || cp->flow);
                 // (MAYA_MIXED_FRONT: its CPU lane is only the other GPU's layers, never run here - a short prompt
                 //  in windows, as on the AMD GPU alone)
                 if (all_flow && !front_only && std::getenv("DS4_CHUNK_MIN") == nullptr) chunk_min = kFlowChunkMin;
                 if (down_share()) {   // (DS4_FLOW_DOWN_SHARE: a count a (layer, expert) - the members' flows share it)
                     bool on = tp_uneven && flow_tp;
-                    for (const auto& cp : chunks) on = on && (cp == nullptr || cp->ring == nullptr || cp->flow);
+                    for (const auto& cp : chunks) on = on && (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend) || cp->flow);
                     if (on) {
                         int ne = 0;
                         for (const Layer& l : L) ne = std::max(ne, l.n_exp);
@@ -6411,7 +6414,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
                 if (down_part_env()) {   // (DS4_FLOW_DOWN_PART: an uneven split's members on the flow)
                     bool on = tp_uneven && flow_tp;
-                    for (const auto& cp : chunks) on = on && (cp == nullptr || cp->ring == nullptr || cp->flow);
+                    for (const auto& cp : chunks) on = on && (cp == nullptr || (cp->ring == nullptr && !cp->ring_lend) || cp->flow);
                     down_part = on;
                     std::fprintf(stderr, "%s", on ? "ds4: DS4_FLOW_DOWN_PART: an uneven split's members DMA only their "
                                                     "columns of each streamed expert's down, compacted where it was "
@@ -6774,6 +6777,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         return off;
     }
+    size_t borrow_need(Chunk& c, int C) const {
+        size_t b = lay_chunk(c, C, nullptr, c.own_lend ? 3 : 2);
+        if (c.ring_lend) b = align256(b) + align256((size_t) c.ring_n * c.ring_stride);
+        return b;
+    }
 
     // the default chunk where every GPU will lend the prompt path its room (a GGUF's in-place experts on the flow, each
     // layer on one GPU: Chunk::borrow) - the borrowed room is expert slots between prompts, so a larger chunk costs the
@@ -7071,12 +7079,19 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             c.tp_lend = tp_ok[di] && stride > 0;   // (DS4_TP_BORROW: lend is false here - its layers are a group's)
             c.borrow = (lend || c.tp_lend) && stride > 0;
             c.x3_lend = c.borrow && x3;
-            {   // (its own room, laid out once: all of it, or a lending device's buffers of a fixed size)
+            const int x3_lv = (c.x3_lend && !c.tp_lend) ? exl3_lend_level() : 0;
+            c.ring_lend = x3_lv >= 2;
+            c.own_lend = x3_lv >= 3;
+            if (!c.own_lend) {   // (its own room, laid out once: all of it, or a lending device's buffers of a fixed size)
                 const int part = c.borrow ? 1 : 3;
                 c.room_bytes = lay_chunk(c, chunk, nullptr, part);
                 if (!dalloc(d, c.own, c.room_bytes, err)) return false;
                 lay_chunk(c, chunk, c.own, part);
                 c.room = c.own;
+            } else {
+                c.own = nullptr;
+                c.room = nullptr;
+                c.room_bytes = 0;
             }
             if (!halloc(c.bounds_pin, 2048, err)) return false;
             if (stride > 0) {   // slots in kParts batches: by this device's link (ring_slots, #609), or DS4_RING_MB
@@ -7110,7 +7125,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     }
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
-                if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
+                if (!c.ring_lend) {
+                    if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
+                } else {
+                    c.ring = nullptr;
+                }
                 if (pcpu_cfg().on && !pcpu_cfg().exp_set) {   // (DS4_PREFILL_CPU: a streamed expert's time by this link)
                     c.pc_link = std::round(link_h2d(d) / 1e6) * 1e6;   // (in MB/s, as pcpu_save keeps it)
                     double lo = 0, hi = 0;
@@ -10206,13 +10225,22 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
             const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
-            const size_t need = lay_chunk(c, chunk, nullptr, 2);
-            if (!mixed && room_e >= 2.0 * (double) need) continue;   // (the chunk default's bound: at most half the room)
+            const size_t need = borrow_need(c, chunk);
+            const size_t need_p2 = lay_chunk(c, chunk, nullptr, 2);
+            if (!mixed && room_e >= (double) (need + need_p2)) continue;   // (keeps at least need_p2 non-lent static expert room)
             c.borrow = false;
+            c.x3_lend = false;
+            const int part = c.own_lend ? 3 : 2;
+            const size_t pbytes = lay_chunk(c, chunk, nullptr, part);
             uint8_t* rows = nullptr;
-            if (!dalloc(d, rows, need, err)) return false;
-            lay_chunk(c, chunk, rows, 2);
-            if (need > c.room_bytes) c.room = rows, c.room_bytes = need;
+            if (!dalloc(d, rows, pbytes, err)) return false;
+            lay_chunk(c, chunk, rows, part);
+            if (pbytes > c.room_bytes) c.room = rows, c.room_bytes = pbytes;
+            if (c.own_lend) c.own = rows;
+            if (c.ring_lend) {
+                if (!dalloc(d, c.ring, (size_t) c.ring_n * c.ring_stride, err)) return false;
+            }
+            c.own_lend = c.ring_lend = false;
             if (o.verbose)
                 std::fprintf(stderr, "ds4: CUDA%d keeps the prompt path's room for itself (%.2f GB): its experts' room "
                                      "(%.2f GB) holds too little to lend it\n", d.id, need / 1e9, room_e / 1e9);
@@ -10565,7 +10593,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     step += align256(unit(l));
                     min_slots = std::min(min_slots, std::min(l.n_vram, l.n_exp));
                 }
-            const size_t need = lay_chunk(c, chunk, nullptr, 2) + 256;
+            const size_t need = borrow_need(c, chunk) + 256;
             // (the first device's tail is a picture's room too, kVisTail: as many slots a layer as that takes, when it
             //  is more - the tail stays expert slots between prompts and pictures, so it costs the decode nothing)
             const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
@@ -10585,8 +10613,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                              d.id, min_slots, (double) vt.room_bytes() / (1 << 20));
             if (cap < need) {   // (a device with few VRAM slots a layer: chunks as large as its tail holds)
                 int c2 = chunk;
-                while (c2 > 256 && lay_chunk(c, c2, nullptr, 2) + 256 > cap) c2 = (c2 - 1) / 256 * 256;
-                if (lay_chunk(c, c2, nullptr, 2) + 256 > cap) {
+                while (c2 > 256 && borrow_need(c, c2) + 256 > cap) c2 = (c2 - 1) / 256 * 256;
+                if (borrow_need(c, c2) + 256 > cap) {
                     std::fprintf(stderr, "ds4: CUDA%d keeps too few experts in VRAM (%d a layer) to lend the prompt path "
                                          "its room: prompts in windows of %d\n", d.id, min_slots, kWin);
                     chunk = 0;
@@ -10614,7 +10642,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
             if (o.verbose)
                 std::fprintf(stderr, "ds4: CUDA%d lends the prompt path up to %.2f GB of its experts' VRAM (%d slots a "
-                                     "layer) while a prompt runs: chunks of up to %d tokens\n", d.id, cap / 1e9, k, chunk);
+                                     "layer%s%s) while a prompt runs: chunks of up to %d tokens\n", d.id, cap / 1e9, k,
+                             c.ring_lend ? "+ring" : "", c.own_lend ? "+fixed" : "", chunk);
         }
         // (DS4_TP_BORROW) a tensor-parallel group's lending members: one k for the group's layers (a slot past n_main
         // lies in every member's tail: sat() takes each member's xbase / xstep), each member's tail k of its own parts
@@ -27294,7 +27323,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
             const Dev& d = devs[di];
-            const size_t need = lay_chunk(*chunks[di], C, nullptr, 2);
+            const size_t need = borrow_need(*chunks[di], C);
             // (the flow streams the lent slots' experts; an EXL3 lender's are the cache's, which the streams copy from RAM)
             if (d.tail == nullptr || (!chunks[di]->flow && !chunks[di]->x3_lend) || need + 256 > d.tail_bytes) {
                 err = "the prompt path's room on CUDA" + std::to_string(d.id) + ": " + std::to_string(need >> 20) +
@@ -27327,7 +27356,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
             Chunk& c = *chunks[di];
-            const size_t need = lay_chunk(c, C, nullptr, 2);
+            const size_t need = borrow_need(c, C);
             const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
             // (DS4_LENT_RAM_GB: the experts about to be overwritten, each once: into RAM before the clear below)
             // (#884: a failed copy leaves nothing overwritten - the copies go off and the lend reads the files)
@@ -27337,7 +27366,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 err = std::string("the prompt path's room on CUDA") + std::to_string(d.id) + ": " + kLendBroken;
                 return false;
             }
-            lay_chunk(c, C, d.tail + b0, 2);
+            const size_t off_ring = align256(lay_chunk(c, C, d.tail + b0, c.own_lend ? 3 : 2));
+            if (c.ring_lend) c.ring = d.tail + b0 + off_ring;
             c.C = C;
             // (the clear writes over slots still mapped: a failure leaves them unknown - sticky, no later request runs;
             //  a device lent before this one is handed back by the caller's guard.  #884: an error it returned is
@@ -27546,6 +27576,16 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::fprintf(stderr, "ds4: the prompt path's room was not handed back (%s) - the device's state unknown; "
                                  "no further request runs\n", why.c_str());
             return false;
+        }
+        for (size_t di = 0; di < chunks.size(); ++di) {
+            if (chunks[di] == nullptr) continue;
+            Chunk& c = *chunks[di];
+            if (c.ring_lend) c.ring = nullptr;
+            if (c.own_lend) {
+                c.q = c.o = c.oa = c.iq = c.scores = c.bm = c.eg_x = c.eg_kv = nullptr;
+                c.o16 = c.oa16 = c.w16 = c.eg_x16 = nullptr;
+                c.bounds = nullptr;
+            }
         }
         struct Job {
             int layer, e;
