@@ -1474,6 +1474,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             const int T = pp_body && a == from ? (int) (body - from)
                                                : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
             const bool last = a + (size_t) T == r.ids.size();
+            if (!pp_body && T > hy4::k::kMaxWin && a + (size_t) T < body) {
+                const size_t next_a = a + (size_t) T;
+                const int next_T = (int) std::min<size_t>((size_t) C, body - next_a);
+                if (next_T > 0) m.prefetch_engram(r.ids.data(), body, (int64_t) next_a, next_T);
+            }
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;
                 break;

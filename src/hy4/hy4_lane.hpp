@@ -29,6 +29,10 @@ public:
     void parallel_for(int n, const std::function<void(int)>& f, const std::vector<int>* node_of = nullptr);
     void parallel_for_cfg(int n, const std::function<void(int)>& f, const std::vector<int>* node_of,
                           uint8_t node_mask, uint8_t worker_cap, bool caller_helps);
+    /// Lock-free per-NUMA-node dispatch: allows two callers pinned to distinct NUMA nodes (e.g. HY4_PP_NUMA
+    /// Stage 0 on Socket 0 and Stage 1 on Socket 1) to execute concurrently with zero mutex contention.
+    void parallel_for_node(int node, int n, const std::function<void(int)>& f, uint8_t worker_cap = 255,
+                           bool caller_helps = true);
     int threads() const;
     /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
     /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
@@ -40,6 +44,8 @@ public:
     int nodes() const;
     int caller_node() const;
     void active_workers_per_node(int* out, int max_nodes) const;
+    /// Returns the `from_end`-th last physical core ID belonging to NUMA node `node` (-1 if unavailable).
+    int node_core(int node, int from_end = 0) const;
     /// every worker asleep - no job for longer than the spin (between answers); false for a lane of no workers
     bool idle() const;
     /// The NUMA node of the page at p (-1: not known - not resident, or not Linux)
@@ -158,6 +164,15 @@ void bf16_cpu_rows(const uint16_t* w, int k, const float* const* x, int nt, floa
 /// Vectorized AVX2+FMA SwiGLU epilogue (exact <3e-7 minimax expf): gate[r] = silu(clamp(gate[r])) * clamp(up[r]).
 void silu_mul_rows(float* gate, const float* up, int n, float limit);
 
+/// AVX2 non-temporal streaming memcpy (bypasses L1/L2/L3 cache write-allocate RFOs when staging expert blobs for DMA).
+void memcpy_nt(void* dst, const void* src, size_t bytes);
+
+/// AVX2 in-place float addition: dst[i] += src[i] for i in [0, n).
+void add_f32_inplace(float* dst, const float* src, size_t n);
+
+/// AVX2+F16C host FP32 -> IEEE FP16 conversion (for 2x PCIe H2D wire compression on peer GPUs).
+void f32_to_f16_host(const float* src, uint16_t* dst, size_t n);
+
 /// Multi-token / multi-row AVX2+FMA+F16C Q8_0 row-dot and fused Gate+Up+SwiGLU kernels for CPU-lane experts.
 /// Returns false if unavailable on this CPU/build (caller falls back to ggml-cpu).
 bool q8_0_cpu_available();
@@ -214,6 +229,8 @@ void lower_this_thread();
 /// the calling thread on every CPU the process may run on (Linux: a thread inherits the mask of the thread that
 /// starts it, and the lane's caller is pinned to one core after its first job; elsewhere nothing to do)
 void unpin_this_thread();
+/// pin the calling thread to a specific physical core ID (`core >= 0`).
+void pin_this_thread(int core);
 /// the system's RAM (0: not known)
 uint64_t ram_total();
 /// Linux, an AMD GPU at this PCI address: the free bytes of the memory that is the GPU's own (on an APU the BIOS's
@@ -253,5 +270,8 @@ const char* lane_kernels_id();
 /// experts' weights read once for up to 8 of their tokens.  Scratch is the lane's own (grown as needed).
 void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& entries, const float* x, int T,
                  float* out);
+/// Same as cpu_experts, with optional per-node worker cap and single-node lock-free dispatch (`single_node >= 0`).
+void cpu_experts_cfg(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& entries, const float* x, int T,
+                     float* out, int single_node = -1, uint8_t worker_cap = 255, bool caller_helps = true);
 
 }  // namespace hy4

@@ -124,6 +124,9 @@ public:
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
     /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
     bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);
+    /// Hint upcoming prompt chunk [next_pos0, next_pos0 + next_n) (within full sequence `all_ids[0..total_len)`) so
+    /// the background SSD-Engram io_uring worker prefetches it into the alternate buffer during the current chunk.
+    void prefetch_engram(const int* all_ids, size_t total_len, int64_t next_pos0, int next_n);
     /// The MTP block's drafts (Options::mtp): up to n tokens after `tok` at position pos (the caches hold the positions
     /// before it), each MTP step's top token and its probability, stopping after one below `floor`.  A forward keeps
     /// the block's caches in step with the trunk's (every forward runs it over its tokens), so the drafts after an

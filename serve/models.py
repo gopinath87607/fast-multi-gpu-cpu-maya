@@ -1437,9 +1437,13 @@ def quant_label(cfg: dict, path: Path) -> str:
         return m.group(1) if m else path.stem.removeprefix("glimmer-").removeprefix("muse-")
     if fam == "hy4" and not key:
         mn = str(cfg.get("model_name") or path.stem)
+        stem = path.stem.lower()
         m = re.search(r"mix[-_]?(\d+g)", mn, re.I)
         if m:
-            return f"Mix-{m.group(1).upper()}"
+            base = f"Mix-{m.group(1).upper()}"
+            if "ssd-engram" in stem or "engram-ssd" in stem:
+                return f"{base} · SSD Engram"
+            return base
         m2 = re.search(r"(Q\d_K_[A-Z]+|EXL3[\s_-]*[\d.]+bpw)", mn, re.I)
         if m2:
             return m2.group(1)

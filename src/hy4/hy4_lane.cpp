@@ -141,12 +141,24 @@ struct Lane::Impl {
     std::vector<std::thread> th;
     std::vector<int> wnode;   // each worker's node
     std::vector<int> wrank;   // each worker's 0-based ordinal inside its node
+    std::vector<std::vector<int>> ncores_list;
     std::atomic<int> node_limit[kMaxNodes]{};
     int n_nodes = 1, caller_node = 0, caller_core = -1;
     uint64_t gen_seq = 0;
-    std::mutex call_mu;   // serializes concurrent callers (e.g. multi-GPU stage_worker threads)
+    std::mutex call_mu;   // serializes concurrent global callers
     std::mutex mu;
     std::condition_variable cv;
+    struct alignas(64) NodeSlot {
+        std::mutex call_mu;
+        const std::function<void(int)>* f = nullptr;
+        int n = 0;
+        uint64_t gen_seq = 0;
+        alignas(64) std::atomic<int> next{0};
+        alignas(64) std::atomic<int> done{0};
+        alignas(64) std::atomic<int> active{0};
+        alignas(64) std::atomic<bool> open{false};
+        alignas(64) std::atomic<uint64_t> gen_cfg{0};
+    } nslot[kMaxNodes];
     const std::function<void(int)>* f = nullptr;
     int direct_n = 0;                    // >0: single-node fast path (indices 0..direct_n-1, no items[] copy)
     std::vector<int> items[kMaxNodes];   // the job's items, by node
@@ -227,6 +239,15 @@ struct Lane::Impl {
         }
         if (local_done > 0) done.fetch_add(local_done, std::memory_order_release);
     }
+    void work_node(NodeSlot& ns) {
+        int local_done = 0;
+        const int nn = ns.n;
+        for (int i; (i = ns.next.fetch_add(1, std::memory_order_relaxed)) < nn;) {
+            (*ns.f)(i);
+            ++local_done;
+        }
+        if (local_done > 0) ns.done.fetch_add(local_done, std::memory_order_release);
+    }
     void loop(int idx, int core, int node, int rank) {
         if (core >= 0) maya::kernels::cpu::pin_current_thread(core);
 #if defined(__linux__)
@@ -235,7 +256,8 @@ struct Lane::Impl {
             if (process_mask(all)) pthread_setaffinity_np(pthread_self(), sizeof all, &all);
         }
 #endif
-        uint64_t seen = 0;
+        NodeSlot& ns = nslot[node >= 0 && node < kMaxNodes ? node : 0];
+        uint64_t seen = 0, nseen = 0;
         for (;;) {
             if (idx >= limit.load(std::memory_order_relaxed)) {   // (in the reserve: parked until it is off)
                 std::unique_lock<std::mutex> lk(mu);
@@ -245,31 +267,72 @@ struct Lane::Impl {
                 if (quit.load()) return;
             }
             auto t0 = std::chrono::steady_clock::now();
-            uint64_t gc = 0, g = 0;
+            uint64_t gc = 0, g = 0, ngc = 0, ng = 0;
+            bool is_node_job = false;
             for (int k = 0;; ++k) {   // (spin, then sleep)
                 gc = gen_cfg.load(std::memory_order_acquire);
                 g = cfg_gen(gc);
-                if (g != seen || quit.load(std::memory_order_relaxed)) break;
+                if (g != seen) {
+                    is_node_job = false;
+                    break;
+                }
+                ngc = ns.gen_cfg.load(std::memory_order_acquire);
+                ng = cfg_gen(ngc);
+                if (ng != nseen) {
+                    is_node_job = true;
+                    break;
+                }
+                if (quit.load(std::memory_order_relaxed)) break;
                 if (idx >= limit.load(std::memory_order_relaxed)) break;
                 cpu_relax();
                 if ((k & 1023) == 1023 && std::chrono::steady_clock::now() - t0 >
                                               std::chrono::microseconds(spin_us.load(std::memory_order_relaxed))) {
                     std::unique_lock<std::mutex> lk(mu);
                     sleepers.fetch_add(1);
-                    cv.wait(lk, [&] { return cfg_gen(gen_cfg.load()) != seen || quit.load(); });
+                    cv.wait(lk, [&] {
+                        return cfg_gen(gen_cfg.load()) != seen || cfg_gen(ns.gen_cfg.load()) != nseen || quit.load();
+                    });
                     sleepers.fetch_sub(1);
                     t0 = std::chrono::steady_clock::now();
                 }
             }
             if (quit.load()) return;
             if (idx >= limit.load(std::memory_order_relaxed)) continue;   // (the job, if one came, is the others')
-            seen = g;
-            const uint8_t nmask = cfg_node_mask(gc);
-            const uint8_t wcap = cfg_worker_cap(gc);
-            if (!((nmask >> node) & 1u) || (wcap < kLaneNoWorkerCap && rank >= (int) wcap)) continue;
-            active.fetch_add(1, std::memory_order_seq_cst);
-            if (open.load(std::memory_order_seq_cst)) work(node);
-            active.fetch_sub(1, std::memory_order_release);
+            if (is_node_job) {
+                nseen = ng;
+                const uint8_t wcap = cfg_worker_cap(ngc);
+                if (wcap < kLaneNoWorkerCap && rank >= (int) wcap) {
+                    // Explicitly yielded core (e.g. reserved for pfs.crew DMA feeder on this socket): sleep at 0% CPU.
+                    std::unique_lock<std::mutex> lk(mu);
+                    sleepers.fetch_add(1);
+                    cv.wait(lk, [&] {
+                        return cfg_gen(gen_cfg.load()) != seen || cfg_gen(ns.gen_cfg.load()) != nseen || quit.load();
+                    });
+                    sleepers.fetch_sub(1);
+                    continue;
+                }
+                ns.active.fetch_add(1, std::memory_order_seq_cst);
+                if (ns.open.load(std::memory_order_seq_cst)) work_node(ns);
+                ns.active.fetch_sub(1, std::memory_order_release);
+            } else {
+                seen = g;
+                const uint8_t nmask = cfg_node_mask(gc);
+                const uint8_t wcap = cfg_worker_cap(gc);
+                if (!((nmask >> node) & 1u) || (wcap < kLaneNoWorkerCap && rank >= (int) wcap)) {
+                    if (wcap < kLaneNoWorkerCap && rank >= (int) wcap) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        sleepers.fetch_add(1);
+                        cv.wait(lk, [&] {
+                            return cfg_gen(gen_cfg.load()) != seen || cfg_gen(ns.gen_cfg.load()) != nseen || quit.load();
+                        });
+                        sleepers.fetch_sub(1);
+                    }
+                    continue;
+                }
+                active.fetch_add(1, std::memory_order_seq_cst);
+                if (open.load(std::memory_order_seq_cst)) work(node);
+                active.fetch_sub(1, std::memory_order_release);
+            }
         }
     }
 };
@@ -400,6 +463,7 @@ bool cpu_times_own(double& all_us, double& self_us, bool& exact) {
 
 Lane::Lane(int threads) : p(new Impl) {
     const std::vector<std::vector<int>> nodes = node_cores();
+    p->ncores_list = nodes;
     p->n_nodes = std::max(1, std::min((int) nodes.size(), Impl::kMaxNodes));
     const LaneWaits lw = lane_waits();
     p->spin_us.store(lw.spin_us);
@@ -480,6 +544,12 @@ int Lane::caller_node() const { return p->caller_node; }
 void Lane::active_workers_per_node(int* out, int max_nodes) const {
     const int m = std::min(max_nodes, Impl::kMaxNodes);
     for (int q = 0; q < m; ++q) out[q] = p->node_limit[q].load(std::memory_order_relaxed);
+}
+int Lane::node_core(int node, int from_end) const {
+    if (node < 0 || (size_t) node >= p->ncores_list.size()) return -1;
+    const auto& v = p->ncores_list[(size_t) node];
+    if (from_end < 0 || (size_t) from_end >= v.size()) return -1;
+    return v[v.size() - 1 - (size_t) from_end];
 }
 
 int Lane::node_of_page(const void* ptr) {
@@ -597,6 +667,38 @@ void Lane::parallel_for_cfg(int n, const std::function<void(int)>& f, const std:
     while (p->active.load(std::memory_order_seq_cst) > 0) cpu_relax();
     p->f = nullptr;
     if (!p->spin_fixed) p->last_end = std::chrono::steady_clock::now();
+}
+
+void Lane::parallel_for_node(int node, int n, const std::function<void(int)>& f, uint8_t worker_cap,
+                             bool caller_helps) {
+    if (n <= 0) return;
+    if (node < 0 || node >= p->n_nodes) {
+        parallel_for_cfg(n, f, nullptr, kLaneAllNodes, worker_cap, caller_helps);
+        return;
+    }
+    if (p->th.empty() || n == 1 || worker_cap == 0 ||
+        p->node_limit[node].load(std::memory_order_relaxed) <= 0) {
+        for (int i = 0; i < n; ++i) f(i);
+        return;
+    }
+    Impl::NodeSlot& ns = p->nslot[node];
+    std::lock_guard<std::mutex> nlk(ns.call_mu);
+    ns.f = &f;
+    ns.n = n;
+    ns.next.store(0, std::memory_order_relaxed);
+    ns.done.store(0, std::memory_order_relaxed);
+    ns.open.store(true, std::memory_order_release);
+    ns.gen_seq = (ns.gen_seq + 1) & ((1ull << 48) - 1);
+    ns.gen_cfg.store(pack_gen_cfg(ns.gen_seq, (uint8_t) (1u << node), worker_cap), std::memory_order_seq_cst);
+    if (p->sleepers.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(p->mu);
+        p->cv.notify_all();
+    }
+    if (caller_helps) p->work_node(ns);
+    while (ns.done.load(std::memory_order_acquire) < n) cpu_relax();
+    ns.open.store(false, std::memory_order_seq_cst);
+    while (ns.active.load(std::memory_order_seq_cst) > 0) cpu_relax();
+    ns.f = nullptr;
 }
 
 // ---------------------------------------------------------------- the experts
@@ -870,6 +972,9 @@ void unpin_this_thread() {
     if (process_mask(all)) pthread_setaffinity_np(pthread_self(), sizeof all, &all);
 #endif
 }
+void pin_this_thread(int core) {
+    if (core >= 0) maya::kernels::cpu::pin_current_thread(core);
+}
 
 void lower_this_thread() {
 #if defined(_WIN32)
@@ -951,10 +1056,20 @@ uint64_t ram_total() {
 
 void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& entries, const float* x, int T,
                  float* out) {
+    cpu_experts_cfg(lane, ex, entries, x, T, out, -1, kLaneNoWorkerCap, true);
+}
+
+void cpu_experts_cfg(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& entries, const float* x, int T,
+                     float* out, int single_node, uint8_t worker_cap, bool caller_helps) {
     const iqc::IqCpu& f = ex.f;
     const int E = f.n_embd, F = f.n_ff, n = (int) entries.size();
     std::fill(out, out + (size_t) T * E, 0.0f);
     if (n == 0) return;
+    auto dispatch_all = [&](int nn, const std::function<void(int)>& fn) {
+        if (single_node >= 0) lane.parallel_for_node(single_node, nn, fn, worker_cap, caller_helps);
+        else if (worker_cap < kLaneNoWorkerCap) lane.parallel_for_cfg(nn, fn, nullptr, kLaneAllNodes, worker_cap, caller_helps);
+        else lane.parallel_for(nn, fn);
+    };
     LaneProf& lp = lane_prof();
     auto clk = [&] {
         return lp.on ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
@@ -996,7 +1111,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         if (nq <= 8)
             for (int i = 0; i < nq; ++i) qx(i);
         else
-            lane.parallel_for(nq, qx);
+            dispatch_all(nq, qx);
     }
     // the entries grouped by expert (ascending; in each, the entries' exact order), a group up to kMaxNt of them:
     // O(n) zero-alloc counting sort for e < 1024 (replaces O(n log n) std::stable_sort heap buffer on 30K prefill entries).
@@ -1083,7 +1198,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
                          (f.h_bytes == (size_t) (F / 32) * 34);
     if (fuse_qh) sc.hq.resize((size_t) n * f.h_bytes);
     const double tp1 = clk();
-    lane.parallel_for_cfg(n_gu, [&](int it) {
+    auto run_gu = [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];
         const int r0 = (it % gu_chunks) * gu_rc, r1 = std::min(F, r0 + gu_rc);
         if (!gu_mixed) {
@@ -1139,7 +1254,14 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
                                   sc.hq.data() + (size_t) id * f.h_bytes + qoff);
             }
         }
-    }, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask, gu_plan.worker_cap, gu_plan.caller_helps);
+    };
+    const uint8_t gu_wcap = worker_cap < gu_plan.worker_cap ? worker_cap : gu_plan.worker_cap;
+    if (single_node >= 0) {
+        lane.parallel_for_node(single_node, n_gu, run_gu, gu_wcap, caller_helps);
+    } else {
+        lane.parallel_for_cfg(n_gu, run_gu, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask, gu_wcap,
+                              gu_plan.caller_helps && caller_helps);
+    }
     // each entry's h quantized once (only when not already fused inside gate_up above)
     if (!dn_bf16 && !fuse_qh) {
         sc.hq.resize((size_t) n * f.h_bytes);
@@ -1148,14 +1270,16 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         };
         if (n <= 2)
             for (int i = 0; i < n; ++i) qh(i);
+        else if (single_node >= 0)
+            lane.parallel_for_node(single_node, n, qh, worker_cap, caller_helps);
         else if (small_fast && n <= 4)
             lane.parallel_for_cfg(n, qh, nullptr, (uint8_t) (1u << lane.caller_node()),
                                   (uint8_t) std::max(1, n - 1), true);
         else
-            lane.parallel_for(n, qh);
+            dispatch_all(n, qh);
     }
     const double tp2 = clk();
-    lane.parallel_for_cfg(n_dn, [&](int it) {
+    auto run_dn = [&](int it) {
         const Grp& gr = groups[(size_t) (it / dn_chunks)];
         const int r0 = (it % dn_chunks) * dn_rc, r1 = std::min(E, r0 + dn_rc);
         float* y[kMaxNt];
@@ -1181,7 +1305,14 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             else
                 iqc::iq_cpu_down(f, ex.D((size_t) gr.e), hq, gr.c, y, r0, r1);
         }
-    }, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask, dn_plan.worker_cap, dn_plan.caller_helps);
+    };
+    const uint8_t dn_wcap = worker_cap < dn_plan.worker_cap ? worker_cap : dn_plan.worker_cap;
+    if (single_node >= 0) {
+        lane.parallel_for_node(single_node, n_dn, run_dn, dn_wcap, caller_helps);
+    } else {
+        lane.parallel_for_cfg(n_dn, run_dn, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask, dn_wcap,
+                              dn_plan.caller_helps && caller_helps);
+    }
     const double tp3 = clk();
     // each token's weighted sum, in its entries' order (AVX2 FMA on caller for decode T<=16; parallel for prefill)
     auto add_scaled = [](float* o, const float* y, float w, int dim) {
@@ -1203,7 +1334,7 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         sc.t_cur.assign(sc.t_off.begin(), sc.t_off.begin() + T);
         sc.t_ent.resize((size_t) n);
         for (int i = 0; i < n; ++i) sc.t_ent[(size_t) sc.t_cur[(size_t) entries[(size_t) i].t]++] = i;
-        lane.parallel_for(nq, [&](int ti) {
+        dispatch_all(nq, [&](int ti) {
             const int t = sc.toks[(size_t) ti];
             float* o = out + (size_t) t * E;
             for (int p = sc.t_off[(size_t) t]; p < sc.t_off[(size_t) t + 1]; ++p) {

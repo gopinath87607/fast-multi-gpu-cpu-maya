@@ -13,13 +13,40 @@
 #     CPU lane, overlapped sh_down, and pipelined 4-GPU prefill (431-442 tok/s @ 4K-24K; 20.7-29.7 tok/s lossless).
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
-# Usage: tools/hy4/start-hy4-1m-rampin.sh
+# Usage:
+#   tools/hy4/start-hy4-1m-rampin.sh                # 100% RAM-pinned experts + 100% RAM-pinned Engram (~208.8 GiB VmLck)
+#   tools/hy4/start-hy4-1m-rampin.sh --engram-ssd   # 100% RAM-pinned experts (~164.6 GiB VmLck) + Engram on NVMe SSD
+#   tools/hy4/start-hy4-1m-rampin.sh --engram-ssd --evict  # same, plus strict NVMe auto-evict (0 Engram page cache)
 set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
-CONFIG=$ROOT/hy41-flash-abliterated-mix256g-1m.json
-# ~208.8 GiB locked anon RAM (163.9 GiB experts + 44.3 GiB full Engram + 0.7 GiB token_embd) + ~4 GiB runtime;
-# require >= 220,000,000 kB (~210 GiB) available so zero swap is ever used.
-MIN_AVAILABLE_KB=220000000
+ENGRAM_SSD=0
+ENGRAM_EVICT=0
+for arg in "$@"; do
+  case "$arg" in
+    --engram-ssd|--ssd-engram) ENGRAM_SSD=1 ;;
+    --evict|--engram-evict) ENGRAM_EVICT=1 ;;
+    *) echo "unknown option: $arg (use --engram-ssd and/or --evict)" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$ENGRAM_SSD" -eq 1 ]; then
+  CONFIG=$ROOT/hy41-flash-abliterated-mix256g-1m-ssd-engram.json
+  # ~164.6 GiB locked anon RAM (all 20,992 experts + token_embd), Engram kept on NVMe SSD (~75 GiB RAM free).
+  MIN_AVAILABLE_KB=175000000
+  ULIM_MIN_KB=175000000
+  if [ "$ENGRAM_EVICT" -eq 1 ]; then
+    export HY4_ENGRAM_EVICT=1
+    echo "[hy4] Engram mode: NVMe SSD (strict auto-evict, 0 Engram RAM cache; experts 100% RAM-pinned)"
+  else
+    echo "[hy4] Engram mode: NVMe SSD (demand-paged MADV_RANDOM+WILLNEED, 0s Engram load; experts 100% RAM-pinned)"
+  fi
+else
+  CONFIG=$ROOT/hy41-flash-abliterated-mix256g-1m.json
+  # ~208.8 GiB locked anon RAM (163.9 GiB experts + 44.3 GiB full Engram + 0.7 GiB token_embd) + ~4 GiB runtime;
+  # require >= 220,000,000 kB (~210 GiB) available so zero swap is ever used.
+  MIN_AVAILABLE_KB=220000000
+  ULIM_MIN_KB=220000000
+fi
 
 # Release any leftover DS4 RAM-pin helpers (pin_scales holds ~5.2 GiB Mlocked; pin_experts ~213 GB).
 for helper in pin_experts pin_scales; do
@@ -76,8 +103,8 @@ if [ "${mem_avail_kb:-0}" -lt "$MIN_AVAILABLE_KB" ]; then
 fi
 
 ulim=$(ulimit -l)
-if [ "$ulim" != "unlimited" ] && [ "${ulim:-0}" -lt 220000000 ]; then
-  echo "warning: ulimit -l is $ulim kB (< 220,000,000 kB); mlock may fail (raise memlock limit)" >&2
+if [ "$ulim" != "unlimited" ] && [ "${ulim:-0}" -lt "$ULIM_MIN_KB" ]; then
+  echo "warning: ulimit -l is $ulim kB (< $ULIM_MIN_KB kB); mlock may fail (raise memlock limit)" >&2
 fi
 
 cd "$ROOT"

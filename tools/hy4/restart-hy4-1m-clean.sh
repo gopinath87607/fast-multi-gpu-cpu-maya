@@ -9,6 +9,9 @@
 #
 # Foreground in a terminal (sudo prompts here to flush any pre-existing swap to 0):
 #   /home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-clean.sh
+# Engram on NVMe SSD (all 20,992 experts still 100% RAM-pinned; ~2x faster startup, ~75 GiB RAM free):
+#   /home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-clean.sh --engram-ssd
+#   /home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-clean.sh --engram-ssd --evict   # strict 0-cache SSD Engram
 # Cold start (also flushes all system page caches via drop_caches):
 #   /home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-clean.sh --cold
 # Detached (authenticate sudo once first):
@@ -19,9 +22,14 @@ set -u
 
 ROOT=/home/gopi/strata-deepseek4
 COLD=0
-if [ "${1:-}" = "--cold" ]; then
-  COLD=1
-fi
+START_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --cold) COLD=1 ;;
+    --engram-ssd|--ssd-engram|--evict|--engram-evict) START_ARGS+=("$arg") ;;
+    *) echo "unknown option: $arg (use --cold, --engram-ssd, --evict)" >&2; exit 2 ;;
+  esac
+done
 
 # Stop server and any running engine/pin helper cleanly.
 srv_pids=$(pgrep -f "$ROOT/serve/server.py" 2>/dev/null || true)
@@ -75,4 +83,4 @@ else
 fi
 
 cd "$ROOT" || exit 1
-exec env BROWSER=true "$ROOT/tools/hy4/start-hy4-1m-rampin.sh"
+exec env BROWSER=true "$ROOT/tools/hy4/start-hy4-1m-rampin.sh" "${START_ARGS[@]}"

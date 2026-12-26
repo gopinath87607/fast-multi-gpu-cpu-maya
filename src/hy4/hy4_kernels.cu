@@ -1828,6 +1828,9 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
     __syncthreads();
     wm::fragment<wm::accumulator, 16, 16, 16, float> frow;
     wm::load_matrix_sync(frow, rmap, 16, wm::mem_row_major);
+    int fr_idx[8];
+#pragma unroll
+    for (int i = 0; i < frow.num_elements; ++i) fr_idx[i] = (int) frow.x[i];
     wm::fragment<wm::accumulator, 16, 16, 16, float> ov[2][4];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -1934,9 +1937,20 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
         __syncthreads();
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
+            float ae[8];
+            bool need_scale = false;
 #pragma unroll
-            for (int nj = 0; nj < 4; ++nj)
-                for (int i = 0; i < ov[mi][nj].num_elements; ++i) ov[mi][nj].x[i] *= arow[mi * 16 + (int) frow.x[i]];
+            for (int i = 0; i < ov[mi][0].num_elements; ++i) {
+                const float av = arow[mi * 16 + fr_idx[i]];
+                ae[i] = av;
+                if (av != 1.0f) need_scale = true;
+            }
+            if (__any_sync(0xffffffffu, need_scale)) {
+#pragma unroll
+                for (int nj = 0; nj < 4; ++nj)
+#pragma unroll
+                    for (int i = 0; i < ov[mi][nj].num_elements; ++i) ov[mi][nj].x[i] *= ae[i];
+            }
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> pa;
@@ -1952,16 +1966,21 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
         __syncthreads();   // (Ks, Ps: the next keys')
     }
 #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
+    for (int mi = 0; mi < 2; ++mi) {
+        float inv_l[8];
+#pragma unroll
+        for (int i = 0; i < ov[mi][0].num_elements; ++i) {
+            const float l = lrow[mi * 16 + fr_idx[i]];
+            inv_l[i] = l > 0.0f ? (1.0f / l) : 0.0f;
+        }
 #pragma unroll
         for (int nj = 0; nj < 4; ++nj) {
-            for (int i = 0; i < ov[mi][nj].num_elements; ++i) {
-                const float l = lrow[mi * 16 + (int) frow.x[i]];
-                ov[mi][nj].x[i] = l > 0.0f ? ov[mi][nj].x[i] / l : 0.0f;
-            }
+#pragma unroll
+            for (int i = 0; i < ov[mi][nj].num_elements; ++i) ov[mi][nj].x[i] *= inv_l[i];
             wm::store_matrix_sync(out + ((size_t) t * H + hb + mi * 16) * 512 + (wp * 4 + nj) * 16, ov[mi][nj], 512,
                                   wm::mem_row_major);
         }
+    }
 }
 #endif
 // a block a (t, head): the chunks merged with the sink, 512 threads (a value dim each)
@@ -3264,7 +3283,15 @@ __global__ void __launch_bounds__(1024) ix_select_kernel(const float* __restrict
             const uint32_t pre = s_prefix, msk = s_mask;
             for (int g = tid; g < nv; g += nth) {
                 const uint32_t kk = ord_key(sc[g]);
-                if ((kk & msk) == pre) atomicAdd(&hist[(kk >> shift) & 255u], 1);
+                if ((kk & msk) == pre) {
+                    const uint32_t bin = (kk >> shift) & 255u;
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    const unsigned m = __match_any_sync(__activemask(), bin);
+                    if ((tid & 31) == (__ffs(m) - 1)) atomicAdd(&hist[bin], __popc(m));
+#else
+                    atomicAdd(&hist[bin], 1);
+#endif
+                }
             }
             __syncthreads();
             if (tid == 0) {
