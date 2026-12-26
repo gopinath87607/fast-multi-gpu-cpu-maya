@@ -14,7 +14,7 @@ NemoChonk or DeepSeek weights.
 | `src/nemochonk/nc_engine.cu` / `.hpp` | Hooks at block 1/14 for normal prefill/decode, wavefront multi-GPU prefill, mixed batch, and speculative verification (`DFlash2` / MTP / Suffix); causal history is derived from each slot's committed tokens + current batch, so rejected drafts never pollute history. |
 | `src/nemochonk/nc_main.cpp` | CLI options (`--engram-ds-dir`, `--engram-adapter`, `--engram-tokenizer`, `--engram-file`, `--engram-tekken`, `--engram-self-test`). |
 | `adapters/nemosand-m4-sparse-adapter-v0.1.0/` | Local extracted NemoSand v0.1.0 `M4-Sparse` adapter bundle (Layer 1 slot 0); git-ignored because its 144 MiB weight exceeds GitHub's file limit. Fetch with the release URL below. |
-| `nemochonk-nano-1m-nemosand.example.json` | Example server config with the graft enabled (does not modify the existing active config). |
+| `configs/examples/nemochonk-nano-1m-nemosand.example.json` | Example server config with the graft enabled (does not modify the existing active config). |
 
 The original 208.9 GB Q8_0 GGUF sidecar is **not required**: the engine mmaps the original
 DeepSeek-V4.1 safetensors `layers.{1,14}.engram.embed.{weight,scale}` tensors in place and reproduces
@@ -44,8 +44,8 @@ runs exactly as before (zero sidecar VRAM, zero behavior change). Enable it via 
   ...
 ```
 
-Or via the server config: copy `nemochonk-nano-1m-nemosand.example.json` over a new config file and
-point `serve/server.py --config` at it when you are ready to restart the server.
+Or via the server config: copy `configs/examples/nemochonk-nano-1m-nemosand.example.json` into `configs/local/` and
+point `serve/server.py --config` (or `./run.sh`) at it when you are ready to restart the server.
 
 The donor dir must contain the DeepSeek-V4.1 safetensors shards and
 `maya-ds4/tokenizer/{vocab.json,merges.txt}` (or pass `--engram-tokenizer`). The adapter dir is

@@ -26,6 +26,7 @@ Runs **EXL3** (`1.60bpw`–`3.5bpw`+), native **Safetensors** (`BF16`, `FP8`, `M
 - [GGUF, Model & Quantization Support by Engine & Area](#gguf-model--quantization-support-by-engine--area)
 - [Benchmarks](#benchmarks)
 - [Flags & Environment Variables](#flags--environment-variables)
+- [Experimental Features (NemoSand: Nano-95B + DeepSeek Engram N-Gram Graft)](#experimental-features-nemosand-nano-95b--deepseek-engram-n-gram-graft)
 - [Key Optimizations & Advantages](#key-optimizations--advantages)
 - [Repository Layout](#repository-layout)
 - [Build](#build)
@@ -43,7 +44,7 @@ Four native C++/CUDA/AVX-2 inference engines are built and served from this repo
 | --- | --- | --- | --- | ---: | --- | --- | --- |
 | **DeepSeek-V4.1-Flash** (`1214` EXL3 / `1017` GGUF) | `maya-ds4` (`strata-ds4`) | [`src/ds4/`](src/ds4/) | YOCO MLA + MoE + Engram | **1M** (`1,048,576`) | **DSpark**, **DFly2**, Suffix | Built-in `BF16` ViT (`--vision on`) | [`configs/ds4/`](configs/ds4/) |
 | **Hy4.1-Flash / Hy4-Flash** (`Mix-256G`, `Q4_K_M`, `IQ*`) | `maya-hy4` | [`src/hy4/`](src/hy4/) | 42L (12 DSA + 30 SWA) + 512-exp MoE + Engram | **1M** (`1,048,576`) | **DFly2.1**, **MTP**, Suffix | GGUF `mmproj` (`4.19M` px, `0 B` perm VRAM) | [`configs/hy4/`](configs/hy4/) |
-| **Mistral 5 NemoChonk-Nano-95B** (`A7B-Preview`) | `strata-nemochonk` | [`src/nemochonk/`](src/nemochonk/) | 40 blocks (32 GDP, 8 DSA, 28 MoE, 4 Dense) | **1M** (`1,048,576`) | **DFlash2**, **MTP**, Suffix | Built-in 30L Pixtral ViT (lazy, `0 B` perm VRAM) | [`configs/nemochonk/`](configs/nemochonk/) |
+| **Mistral 5 NemoChonk-Nano-95B** (`A7B-Preview`) | `strata-nemochonk` | [`src/nemochonk/`](src/nemochonk/) | 40 blocks (32 GDP, 8 DSA, 28 MoE, 4 Dense) + *exp.* **NemoSand** DS4 Engram | **1M** (`1,048,576`) | **DFlash2**, **MTP**, Suffix | Built-in 30L Pixtral ViT (lazy, `0 B` perm VRAM) | [`configs/nemochonk/`](configs/nemochonk/) |
 | **Mistral 5 NemoChonk-Flash-422B** (`Preview` / `TTGAI` pruned) | `strata-nemochonk` | [`src/nemochonk/`](src/nemochonk/) | 52 blocks (40 GDP, 12 DSA, 36 MoE, 4 Dense, 12 NONE) | **1M** (`1,048,576`) | **Suffix** (token-EMA), optional **MTP** | Built-in 30L Pixtral ViT (lazy, `0 B` perm VRAM) | [`configs/nemochonk/`](configs/nemochonk/) |
 | **TernaryNet T-NemoChonk-Flash-422B** (`mistral-large5`, 1.99 bpw) | `strata-nemochonk` | [`src/nemochonk/`](src/nemochonk/) | 52 blocks Prism Hadamard-folded ternary GGUF | **1M** (`1,048,576`) | External **MTP** (Safetensors or GGUF), **Suffix** | Text-only (`--vision 0`) | [`configs/nemochonk/`](configs/nemochonk/) |
 | **Meta Muse-Glimmer 1.5 30B** (`UD-Q6_K_XL` & GGUF) | `strata-glimmer` | [`src/glimmer/`](src/glimmer/) | 52 layers (39 SWA + 13 Global NoPE, `n_kv=2`) | **512K** (`524,288`) | **DFlash-2** GGUF, **Suffix** | GGUF `--mmproj` (`auto` / `cpu` / `gpu`) | CLI / `--serve` |
@@ -149,7 +150,7 @@ Each engine uses specialized GPU + CPU kernels tuned to specific tensor areas. T
 | **KV Cache & DSA Indexer** | **`--kv-fp8 0`** (full native `BF16`, Nano default) or **`--kv-fp8 1`** (scaled `FP8-E4M3` KV + indexer, 2× smaller/faster @ `1M`, `7.64 GiB` on Flash-422B) | Paged KV up to 16 concurrent slots (`--parallel`), live LCP + host GDP checkpoints |
 | **Speculative Drafters** | **DFlash2** (`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`: `BF16`/`FP8` or `MXFP4_OCP` via `STRATA_NC_DF2_W_Q4=1`), **MTP** (built-in Safetensors, external `--mtp-dir` via `convert_mlx_mtp.py`, or standalone GGUF `BF16`/`Q8_0`/`Q4_K` via `convert_mtp_gguf.py`), **Suffix Lookup** | 100%-lossless greedy + Leviathan stochastic verification at all temperatures (`temp=1.0`) |
 | **Vision Encoder** | Built-in 30-layer `BF16` Pixtral / Mistral-5 ViT (`--vision 1`) | Lazy host-RAM loading (`STRATA_NC_VISION_LAZY=1`, `0 B` permanent VRAM); `--vision 0` for text-only GGUFs |
-| **Engram Graft (Optional)** | **NemoSand** DeepSeek-V4.1 `FP8` donor tables or pre-quantized `Q8_0` flat sidecar (`--engram-ds-dir`, `--engram-adapter`, `--engram-file`) | See [`docs/NEMOSAND.md`](docs/NEMOSAND.md) |
+| **Engram Graft *(Experimental)*** | **NemoSand** (`NemoChonk-Nano-95B` + DeepSeek-V4.1 196.6B Engram n-gram graft): mmaps original DeepSeek Safetensors `FP8` + `E8M0` tables in place with on-the-fly `Q8_0` row emulation (no 208.9 GB sidecar needed) **or** optional `Q8_0` flat sidecar (`--engram-file`), plus `F16` `W_kv` (`144 MiB`) + gate adapter (`36 KiB`) | Off by default (`0 B` VRAM); hooks block 1/14 wide residual across prefill/decode/speculative verify — see [Experimental Features](#experimental-features-nemosand-nano-95b--deepseek-engram-n-gram-graft) & [`docs/NEMOSAND.md`](docs/NEMOSAND.md) |
 | **Refusal Ablation** | Direction GGUF (`--ablate FILE.gguf`, `--ablate-layer`, `--ablate-scale`, `--ablate-default`) | Fused into wide-residual writes (`0` extra launches) |
 
 ---
@@ -315,7 +316,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `--mtp 0\|1`, `--mtp-dir PATH`, `--mtp-depth K` | `0` (default) or `1` (Ternary MTP) | Built-in or external Safetensors/GGUF MTP draft head |
 | `--vision 0\|1`, `--image PATH` | `1` (`0` on text-only GGUF) | Built-in 30L Pixtral ViT (lazy host load) |
 | `--ablate FILE`, `--ablate-layer N`, `--ablate-scale F`, `--ablate-default on\|off` | optional | Refusal-direction ablation |
-| `--engram-ds-dir DIR`, `--engram-adapter DIR`, `--engram-file PATH` | optional | NemoSand cross-model DeepSeek Engram graft |
+| `--engram-ds-dir DIR`, `--engram-adapter DIR`, `--engram-tokenizer DIR`, `--engram-file PATH`, `--engram-tekken PATH`, `--engram-self-test` | off (experimental) | **NemoSand** experimental cross-model DeepSeek-V4.1 Engram n-gram graft for Nano-95B (see [Experimental Features](#experimental-features-nemosand-nano-95b--deepseek-engram-n-gram-graft)) |
 | `--reasoning low\|high\|max\|none`, `--temp F`, `--top-p F`, `--min-p F`, `--top-k N` | `max`, `1.0`, `1.0`, `0.005`, `0` | Official Mistral 5 reasoning & sampling defaults |
 | `--port N`, `--host ADDR`, `--web-dir PATH`, `--open`, `--served-model-name S` | `8080`, `serve/web` | Built-in zero-dependency OpenAI HTTP+SSE & FastMaya Web UI server |
 
@@ -349,6 +350,52 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `--parallel\|--batch N`, `--bench-batch C`, `--serve`, `--serve-stdio` | `1..64` | Concurrent batching, batch benchmark, and Maya `--serve` protocol |
 | `--vision-mode auto\|cpu\|gpu`, `--mmproj-ram 0\|1` | `auto`, `1` | Vision compute device and RAM residency |
 | `GLIMMER_KV_SPLIT`, `GLIMMER_PREFILL_MXFP8`, `GLIMMER_BF16_PREFILL`, `GLIMMER_DISABLE_IQ_REPACK`, `GLIMMER_PROFILE` | optional | Low-level attention split, prefill precision, IQ repack, and kernel profiling toggles |
+
+---
+
+## Experimental Features (NemoSand: Nano-95B + DeepSeek Engram N-Gram Graft)
+
+> [!WARNING]
+> **Experimental & Off by Default:** Without `--engram-*` CLI flags or `NEMOSAND_*` env vars, `strata-nemochonk` allocates `0 B` sidecar VRAM and runs with zero behavior change. Full technical notes: [docs/NEMOSAND.md](docs/NEMOSAND.md).
+
+`strata-nemochonk` includes a native port of the **NemoSand** cross-tokenizer / cross-architecture **Conditional Memory (`Engram`)** graft ([`src/nemochonk/nc_engram.cpp`](src/nemochonk/nc_engram.cpp), [`nc_engram.hpp`](src/nemochonk/nc_engram.hpp), `nc_engram_inject_f32` in [`nc_kernels.cu`](src/nemochonk/nc_kernels.cu)) that injects **DeepSeek-V4.1's 196.6B 24-head rolling 4-gram Engram memory** into **NemoChonk-Nano-95B's 3-stream wide residual** at block 1 (slot 0) without modifying a single byte of either checkpoint:
+
+- **How it bridges Tekken → DeepSeek3:** runs a causal UTF-8 suffix bridge (`Tekken v15` → DeepSeek3 byte-BPE), computes DeepSeek's 24-head rolling 4-gram hashes over each slot's committed token history + current batch (so rejected `DFlash2` / `MTP` / `Suffix` drafts never pollute n-gram history), and hooks prefill, wavefront multi-GPU prefill, mixed batch, and speculative verify.
+- **Supported Engram formats (zero 208.9 GB duplication):** mmaps DeepSeek-V4.1's original Safetensors `layers.{1,14}.engram.embed.{weight,scale}` (`FP8` + `E8M0`) in place with on-the-fly bit-exact `Q8_0` row emulation + a `128 MiB` hot-row cache — **or** optionally reads a pre-quantized `Q8_0` flat sidecar via `--engram-file` / `NEMOSAND_ENGRAM_FILE`.
+- **VRAM footprint:** `~148 MiB` total on the GPU owning block 1 (`144 MiB` `F16` `W_kv [12288, 6144]` + `36 KiB` gate + `~4 MiB` tile scratch; use `--vram-reserve-gb 0.35`).
+
+### NemoSand Flags & Environment Variables
+
+| Flag / Env | Typical Value | Purpose |
+| --- | --- | --- |
+| `--engram-ds-dir DIR` / `NEMOSAND_DS_DIR` | `/path/to/DeepSeek-V4.1-Flash-1214` | Donor dir with DeepSeek-V4.1 Safetensors shards + `maya-ds4/tokenizer/` |
+| `--engram-adapter DIR` / `NEMOSAND_ADAPTER_DIR` | `adapters/nemosand-m4-sparse-adapter-v0.1.0` | Folded `W_kv` + gate adapter bundle (auto-detected if omitted) |
+| `--engram-tokenizer DIR`, `--engram-tekken PATH`, `--engram-file PATH` | optional | Override DeepSeek tokenizer, Tekken JSON, or `Q8_0` flat Engram sidecar |
+| `--engram-self-test` | flag | CPU-only check of tokenizers, token map & sample Engram rows (no GPU / server needed) |
+| `NEMOSAND_ENGRAM_AUTO` | `1` | Enable graft via environment variable |
+| `NEMOSAND_ALPHA0`, `NEMOSAND_ALPHA1`, `NEMOSAND_TAU0`, `NEMOSAND_TAU1` | `0.80`, `0.00`, `0.05`, `0.00` | Slot 0/1 injection scale & post-sigmoid sparse threshold (`ALPHA0=0` gives bit-exact baseline parity) |
+| `NEMOSAND_SMASK`, `NEMOSAND_WINDOW`, `NEMOSAND_PREFILL_ONLY` | `0,0,1`, `8`, `0` | Wide-residual trunk isolation mask, causal bridge window, and prefill-only switch |
+| `NEMOSAND_PHASE_ENABLE`, `NEMOSAND_THINK_BRIDGE`, `NEMOSAND_ALPHA_THINK/ANS`, `NEMOSAND_TAU_THINK/ANS` | `0` | Optional separate thinking vs answer-phase injection tuning |
+| `NEMOSAND_SHUFFLE_HASH`, `NEMOSAND_SHUFFLE_SEED` | `0`, `42` | Deterministic negative control to verify genuine factual retrieval vs perturbation |
+
+### Fetch Adapter, Self-Test & Launch
+
+```bash
+# 1. Fetch the NemoSand v0.1.0 M4-Sparse adapter bundle once (gitignored in adapters/)
+mkdir -p adapters && curl -L \
+  https://github.com/RNA4219/NemoSand/releases/download/v0.1.0/nemosand-m4-sparse-adapter-v0.1.0.tar.gz \
+  | tar -xz -C adapters
+
+# 2. CPU-only self-test (validates tokenizers & Engram row parity without touching GPUs)
+./build-nemochonk/strata-nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --engram-ds-dir /path/to/DeepSeek-V4.1-Flash-1214 \
+  --engram-self-test
+
+# 3. Copy the example preset to configs/local/ and launch via serve/server.py
+cp configs/examples/nemochonk-nano-1m-nemosand.example.json configs/local/nemochonk-nano-1m-nemosand.json
+./run.sh configs/local/nemochonk-nano-1m-nemosand.json
+```
 
 ---
 
@@ -549,5 +596,5 @@ Foundational engine components, weight formats, and upstream model checkpoints a
 - [exllamav3](https://github.com/turboderp-org/exllamav3) (turboderp, MIT — EXL3 CPU vector kernels)
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT — GGUF/IQ/MMQ infrastructure)
 - [Tencent AngelSpec](https://github.com/Tencent/AngelSpec) (Apache-2.0 — DFly2.1 speculative decoding architecture) & Hy4.1-Flash model weights (Tencent HY License v1.0; `orcarouter/Hy4.1-flash-abliterated-GGUF`)
-- Mistral AI (`NemoChonk-Nano-95B` / `Flash-422B` under Mistral 5 Ecosystem Open-Weight License), TernaryNet (`T-NemoChonk-Flash-422B-GGUF`), TTGAI (`ml5_mxfp4_pruned_v1`), and TensorFold (`DFlash2`)
+- Mistral AI (`NemoChonk-Nano-95B` / `Flash-422B` under Mistral 5 Ecosystem Open-Weight License), TernaryNet (`T-NemoChonk-Flash-422B-GGUF`), TTGAI (`ml5_mxfp4_pruned_v1`), TensorFold (`DFlash2`), and [RNA4219/NemoSand](https://github.com/RNA4219/NemoSand) (cross-architecture Engram graft design & `M4-Sparse` adapter weights)
 - Meta Superintelligence Labs (`Muse-Glimmer-1.5-30B`), Unsloth (`UD-Q6_K_XL`), and DFlash-2 draft weights (respective upstream model licenses)
