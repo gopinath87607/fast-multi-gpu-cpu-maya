@@ -445,6 +445,7 @@ struct TekkenTokenizer {
     struct ChatToolCall {
         std::string name;
         std::string arguments;
+        std::string id;
     };
 
     struct ToolsHeader {
@@ -460,6 +461,7 @@ struct TekkenTokenizer {
         std::vector<int> exact_tokens;  // optional exact model-generated tokens for 100% lossless KV prefix reuse
         std::vector<ChatToolCall> tool_calls; // structured assistant tool_calls (avoids control-tag injection)
         std::string tool_calls_text;    // legacy assistant tool_calls fallback
+        std::string tool_call_id;       // optional tool_call_id on role=="tool" for parallel result reordering
     };
 
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
@@ -532,9 +534,23 @@ struct TekkenTokenizer {
             push_tok(ID_SETTINGS_END, (uint64_t)(uint32_t)ID_SETTINGS_END);
         }
         bool tools_emitted = false;
-        for (const auto& m : messages) {
+        std::vector<std::string> prev_tool_call_ids;
+        for (size_t mi = 0; mi < messages.size(); ++mi) {
+            const auto& m = messages[mi];
             if (m.role == "system" || m.role == "developer") continue;
             if (m.role == "assistant") {
+                prev_tool_call_ids.clear();
+                if (!m.tool_calls.empty()) {
+                    bool all_ids = true;
+                    std::vector<std::string> ids_tmp;
+                    ids_tmp.reserve(m.tool_calls.size());
+                    for (const auto& tc : m.tool_calls) {
+                        if (tc.name.empty()) continue;
+                        if (tc.id.empty()) { all_ids = false; break; }
+                        ids_tmp.push_back(tc.id);
+                    }
+                    if (all_ids && !ids_tmp.empty()) prev_tool_call_ids = std::move(ids_tmp);
+                }
                 // With reasoning_effort=="none" the turn-start prompt contains an empty
                 // [THINK][/THINK] block after the final user message; historical assistant
                 // turns must reproduce that block so multi-turn KV prefixes stay aligned.
@@ -572,10 +588,37 @@ struct TekkenTokenizer {
                     push_tok(ID_EOS, (uint64_t)(uint32_t)ID_EOS);
                 }
             } else if (m.role == "tool") {
-                push_tok(7, (uint64_t)(uint32_t)7);
-                push_plain(m.content);
-                push_tok(8, (uint64_t)(uint32_t)8);
+                // Cluster consecutive tool results and reorder them to match the preceding assistant's
+                // parallel tool_calls ID order when every ID matches 1-to-1; else keep client order.
+                size_t mj = mi;
+                while (mj < messages.size() && messages[mj].role == "tool") ++mj;
+                std::vector<size_t> order;
+                order.reserve(mj - mi);
+                bool matched = (!prev_tool_call_ids.empty() && prev_tool_call_ids.size() == (mj - mi));
+                if (matched) {
+                    for (const auto& cid : prev_tool_call_ids) {
+                        size_t found_idx = mj;
+                        int hits = 0;
+                        for (size_t k = mi; k < mj; ++k) {
+                            if (messages[k].tool_call_id == cid) { found_idx = k; ++hits; }
+                        }
+                        if (hits != 1) { matched = false; break; }
+                        order.push_back(found_idx);
+                    }
+                }
+                if (!matched) {
+                    order.clear();
+                    for (size_t k = mi; k < mj; ++k) order.push_back(k);
+                }
+                for (size_t k : order) {
+                    push_tok(7, (uint64_t)(uint32_t)7);
+                    push_plain(messages[k].content);
+                    push_tok(8, (uint64_t)(uint32_t)8);
+                }
+                prev_tool_call_ids.clear();
+                mi = mj - 1;
             } else {
+                prev_tool_call_ids.clear();
                 if ((has_tools_hdr || has_legacy_tools) && !tools_emitted) {
                     emit_tools_section();
                     tools_emitted = true;

@@ -832,6 +832,36 @@ static inline bool build_tools_header(const JVal& jreq,
     return true;
 }
 
+static inline void parse_tool_choice(const JVal& jreq, std::string& out_mode, std::string& out_fn) {
+    out_mode = "auto";
+    out_fn.clear();
+    const auto* tc = jreq.get("tool_choice");
+    if (!tc) return;
+    if (tc->type == JVal::Str) {
+        if (tc->s == "none" || tc->s == "auto" || tc->s == "required") out_mode = tc->s;
+    } else if (tc->type == JVal::Obj) {
+        const auto* ty = tc->get("type");
+        std::string t = ty ? ty->as_str("") : "";
+        if (t == "none") {
+            out_mode = "none";
+        } else if (t == "any" || t == "required") {
+            out_mode = "required";
+        } else if (t == "function") {
+            if (const auto* fn = tc->get("function"); fn && fn->type == JVal::Obj) {
+                if (const auto* nm = fn->get("name"); nm && nm->type == JVal::Str && !nm->s.empty()) {
+                    out_mode = "function";
+                    out_fn = nm->s;
+                }
+            }
+        } else if (t == "tool") {
+            if (const auto* nm = tc->get("name"); nm && nm->type == JVal::Str && !nm->s.empty()) {
+                out_mode = "function";
+                out_fn = nm->s;
+            }
+        }
+    }
+}
+
 static inline void parse_assistant_tool_calls(const JVal& jm,
                                               std::vector<TekkenTokenizer::ChatToolCall>& out) {
     out.clear();
@@ -846,7 +876,9 @@ static inline void parse_assistant_tool_calls(const JVal& jm,
         std::string name = nm ? nm->as_str("") : "";
         if (name.empty()) continue;
         std::string args = ar ? (ar->type == JVal::Str ? ar->s : jval_to_json(*ar)) : "{}";
-        out.push_back({std::move(name), std::move(args)});
+        const auto* cid = c.get("id");
+        std::string id = (cid && cid->type == JVal::Str) ? cid->s : "";
+        out.push_back({std::move(name), std::move(args), std::move(id)});
     }
 }
 
@@ -3706,6 +3738,10 @@ inline int run_openai_http_server(NcEngine& eng,
                                 }
                             }
                             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+                            if (m.role == "tool") {
+                                if (const auto* tid = jm.get("tool_call_id"); tid && tid->type == JVal::Str) m.tool_call_id = tid->s;
+                                else if (const auto* cid = jm.get("call_id"); cid && cid->type == JVal::Str) m.tool_call_id = cid->s;
+                            }
                             if (m.role == "assistant") {
                                 parse_assistant_tool_calls(jm, m.tool_calls);
                                 asst_cache.lookup(m.reasoning_content, m.content,
@@ -3714,8 +3750,10 @@ inline int run_openai_http_server(NcEngine& eng,
                             cmsgs.push_back(std::move(m));
                         }
                         std::string re = resolve_reasoning_effort(jt, scfg.default_reasoning_effort);
+                        std::string tc_mode, tc_fn;
+                        parse_tool_choice(jt, tc_mode, tc_fn);
                         TekkenTokenizer::ToolsHeader tools_hdr;
-                        const bool has_th = build_tools_header(jt, re, tools_hdr);
+                        const bool has_th = (tc_mode != "none") && build_tools_header(jt, re, tools_hdr);
                         cnt = (int)tok.encode_chat_v15_messages(cmsgs, re, nullptr, nullptr, has_th ? &tools_hdr : nullptr).size();
                     }
                 } else if (const auto* jtxt = jt.get("text")) {
@@ -3823,6 +3861,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (m.role == "tool") {
+                if (const auto* tid = jm.get("tool_call_id"); tid && tid->type == JVal::Str) m.tool_call_id = tid->s;
+                else if (const auto* cid = jm.get("call_id"); cid && cid->type == JVal::Str) m.tool_call_id = cid->s;
+            }
             if (m.role == "assistant") {
                 parse_assistant_tool_calls(jm, m.tool_calls);
                 asst_cache.lookup(m.reasoning_content, m.content,
@@ -3865,9 +3907,18 @@ inline int run_openai_http_server(NcEngine& eng,
         // Resolve per-request reasoning_effort / enable_thinking BEFORE constructing [MODEL_SETTINGS].
         std::string reasoning_effort = resolve_reasoning_effort(jreq, scfg.default_reasoning_effort);
 
-        // OpenAI tools -> structured [AVAILABLE_TOOLS] + [MODEL_SETTINGS] header (no tag-substring injection).
+        // Parse tool_choice ("none"|"auto"|"required"|named function) & parallel_tool_calls (default: true).
+        std::string tool_choice_mode, tool_choice_fn;
+        parse_tool_choice(jreq, tool_choice_mode, tool_choice_fn);
+        bool parallel_tool_calls = true;
+        if (const auto* ptc = jreq.get("parallel_tool_calls"); ptc && ptc->type == JVal::Bool) {
+            parallel_tool_calls = ptc->b;
+        }
+
+        // OpenAI tools -> structured [AVAILABLE_TOOLS] + [MODEL_SETTINGS] header (suppressed when tool_choice=="none").
         TekkenTokenizer::ToolsHeader tools_hdr;
-        bool has_tools = build_tools_header(jreq, reasoning_effort, tools_hdr);
+        bool has_tools = (tool_choice_mode != "none") && build_tools_header(jreq, reasoning_effort, tools_hdr);
+        const bool force_tool_call = has_tools && (tool_choice_mode == "required" || tool_choice_mode == "function");
 
         std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {
@@ -3880,8 +3931,29 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         std::vector<uint64_t> prompt_hashes;
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, &prompt_hashes,
+        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, force_tool_call ? std::string("none") : reasoning_effort,
+                                                                   &prompt_hashes,
                                                                    nullptr, has_tools ? &tools_hdr : nullptr);
+        std::string forced_tool_prefix;
+        std::vector<int> forced_prefix_ids;
+        if (force_tool_call && !msgs.empty() && msgs.back().role != "assistant") {
+            prompt_ids.push_back(9); // [TOOL_CALLS]
+            prompt_hashes.push_back((uint64_t)9);
+            forced_prefix_ids.push_back(9);
+            forced_tool_prefix = "[TOOL_CALLS]";
+            if (tool_choice_mode == "function" && !tool_choice_fn.empty()) {
+                auto fn_ids = tok.encode_plain(tool_choice_fn);
+                for (int t : fn_ids) {
+                    prompt_ids.push_back(t);
+                    prompt_hashes.push_back((uint64_t)(uint32_t)t);
+                    forced_prefix_ids.push_back(t);
+                }
+                prompt_ids.push_back(32); // [ARGS]
+                prompt_hashes.push_back((uint64_t)32);
+                forced_prefix_ids.push_back(32);
+                forced_tool_prefix += tool_choice_fn + "[ARGS]";
+            }
+        }
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request",
                                "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
@@ -3966,11 +4038,11 @@ inline int run_openai_http_server(NcEngine& eng,
         bool client_alive = true;
         bool in_think = false;
         bool hit_stop_seq = false;
-        bool saw_tool_marker = false;
+        bool saw_tool_marker = !forced_tool_prefix.empty();
         const size_t stop_hold_max = stop_seqs.empty() ? 0 : (max_stop_seq_len(stop_seqs) - 1);
         std::string utf8_pending;
-        std::string reasoning_acc, content_acc, content_hold, tool_buf;
-        std::vector<int> gen_ids;
+        std::string reasoning_acc, content_acc = forced_tool_prefix, content_hold, tool_buf = forced_tool_prefix;
+        std::vector<int> gen_ids = forced_prefix_ids;
         const char* finish_reason = "length";
         auto last_sock_write = std::chrono::steady_clock::now();
 
@@ -4083,7 +4155,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 in_think = true;
                 gen_ids.push_back(tid);
-                return (int)gen_ids.size() < max_tokens;
+                return (int)(gen_ids.size() - forced_prefix_ids.size()) < max_tokens;
             }
             if (tid == TekkenTokenizer::ID_THINK_END) {
                 if (!utf8_pending.empty()) {
@@ -4092,7 +4164,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 in_think = false;
                 gen_ids.push_back(tid);
-                return (int)gen_ids.size() < max_tokens;
+                return (int)(gen_ids.size() - forced_prefix_ids.size()) < max_tokens;
             }
             utf8_pending += tok.decode_token(tid, false);
             std::string ready = flush_complete_utf8(utf8_pending);
@@ -4106,7 +4178,16 @@ inline int run_openai_http_server(NcEngine& eng,
             }
             if (!flush_stop_hold()) { client_alive = false; return false; }
             gen_ids.push_back(tid);
-            return (int)gen_ids.size() < max_tokens;
+            if (has_tools && !parallel_tool_calls && !in_think && saw_tool_marker) {
+                std::string dummy_clean;
+                auto cur_tcs = parse_tool_calls(content_acc, dummy_clean);
+                if (!cur_tcs.empty()) {
+                    hit_stop_seq = true;
+                    finish_reason = "stop";
+                    return false;
+                }
+            }
+            return (int)(gen_ids.size() - forced_prefix_ids.size()) < max_tokens;
         };
 
         bool had_err = false;
@@ -4189,6 +4270,7 @@ inline int run_openai_http_server(NcEngine& eng,
             tool_calls = parse_tool_calls(raw_content, cleaned);
             std::vector<ToolCallOut> keep;
             for (auto& tc : tool_calls) if (!tc.name.empty()) keep.push_back(tc);
+            if (!parallel_tool_calls && keep.size() > 1) keep.resize(1);
             tool_calls = std::move(keep);
             if (!stop_seqs.empty()) {
                 tail_content_to_stream = cleaned;

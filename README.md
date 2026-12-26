@@ -23,6 +23,7 @@ Runs **EXL3** (`1.60bpw`–`3.5bpw`+), native **Safetensors** (`BF16`, `FP8`, `M
 ## Contents
 
 - [Supported Models](#supported-models)
+- [Tool Calling, Parallel Tools & API Support](#tool-calling-parallel-tools--api-support)
 - [GGUF, Model & Quantization Support by Engine & Area](#gguf-model--quantization-support-by-engine--area)
 - [Benchmarks](#benchmarks)
 - [Flags & Environment Variables](#flags--environment-variables)
@@ -78,6 +79,26 @@ flowchart LR
     style P0 fill:#0e7490,stroke:#22d3ee,color:#ffffff
     style P1 fill:#7c2d12,stroke:#fb923c,color:#ffffff
 ```
+
+---
+
+## Tool Calling, Parallel Tools & API Support
+
+All four engines support **single and parallel tool calling**, **`tool_choice`** (`none`, `auto`, `required`, and named function forcing), **`parallel_tool_calls: false`** (and Anthropic `disable_parallel_tool_use: true`), and **parallel `tool_call_id` result alignment** (verified by [`tests/test_tool_calls_all_models.py`](tests/test_tool_calls_all_models.py) and native C++ unit checks):
+
+| Feature / Capability | DeepSeek-V4.1-Flash (`maya-ds4`) | Hy4.1-Flash (`maya-hy4`) | Mistral 5 NemoChonk (`strata-nemochonk`) | Meta Muse-Glimmer 1.5 (`strata-glimmer`) |
+| --- | --- | --- | --- | --- |
+| **Native Tool Wire Format** | DSML (`<｜DSML｜ calls>` / `invoke` + `namespace::name`) | `<tool_calls:opensource>` / `<tool_call:opensource>` / `<arg_key/value>` | Tekken v15 `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]name[ARGS]{...}` | Muse `<atem:function_calls>` / `<atem:invoke>` (`serve/muse_dialect.py`) |
+| **Single & Parallel Tool Calls** | **Yes** (live streaming deltas, `index: 0..N-1`) | **Yes** (live streaming deltas, `index: 0..N-1`) | **Yes** (multi-call `[TOOL_CALLS]` extraction + lossless KV prefix cache) | **Yes** (wired via `MuseRewriter` + `OutputParser` when served via `serve/server.py`) |
+| **Parallel `tool_call_id` Reordering** | **Yes** (`sort_tool_results_by_call_order` across Chat, Anthropic & Responses) | **Yes** (preserves `id` / `tool_call_id` for Jinja `render_tool_responses`) | **Yes** (`TekkenTokenizer::encode_chat_v15_messages` aligns out-of-order clusters) | **Yes** (preserves `id`, `tool_call_id`, and `name` for Muse tool turns) |
+| **`tool_choice` (`none`/`auto`/`required`/named)** | **Yes** | **Yes** (forced `<tool_calls:opensource><tool_call:opensource><name>`) | **Yes** (`none` strips tools; `required`/named prefills `[TOOL_CALLS]` / `[ARGS]`) | **Yes** (forced prefill via `muse_dialect.force_text`) |
+| **`parallel_tool_calls: false` / `disable_parallel_tool_use`** | **Yes** (OpenAI Chat, Responses & Anthropic) | **Yes** (OpenAI Chat, Responses & Anthropic) | **Yes** (early-stops after 1st complete tool call) | **Yes** (OpenAI Chat, Responses & Anthropic) |
+| **APIs Exposed** | OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, OpenAI `/v1/responses`, Ollama `/api/chat` | OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, OpenAI `/v1/responses`, Ollama `/api/chat` | Standalone: OpenAI `/v1/chat/completions`, `/v1/models`, `/api/tokens`, `/metrics`, Web UI *(Anthropic & Responses via `serve/server.py`)* | Via `serve/server.py --engine maya`: OpenAI Chat, Anthropic `/v1/messages`, OpenAI `/v1/responses`, Ollama `/api/chat` |
+| **Reasoning Effort Levels** | `none`, `low`, `high`, `max` (`reasoning_content`) | `none`, `high` (`reasoning_content`) | `none`, `low`, `high`, `max` (`reasoning_content`) | `low`, `medium`, `high`, `xhigh` (`to=self` -> `reasoning_content`) |
+| **Vision & Refusal Ablation** | Built-in `BF16` ViT (`--vision on`), per-request `--ablate` | GGUF `mmproj` (`0 B` perm VRAM), abliterated `Mix-256G` | Lazy 30L Pixtral ViT (`--vision 1`), fused `--ablate` | GGUF `--mmproj` (`auto` / `cpu` / `gpu`) |
+| **OpenCode / Coding Agent Ready** | **Yes** (`deepseek-local/deepseek-v4.1-flash`) | **Yes** (`hy4-local/hy4.1-flash-abliterated-mix256g`) | **Yes** (`nemochonk/nemochonk-nano-1m`, `nemochonk-flash/nemochonk-flash-422b`) | **Yes** (OpenAI-compatible via `serve/server.py`) |
+
+> **Streaming note for standalone `strata-nemochonk`:** When served directly via `strata-nemochonk --port 8080`, prose before `[TOOL_CALLS]` streams live token-by-token, and once `[TOOL_CALLS]` begins, all single or parallel tool calls are buffered and emitted together in a valid OpenAI SSE `tool_calls` chunk at turn completion.
 
 ---
 

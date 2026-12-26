@@ -59,7 +59,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, muse_kind, savings  # noqa: E402
+from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, muse_dialect, muse_kind, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
@@ -3561,7 +3561,10 @@ class Service:
                             # Hy4-flash with <｜hy_end:..｜> (and would start the next turn with <｜hy_start:..｜>)
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
-                             if getattr(template, "hy4", False) else []))
+                             if getattr(template, "hy4", False) else []) +
+                            # Meta Muse-Glimmer ends a turn with <|eot|> or <|end_of_text|>
+                            (list(muse_kind.end_ids(tokenizer))
+                             if getattr(template, "muse", False) else []))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
@@ -4789,6 +4792,9 @@ class Service:
                 prefill = "\n\n<｜DSML｜ calls>\n" + (f'<｜DSML｜ invoke name="{force}">\n' if force else "")
             elif getattr(self.template, "minimax", False):
                 prefill = MINIMAX_NS + "<tool_call>\n" + (MINIMAX_NS + f'<invoke name="{force}">' if force else "")
+            elif getattr(self.template, "muse", False):
+                # Meta Muse-Glimmer: channel/ATEM spelling ` to=NAME<|message|><atem:function_calls><atem:invoke name="NAME">\n`
+                prefill = muse_dialect.force_text(CALL_START + "\n" + (f"<function={force}>\n" if force else ""))
             elif getattr(self.template, "inkling", False):
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
@@ -5012,7 +5018,8 @@ class Service:
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False), nemochonk=getattr(self.template, "nemochonk", False))
+                                                 qwen4=getattr(self.template, "qwen4", False), nemochonk=getattr(self.template, "nemochonk", False),
+                                                 hy4=getattr(self.template, "hy4", False), muse=getattr(self.template, "muse", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5726,7 +5733,9 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
-        single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
+        tc_req = (sampling or {}).get("tool_choice")
+        single_tool = ((sampling or {}).get("parallel_tool_calls") is False
+                       or (isinstance(tc_req, dict) and tc_req.get("disable_parallel_tool_use") is True))
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
@@ -5743,6 +5752,7 @@ class Service:
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
                                 nemochonk=getattr(self.template, "nemochonk", False),
+                                muse=getattr(self.template, "muse", False),
                                 reject_tool_protocol=reject_tool_protocol)
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
@@ -7464,7 +7474,8 @@ def make_handler(svc: Service):
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     hy4=getattr(svc.template, "hy4", False), muse=getattr(svc.template, "muse", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8373,8 +8384,9 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
+            messages, tools, kw = openai_to_messages(sampling, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     hy4=getattr(svc.template, "hy4", False), muse=getattr(svc.template, "muse", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8411,7 +8423,8 @@ def make_handler(svc: Service):
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     hy4=getattr(svc.template, "hy4", False), muse=getattr(svc.template, "muse", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8523,7 +8536,8 @@ def make_handler(svc: Service):
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False))
+                                                        qwen4=getattr(svc.template, "qwen4", False), nemochonk=getattr(svc.template, "nemochonk", False),
+                                                        hy4=getattr(svc.template, "hy4", False), muse=getattr(svc.template, "muse", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer

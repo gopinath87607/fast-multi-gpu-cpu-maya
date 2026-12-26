@@ -31,7 +31,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
 from serve.glm_dsa_template import effort_dialect
-from serve import qwen4moe_chat
+from serve import muse_dialect, qwen4moe_chat
 
 # What the chat template refuses a request with (its `raise_exception` global, ChatTemplate below).  jinja2's exception
 # is no ValueError, so an uncaught one escapes the server's except clauses and the connection is dropped with no answer:
@@ -113,6 +113,12 @@ class ChatTemplate:
         self.nemochonk = "MODEL_SETTINGS" in self.source and "[INST]" in self.source
         if self.nemochonk and "[THINK]" in self.source:
             self.keeps_thinking = True
+        # Meta Muse-Glimmer 1.5 (strata-glimmer): channel headers ` to=self<|message|>...<|eom|> to=user<|message|>`
+        # and ATEM tool calls `<atem:function_calls><atem:invoke ...>` (serve/muse_dialect.py)
+        self.muse = ("<atem:function_calls>" in self.source or
+                     ("<|start|>assistant" in self.source and "<|message|>" in self.source and "<|eom|>" in self.source))
+        flat_src = muse_dialect.flat_tool_template(self.source) if self.muse else None
+        self._muse_flat_template = env.from_string(flat_src) if flat_src else None
 
     def effort_shown(self, value) -> str | None:
         """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
@@ -128,6 +134,9 @@ class ChatTemplate:
             if level == "auto":
                 return "high"
             return "low" if level in ("none", "low") else level
+        if self.muse:
+            key = str(value or "").strip().lower()
+            return muse_dialect.EFFORT.get(key)
         level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
@@ -135,11 +144,14 @@ class ChatTemplate:
 
     def thinking_levels(self) -> list | None:
         """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
-        "thinking_levels".  Qwen4: none, low, high and max.  NemoChonk: low, high and max.  None for every other model."""
+        "thinking_levels".  Qwen4: none, low, high and max.  NemoChonk: low, high and max.  Muse: low, medium, high,
+        xhigh.  None for every other model."""
         if self.qwen4:
             return list(qwen4moe_chat.LEVELS)
         if self.nemochonk:
             return ["low", "high", "max"]
+        if self.muse:
+            return ["low", "medium", "high", "xhigh"]
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -257,6 +269,19 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
+        if self.muse:
+            off = kwargs.pop("enable_thinking", None) is False
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            level = name or level
+            if off:
+                kwargs.update(muse_dialect.OFF_KWARGS)
+            elif level is not None:
+                kwargs.update(muse_dialect.effort_kwargs(level))
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            tmpl = self._muse_flat_template if (self._muse_flat_template is not None and tools
+                                                and muse_dialect.flat_tools(tools)) else self.template
+            return tmpl.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
         off = False
         if self.glm_effort:
             off = kwargs.pop("enable_thinking", True) is False
@@ -793,12 +818,14 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
 
 
 def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                       qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       qwen4: bool = False, nemochonk: bool = False, hy4: bool = False,
+                       muse: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
-    ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
-    the tool call ids and a tool message's name do (its template names a tool result by them).  qwen4
-    (ChatTemplate.qwen4): the messages and the thinking settings in its template's form (serve/qwen4moe_chat.py).
-    nemochonk (ChatTemplate.nemochonk): keeps tool_call_id / call ids and passes response_format to the template."""
+    ChatTemplate.glm_dsa), hy4 (Hy4.1-Flash's template: orders parallel tool results by tool_call_id), and muse
+    (Muse-Glimmer) keep tool call ids.  inkling (ChatTemplate.inkling): the tool call ids and a tool message's name do
+    (its template names a tool result by them).  qwen4 (ChatTemplate.qwen4): the messages and the thinking settings in
+    its template's form (serve/qwen4moe_chat.py).  nemochonk (ChatTemplate.nemochonk): keeps tool_call_id / call ids
+    and passes response_format to the template."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -863,11 +890,11 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if (glm_dsa or inkling or nemochonk) and role == "tool":
-            tid = m.get("tool_call_id") or (m.get("call_id") if nemochonk else None)
-            if tid:                                                              # GLM-5.3 orders parallel results by id
-                out["tool_call_id"] = tid                                        # (Inkling 2 / NemoChonk match by it)
-        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
+        if (glm_dsa or inkling or nemochonk or hy4 or muse) and role == "tool":
+            tid = m.get("tool_call_id") or (m.get("call_id") if (nemochonk or hy4 or muse) else None)
+            if tid:                                                              # GLM-5.3 / Hy4 order parallel results by id
+                out["tool_call_id"] = tid                                        # (Inkling 2 / NemoChonk / Muse match by it)
+        if (inkling or muse) and role == "tool" and m.get("name"):   # Inkling 2 / Muse write the tool's name in a result's header
             out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
@@ -877,7 +904,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if (glm_dsa or inkling or nemochonk) and c.get("id"):
+                if (glm_dsa or inkling or nemochonk or hy4 or muse) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -919,8 +946,9 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                          qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
+                          qwen4: bool = False, nemochonk: bool = False, hy4: bool = False,
+                          muse: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling, hy4, muse: as
     openai_to_messages.  qwen4: the tool call ids too (its template orders a run of results by them)."""
     check_messages(req)
     messages = []
@@ -953,12 +981,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (glm_dsa or inkling or qwen4 or nemochonk) and block.get("id"):
+                elif (glm_dsa or inkling or qwen4 or nemochonk or hy4 or muse) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if (glm_dsa or inkling or qwen4 or nemochonk) and block.get("tool_use_id"):
+                if (glm_dsa or inkling or qwen4 or nemochonk or hy4 or muse) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1112,6 +1140,18 @@ def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False)
         raise MalformedToolCall(body)
     name = body[len(FUNC_START):body.index(">")]
     rest = body[body.index(">") + 1:]
+    if "<arguments>" in rest and "</arguments>" in rest and "<parameter=" not in rest:
+        a0 = rest.index("<arguments>") + len("<arguments>")
+        a1 = rest.rfind("</arguments>")
+        if a1 >= a0:
+            raw_json = rest[a0:a1].strip()
+            try:
+                parsed = json.loads(raw_json) if raw_json else {}
+            except ValueError as e:
+                raise MalformedToolCall(body) from e
+            if not isinstance(parsed, dict):
+                parsed = {"input": parsed}
+            return ToolCall(name=name, arguments=parsed)
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
@@ -2039,6 +2079,69 @@ class NemoChonkRewriter:
         return "".join(out)
 
 
+class MuseRewriter:
+    """Meta Muse-Glimmer 1.5 (`serve/muse_dialect.py`) adapter for OutputParser.
+
+    Translates Muse's channel stream (`to=self` reasoning, `to=user`/`to=commentary` content, and
+    `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`
+    single or parallel tool calls) into THINK_AGAIN / </think> and GLM-style `<tool_call>` blocks with
+    JSON-typed values so OutputParser streams reasoning, text, and parallel tool calls identically across
+    OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses APIs."""
+
+    _CALL_RE = re.compile(r"^<tool_call>\s*<function=([^>\n]+)>\s*<arguments>(.*)</arguments>\s*</function>\s*</tool_call>$", re.S)
+
+    def __init__(self, tools: list[dict] | None = None, thinking: bool = True):
+        self.dialect = muse_dialect.MuseDialect(tools)
+        self.open = bool(thinking)
+
+    def _close(self) -> str:
+        if self.open:
+            self.open = False
+            return THINK_END
+        return ""
+
+    def _emit_events(self, evs: list[tuple[str, str]]) -> str:
+        out: list[str] = []
+        for kind, text in evs:
+            if kind == "boundary" or not text:
+                continue
+            if kind == "reasoning":
+                if not self.open:
+                    self.open = True
+                    out.append(THINK_AGAIN)
+                out.append(text)
+                continue
+            out.append(self._close())
+            if kind == "content":
+                m = self._CALL_RE.match(text.strip())
+                if m:
+                    name = m.group(1).strip()
+                    try:
+                        parsed = json.loads(m.group(2))
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        parts = [CALL_START, name]
+                        for k, v in parsed.items():
+                            val = json.dumps(v, ensure_ascii=False).replace("<", "\\u003c")
+                            parts.append(ARG_KEY + str(k) + ARG_KEY_END + ARG_VAL + val + ARG_VAL_END)
+                        parts.append(CALL_END)
+                        out.append("".join(parts))
+                        continue
+            # Literal/rejected blocks or plain answer text: prevent OutputParser from mis-parsing rejected <tool_call>.
+            if kind == "literal" and CALL_START in text:
+                out.append(text.replace(CALL_START, "<\u200btool_call>"))
+            else:
+                out.append(text)
+        return "".join(out)
+
+    def feed(self, text: str) -> str:
+        return self._emit_events(self.dialect.feed_events(text, final=False))
+
+    def finish(self) -> str:
+        return self._emit_events(self.dialect.feed_events("", final=True))
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -2047,7 +2150,7 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False,
-                 reject_tool_protocol: bool = False, nemochonk: bool = False):
+                 reject_tool_protocol: bool = False, nemochonk: bool = False, muse: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -2064,11 +2167,12 @@ class OutputParser:
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
             InklingRewriter(thinking, note=inkling_note) if inkling else \
-            NemoChonkRewriter(thinking, token_only_end=token_only_end) if nemochonk else None
+            NemoChonkRewriter(thinking, token_only_end=token_only_end) if nemochonk else \
+            MuseRewriter(tools, thinking=thinking) if muse else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax or inkling or nemochonk else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if dsml or minimax or inkling or nemochonk or muse else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
