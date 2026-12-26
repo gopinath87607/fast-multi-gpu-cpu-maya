@@ -107,6 +107,7 @@ if [ "$ulim" != "unlimited" ] && [ "${ulim:-0}" -lt "$ULIM_MIN_KB" ]; then
   echo "warning: ulimit -l is $ulim kB (< $ULIM_MIN_KB kB); mlock may fail (raise memlock limit)" >&2
 fi
 
+echo "[hy4] Sampling defaults: temperature=0.9, top_p=1.0, top_k=off, min_p=off, reasoning_effort=high (tencent/Hy4.1-flash recommended)"
 cd "$ROOT"
 exec /usr/bin/numactl --interleave=0,1 /home/gopi/project-maya/.venv/bin/python \
   "$ROOT/serve/server.py" --engine maya --config "$CONFIG" --port 8080 --open

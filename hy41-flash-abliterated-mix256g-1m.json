@@ -80,16 +80,10 @@
     3
   ],
   "sampling": {
-    "temperature": 0.7,
-    "top_p": 0.95,
-    "min_p": 0.05,
-    "presence_penalty": 1.0
+    "temperature": 0.9,
+    "top_p": 1.0
   },
   "reasoning_effort": "high",
-  "thinking_budget": 4096,
-  "installer": {
-    "thinking_budget_set": true
-  },
   "lib_dirs": [
     "/usr/local/cuda-13.2/lib64",
     "/usr/local/cuda-13.2/targets/x86_64-linux/lib"

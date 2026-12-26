@@ -1317,6 +1317,14 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     if (ram_gb > 0.1) std::printf(" ram_gb=%.1f", ram_gb);
     std::printf("\n");
     for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
+    uint64_t last_vram_epoch = m.vram_epoch();
+    auto emit_vram_if_changed = [&]() {
+        const uint64_t ep = m.vram_epoch();
+        if (ep == last_vram_epoch) return;
+        last_vram_epoch = ep;
+        for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());
+        std::fflush(stdout);
+    };
     if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
     if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)
     if (const hy4::VisionGeo* vg = m.vision())   // (serve/hy4_vision.py's Geometry.from_info)
@@ -1509,6 +1517,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                             ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from);
                 std::fflush(stdout);
             }
+            emit_vram_if_changed();
             if (in.stop.load() && !last) {
                 cancel = true;
                 break;
@@ -1561,6 +1570,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             if (d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) d_acc / (double) d_off, d_acc,
                                        d_off);
             std::printf(" engram_ms=%.3f\n", dec_n > 0 ? d_eg / (double) dec_n : 0.0);
+            emit_vram_if_changed();
         };
         const float floor = r.conf >= 0.0f ? r.conf : floor0;
         std::vector<int> drafts;
@@ -1794,6 +1804,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::string perr;
             if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
             m.idle();
+            emit_vram_if_changed();
         }
         std::fprintf(stderr,
                      "maya hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "

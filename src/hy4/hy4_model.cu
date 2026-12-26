@@ -724,6 +724,7 @@ struct Gpu {
     size_t decode_b = 0;
     size_t dec_ws_floats = 0;
     size_t borrow_bytes = 0;
+    size_t last_borrow_bytes = 0;
     uint8_t* sub_arena = nullptr;
     size_t sub_at = 0, sub_cap = 0;
     uint8_t* ab_stage = nullptr;
@@ -1524,7 +1525,8 @@ struct Model::Impl {
             if (l.slot_of.empty()) return l.experts != nullptr ? g.n_expert : 0;
             long long n = 0;
             for (int x : l.slot_of) n += x >= 0;
-            if (l.borrow_active) n += l.borrow_n + l.kv_sh_n;
+            n += l.kv_sh_n;
+            if (l.borrow_active) n += l.borrow_n;
             return n;
         };
         int cur = -1;
@@ -1573,13 +1575,14 @@ struct Model::Impl {
             for (const KvSharedSlot& ks : kv_sh_slots)
                 if (ks.expert >= 0 && ks.gpu == (int) i && ks.dst_il >= 0 && ks.dst_il < g.n_layer)
                     kv_lent_b += L[(size_t) ks.dst_il].blob;
+            const size_t report_borrow = gp.borrow_bytes ? gp.borrow_bytes : (ab_on ? gp.last_borrow_bytes : 0);
             char b[560];
             std::snprintf(b, sizeof b,
                           "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_lent=%zu kv_ram=0 act=0 drafter=%zu window=0 "
                           "pool=%zu helper=0 tail=0 borrow=%zu vision=0 vision_own=0 prompt=%zu tp=0 tp_n=%d slots=%lld "
                           "ctx=%lld layers=%d-%d",
                           gp.dev, pci, tot, fr, gp.vbytes[kVWeights], gp.vbytes[kVKv], kv_lent_b, gp.vbytes[kVDrafter] + hm_b,
-                          gp.vbytes[kVPool], gp.borrow_bytes, gp.vbytes[kVPrompt], member ? tp : 1, slots,
+                          gp.vbytes[kVPool], report_borrow, gp.vbytes[kVPrompt], member ? tp : 1, slots,
                           (long long) o.max_ctx, a, z);
             out.push_back(b);
         }
@@ -4589,6 +4592,10 @@ struct Model::Impl {
                     !gp.alloc(l.slot_d, (size_t) g.n_expert, err))
                     return false;
                 l.experts = l.grow_buf + kvb;
+                // Charge the KV rows portion of l.grow_buf to kVKv rather than kVPool (caches() reuses l.grow_buf).
+                const size_t mv = std::min(gp.vbytes[kVPool], kvb);
+                gp.vbytes[kVPool] -= mv;
+                gp.vbytes[kVKv] += mv;
             } else if (!gp.alloc(l.experts, l.blob * (size_t) std::max(1, l.n_res), err) ||
                        !gp.alloc(l.slot_d, (size_t) g.n_expert, err)) {
                 return false;
@@ -8716,6 +8723,8 @@ struct Model::Impl {
     int64_t grow_cap = std::numeric_limits<int64_t>::max();   // (positions every growing layer's cache holds: none lent yet)
     int64_t grow_lent = 0, grow_back = 0, grow_moves = 0;
     int grow_said = 0;
+    uint64_t vram_seq = 0;
+    bool vram_need_acquire_emit = false;
     struct KvSharedSlot {
         int gpu = -1;
         int src_il = -1;
@@ -9134,6 +9143,7 @@ struct Model::Impl {
                 }
                 l.experts += (size_t) d * l.blob;
                 l.n_res -= d;
+                if (st.experts_vram >= d) st.experts_vram -= d;
                 l.grow_k = want;
                 grow_back += d;
                 dirty[(size_t) l.il] = 1;
@@ -9166,6 +9176,8 @@ struct Model::Impl {
                          "evicted %d) past %lld positions\n",
                          tot_lent, own_lent, kv_sh_total_slots, evicted_sh, (long long) grow_cap);
             grow_said = tot_lent;
+            ++vram_seq;
+            if (!ab_borrowed && ab_on) vram_need_acquire_emit = true;
         }
         ++grow_moves;
         return true;
@@ -9271,6 +9283,7 @@ struct Model::Impl {
                 }
                 l.experts += (size_t) d * l.blob;
                 l.n_res -= d;
+                if (st.experts_vram >= d) st.experts_vram -= d;
                 l.grow_k = want;
                 grow_back += d;
                 l.pf_table_dirty = true;
@@ -9311,6 +9324,7 @@ struct Model::Impl {
                 for (int i = 0; i < a; ++i) l.slot_of[(size_t) cand[(size_t) i]] = i;
                 l.experts = base;
                 l.n_res += a;
+                if (st.experts_vram > 0) st.experts_vram += a;
                 l.grow_k += a;
                 grow_lent += a;
                 CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
@@ -9325,10 +9339,13 @@ struct Model::Impl {
         int own_lent = 0;
         for (const Layer& l : L) own_lent += l.grow_k;
         const int tot_lent = own_lent + kv_sh_total_slots;
-        if (tot_lent != grow_said)
+        if (tot_lent != grow_said) {
             std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %d more routed experts in VRAM (%d own + %d shared), "
                          "in the KV/pooled room past %lld positions\n",
                          tot_lent, own_lent, kv_sh_total_slots, (long long) grow_cap);
+            ++vram_seq;
+            if (!ab_borrowed && ab_on) vram_need_acquire_emit = true;
+        }
         grow_said = tot_lent;
         ++grow_moves;
         return true;
@@ -9740,6 +9757,7 @@ struct Model::Impl {
             if (gp.s) CK(cudaStreamSynchronize(gp.s));
             gp.apply_arena(gp.dec_ptrs);
             gp.borrow_bytes = gpu_bytes[gi];
+            gp.last_borrow_bytes = gpu_bytes[gi];
             for (int il = 0; il < g.n_layer; ++il) {
                 Layer& l = L[(size_t) il];
                 if (l.gpu != (int) gi || !l.borrow_eptr) continue;
@@ -9780,6 +9798,10 @@ struct Model::Impl {
         ab_dfly_slots = df_slots;
         ab_dfly_bytes = df_bytes;
         ab_borrowed = true;
+        if (vram_need_acquire_emit) {
+            vram_need_acquire_emit = false;
+            ++vram_seq;
+        }
         ++ab_acquires;
         ab_acquire_s += now_s() - t0;
         if (df.lent && df_slots > 0) {
@@ -9812,6 +9834,8 @@ struct Model::Impl {
             if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
         }
         df.lent = true;
+        ++vram_seq;
+        vram_need_acquire_emit = true;
         return true;
     }
     bool dfly_restore(std::string& err) {
@@ -9829,6 +9853,8 @@ struct Model::Impl {
             if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
         }
         df.lent = false;
+        ++vram_seq;
+        vram_need_acquire_emit = true;
         return true;
     }
     bool set_spec_active(bool on, std::string& err) {
@@ -18301,6 +18327,7 @@ double Model::pinned_ram_gb() const {
 }
 std::vector<std::string> Model::info_lines() const { return m->info; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
+uint64_t Model::vram_epoch() const { return m->vram_seq; }
 std::string Model::room_report() const { return m->room_out; }
 
 }  // namespace hy4

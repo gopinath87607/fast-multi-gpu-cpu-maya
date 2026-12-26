@@ -518,6 +518,8 @@ function GpuStats({r}) {
 }
 function gpuDetail(g, segs, m) {
   const eng = m.engine || {}, live = m.live || {}, last = (m.requests || [])[0];
+  const isHy4 = eng.engine_kind === "hy4";
+  const hy4BorrowSrc = g.borrow > ((g.parts || {}).prompt || 0) ? "prompt/drafter" : "prompt";
   const ctx = g.ctx || eng.max_context || 0;
   const inUse = live.state !== "idle" ? (live.prompt_tokens || 0) + (live.generated || 0)
               : last ? (last.prompt_tokens || 0) + (last.output_tokens || 0) : 0;
@@ -527,12 +529,16 @@ function gpuDetail(g, segs, m) {
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : "") +
         (g.kv_lent ? ` · ${gb(g.kv_lent)} GB lent to experts` : ""),
     act: "one token's working buffers",
-    prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
+    prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through" +
+            (isHy4 && g.borrow ? ` · ${gb(g.borrow)} GB lent to experts between prompts` : ""),
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
     drafter: [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
-    pool: [g.slots ? `${fmt(g.slots)} expert slots` : "",
-           g.borrow ? (eng.engine_kind === "hy4" ? `includes ${gb(g.borrow)} GB borrowed from KV/prompt/drafter`
-                                                 : `prompts borrow up to ${gb(g.borrow)} GB of it`) : ""].filter(Boolean).join(" · "),
+    pool: [g.slots ? `${fmt(g.slots)} ${isHy4 ? "active " : ""}expert slots` : "",
+           isHy4 ? ((g.kv_lent || g.borrow)
+                    ? `base pool + ${[g.kv_lent ? `${gb(g.kv_lent)} GB from KV` : "",
+                                      g.borrow ? `${gb(g.borrow)} GB from ${hy4BorrowSrc}` : ""].filter(Boolean).join(" + ")}`
+                    : "")
+                 : (g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : "")].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
@@ -586,16 +592,30 @@ function GpuMap({m}) {
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
-  // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
+  // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's (Hy4: experts borrow unused KV & idle prompt buffers)
+  const isHy4 = eng.engine_kind === "hy4";
   const vis = map.find((g) => g.vision_lent);
-  const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
+  const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0
+    ? (isHy4 ? Math.min(g.borrow, (g.parts || {}).prompt || g.borrow)
+             : ((g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0))
+    : 0) : 0;
+  const totKvLent = isHy4 ? sum((g) => g.kv_lent) : 0;
+  const totBorrow = isHy4 ? sum((g) => g.borrow) : 0;
+  const totSlots = isHy4 ? sum((g) => g.slots) : 0;
+  const hy4PoolTot = (tot.pool || 0) + totKvLent + totBorrow;
+  const hy4Note = isHy4 && (totKvLent > 0 || totBorrow > 0)
+    ? `Active experts also use ${[totKvLent > 0 ? `${gb(totKvLent)} GB lent from unused KV cache` : "",
+                                  totBorrow > 0 ? `${gb(totBorrow)} GB from idle prompt buffers` : ""].filter(Boolean).join(" and ")}` +
+      ` (${gb(hy4PoolTot)} GB total${totSlots ? ` across ${fmt(totSlots)} VRAM slots` : ""}; reclaimed automatically as prompts grow).`
+    : "";
   const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
-            : lentNow ? (eng.engine_kind === "hy4"
-                ? `Reading a prompt: KV and prompt buffers reclaim up to ${gb(lentNow)} GB from borrowed expert slots (hatched).`
-                : `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).`) : "";
+            : lentNow ? (isHy4
+                ? `Reading a prompt: prompt buffers reclaim ${gb(lentNow)} GB from borrowed expert slots (hatched).`
+                : `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).`) : hy4Note;
   // advice: memory the expert pool could have at the next start
   const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
-  const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
+  const slotBytes = (g) => (g.parts.pool || 0) + (isHy4 ? (g.kv_lent || 0) + (g.borrow || 0) : 0);
+  const more = (g, b) => (g.slots && slotBytes(g) ? Math.max(0, Math.floor(b / (slotBytes(g) / g.slots))) : 0);
   const where = (gs) => (one ? "this GPU" : gpuList(gs));
   const pools = (gs) => (one ? "the expert pool" : gs.length > 1 ? "their expert pools" : "its expert pool");
   // A dedicated helper (or drafter-only device) has no primary pool to grow on restart.
@@ -630,13 +650,15 @@ function GpuMap({m}) {
     <div class="gpurows" data-focus=${focus || undefined} onPointerLeave=${() => { setFocus(null); setTip(null); }}>
       ${rows.map((r) => {
         const g = r.g, p = g.parts || {}, o = isOpen(r);
-        const lent = reading && !g.vision_lent && g.borrow > 0 && p.pool > 0 ? Math.min(100, (100 * g.borrow) / p.pool) : 0;
+        const hatchKey = isHy4 ? "prompt" : "pool";
+        const hatchBase = p[hatchKey] || 0;
+        const lent = reading && !g.vision_lent && g.borrow > 0 && hatchBase > 0 ? Math.min(100, (100 * g.borrow) / hatchBase) : 0;
         const line = html`
           <span class="gpurow__name"><b>${gpuLabel(g)}</b><span>${[gpuName(g), gpuLayers(g, eng)].filter(Boolean).join(" · ")}</span></span>
           <span class="gpurow__track"><span class="gpubar" role="img" onPointerMove=${(e) => move(e, r)}
               aria-label=${`${gpuLabel(g)}: ` + r.segs.map((s) => `${s.label} ${gpuGb(s.bytes)}`).join(", ")}>
               ${r.segs.map((s) => html`<span class="gpubar__seg" data-k=${s.key} style=${`--gm-c:var(--gm-${s.key});flex-grow:${s.bytes / (g.total || 1)}`}>
-                ${s.key === "pool" ? html`<i class="gpubar__lent" style=${`width:${lent}%`}></i>` : null}</span>`)}</span>
+                ${s.key === hatchKey && lent > 0 ? html`<i class="gpubar__lent" style=${`width:${lent}%`}></i>` : null}</span>`)}</span>
             ${one ? null : html`<${GpuStats} r=${r.read}/>`}</span>
           <span class="gpurow__used num"><b>${gb(Math.max(0, g.total - (g.free || 0)))}</b><span> / ${gb(g.total, 0)} GB</span>
             ${fold ? html`<${Icon} name="chevron" sm cls=${o ? "chev" : "chev is-closed"}/>` : null}</span>`;
