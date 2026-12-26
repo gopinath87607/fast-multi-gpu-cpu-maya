@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe")
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk", "glimmer")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
@@ -33,11 +33,11 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4mo
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4; Qwen4: its GGUFs' general.name)
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "Mistral-5-NemoChonk", "glimmer": "Muse-Glimmer-1.5-30B"}
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
          "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "Mistral 5 NemoChonk", "glimmer": "Muse-Glimmer 1.5"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -87,6 +87,8 @@ MODEL_DEFAULTS = {
     # high ("By default, Qwen4 operates in thinking mode reasoning_effort=high"; the page offers none / low / high /
     # max, max the template's xhigh - docs/QWEN4MOE_PLAN.md, section 3A)
     QWEN4: ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
+    "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "max"),
+    "glimmer": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "high"),
 }
 GLM53 = "glm53"
 
@@ -184,9 +186,8 @@ THINK_BUDGET_MIN, THINK_BUDGET_MAX = 256, 262144
 
 def default_thinking_budget(cfg: dict) -> int:
     """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET, by model_key), else
-    32768.  Inkling 2 and DeepSeek-V4.1 have none unless one is set (0: model closes thinking itself, matching
-    official DeepSeek behavior)."""
-    if family_of(cfg) in ("ik2", "deepseek"):
+    32768.  Inkling 2, DeepSeek-V4.1, NemoChonk and Muse-Glimmer have none unless one is set (0: model closes thinking itself)."""
+    if family_of(cfg) in ("ik2", "deepseek", "nemochonk", "glimmer"):
         return 0
     return QUANT_THINK_BUDGET.get((model_key(cfg), tier_of(cfg)), OLD_THINK_BUDGET)
 
@@ -570,6 +571,10 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "nemochonk" or exe.startswith("strata-nemochonk"):
+        return "nemochonk"
+    if inst.get("family") == "glimmer" or cfg.get("arch") == "muse-glimmer" or exe.startswith(("strata-glimmer", "strata-muse")):
+        return "glimmer"
     if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
         return QWEN4
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):
@@ -599,15 +604,16 @@ def config_key(cfg: dict) -> str | None:
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
-        return inst.get("hy4_quant") or "maya-xs"
+        q = inst.get("hy4_quant")
+        return str(q).lower() if q else None
     if fam == "qwen":   # (its keys are lower case: a hand-edited "UD-IQ2_XS" is the same files and the same name)
         return str(inst.get("qwen_quant") or "q5_k_m").lower()
-    if fam == "hy4":
-        return str(inst.get("hy4_quant") or "q4_k_m").lower()
     if fam == "ik2":
         return str(inst.get("ik2_quant") or IK2_UNSLOTH).lower()   # (a record without one: before Maya's file)
     if fam == "ling":                                  # (a Maya size's key, "maya-s"; a GGUF of the user's own: none)
         return str(inst["ling_quant"]).lower() if inst.get("ling_quant") else None
+    if fam in ("nemochonk", "glimmer"):
+        return str(inst.get("quant")).lower() if inst.get("quant") else None
     if fam == QWEN4:                                   # (unsloth's quant, "ud-q4_k_xl" - any case, or any of its names;
         q = inst.get("qwen4moe_quant")                 #  a GGUF of the user's own: none)
         hit = resolve(str(q)) if q else None           # (a full name: "Qwen4-35B-A3B-UD-Q4_K_XL")

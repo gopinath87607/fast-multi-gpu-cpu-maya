@@ -138,12 +138,14 @@ export function relTime(t) {
 // (Ling-3.2-air: its name as inclusionAI writes it; no mark in lobe-icons' set here, so none)
 // (Qwen4-35B-A3B, "qwen4-35b-a3b": Qwen's mark - the same rule - and its name as Qwen writes it, both forms)
 const MODEL_LOGOS = [[/glm/i, "glm", true], [/deepseek/i, "deepseek"], [/minimax/i, "minimax"], [/qwen|cyber-frost/i, "qwen"],
-                     [/hy4/i, "hy4"]];
+                     [/hy4/i, "hy4"], [/nemochonk|mistral/i, "mistral"], [/muse|glimmer/i, "meta"]];
 export function modelLogo(name) {
   const m = MODEL_LOGOS.find(([re]) => re.test(name || ""));
   return m ? {src: `web/logo-${m[1]}.svg`, mono: !!m[2]} : null;
 }
-const NAME_WORDS = {glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax", qwen: "Qwen", hy4: "Hy4"};
+const NAME_WORDS = {glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax", qwen: "Qwen", hy4: "Hy4",
+                    nemochonk: "NemoChonk", mistral: "Mistral", muse: "Muse", glimmer: "Glimmer",
+                    ternarynet: "TernaryNet", mix256g: "Mix-256G", gguf: "GGUF"};
 // short: the form for a tight place (the chat header's button) - "Qwen-3.8-Flash-Next" for the CYBER-FROST fine-tune, whose full
 // name is "Qwen-3.8-Flash-Next (CYBER-FROST)" (its id, "cyber-frost-3.8-ps", is what the API reports and stays)
 export function modelName(id, short) {
@@ -153,13 +155,20 @@ export function modelName(id, short) {
   if (ling) return `Ling-${ling[1]}-air`;
   const q4 = String(id || "").match(/^qwen4-(\d+)b-a(\d+)b$/i);   // (Qwen4-35B-A3B: as Qwen writes it)
   if (q4) return `Qwen4-${q4[1]}B-A${q4[2]}B`;
-  return String(id || "").split(/[-_\s]+/).filter(Boolean).map((w) => {
+  const hy41 = String(id || "").match(/^hy4\.1-flash(?:-abliterated)?-mix256g$/i);
+  if (hy41) return short ? "Hy4.1 Flash Mix-256G" : "Hy4.1 Flash Abliterated Mix-256G";
+  const muse = String(id || "").match(/^muse[-_ ]?glimmer(?:[-_ ]?([\d.]+))?/i);
+  if (muse) return muse[1] ? `Muse-Glimmer ${muse[1]}` : "Muse-Glimmer";
+  const cleaned = String(id || "").replace(/^t-nemochonk/i, "T-NemoChonk").replace(/-gguf$/i, "");
+  return cleaned.split(/[-_\s]+/).filter(Boolean).map((w, i, arr) => {
     const lw = w.toLowerCase(), m = lw.match(/^([a-z]+)(\d.*)$/);
+    if (lw === "t" && i + 1 < arr.length && arr[i + 1].toLowerCase() === "nemochonk") return "T-";
     if (NAME_WORDS[lw]) return NAME_WORDS[lw];
     if (m && NAME_WORDS[m[1]]) return NAME_WORDS[m[1]] + m[2];   // (a brand with its version: qwen3.8)
+    if (/^\d+b$/i.test(lw) || /^a\d+b$/i.test(lw)) return lw.toUpperCase();   // (95B, 422B, A7B, A24B)
     if (/^[a-z]\d/.test(lw)) return lw.toUpperCase();             // (a version: v4.1, m3.1)
     return lw.charAt(0).toUpperCase() + lw.slice(1);
-  }).join(" ");
+  }).join(" ").replace(/\bT-\s+NemoChonk\b/, "T-NemoChonk");
 }
 
 // the platform's modifier key, as the shortcuts are shown

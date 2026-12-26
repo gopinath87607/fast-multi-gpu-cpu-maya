@@ -60,7 +60,7 @@ function saidDeleted(x) {
 // (m.shown: the server's own name for a model whose API id does not say it all - GLM-5.3 (744B); others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
+const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", suffix: "Suffix", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 // where a model computes, as its card and Details say it: Qwen4-35B-A3B's engine by its command (qwen4moeBackend), the
 // others by the setup's backend
@@ -199,7 +199,7 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads", "promote", "cpu_ffn"];
 const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
@@ -380,6 +380,8 @@ function fieldsOf(m, d) {
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
   if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
+  if (m.family === "nemochonk") return nemochonkFields(m, d, s, ch, images, gpus);
+  if (m.family === "glimmer") return glimmerFields(m, d, s, ch, images, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
@@ -766,6 +768,85 @@ function hy4Fields(m, d, s, ch, images, gpus) {
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+// Mistral 5 NemoChonk (strata-nemochonk: Nano 95B, Flash 422B, TernaryNet 422B GGUF)
+function nemochonkFields(m, d, s, ch, images, gpus) {
+  const opts = (m.choices && m.choices.draft) || ["auto", "suffix", "none"];
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {vram: d.kv_fp8 ? 6144 : 12288}, ["kv_fp8"]),
+      html`<${Row} label="Drafting" flag="--spec" changed=${ch("draft")}
+        hint="Auto combines suffix lookup with DFlash2 or MTP when configured. All speculative verification is 100% lossless.">
+        <${Seg} label="Drafting" value=${d.draft} options=${opts.map((id) => ({id, label: DRAFTS[id] || id}))}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      images,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Concurrent chat slots sharing the paged KV pool (1 to 16).">
+        <${Stepper} label="Answers at once" value=${d.parallel || 8} min=${1} max=${16} on=${(v) => setDraft({parallel: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="VRAM kept free" flag="--vram-reserve-gb" changed=${ch("reserve_gb")}
+        hint="Per GPU safety headroom beyond dense weights, KV and expert slots."
+        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
+        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="0.25" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+      html`<${Row} label="KV cache FP8" flag="--kv-fp8" changed=${ch("kv_fp8")}
+        hint="On: per-token scaled FP8-E4M3 KV + indexer cache (2x smaller, required for 1M context in 40 GB). Off: exact BF16 KV.">
+        <${Switch} label="KV cache FP8" on=${!!d.kv_fp8} onChange=${(v) => setDraft({kv_fp8: v})}/><//>`,
+      html`<${Row} label="Dense weights FP8" flag="--dense-fp8" changed=${ch("dense_fp8")}
+        hint="Quantize BF16 dense linear layers to FP8-B32 on load for more VRAM expert slots. Off: exact BF16.">
+        <${Switch} label="Dense weights FP8" on=${!!d.dense_fp8} onChange=${(v) => setDraft({dense_fp8: v})}/><//>`,
+      html`<${Row} label="LM head precision" flag="--head-fp8" changed=${ch("head_fp8")}
+        hint="Auto follows Dense weights FP8. BF16 keeps exact logits.">
+        <${Seg} label="LM head precision" value=${d.head_fp8 ?? -1} options=${[{id: -1, label: "Auto"}, {id: 0, label: "BF16"}, {id: 1, label: "FP8"}]}
+          onChange=${(v) => setDraft({head_fp8: v})}/><//>`,
+      html`<${Row} label="Lend/borrow pool tail" flag="--borrow" changed=${ch("borrow")}
+        hint="Temporarily lends MoE expert-pool tail slots to prefill and vision scratch, then restores them for decode.">
+        <${Switch} label="Lend/borrow pool tail" on=${!!d.borrow} onChange=${(v) => setDraft({borrow: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="Tokens processed per prefill chunk (default 4096)."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="4096" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="Promote threshold" flag="--promote" changed=${ch("promote")}
+        hint="Aged-LFU hits before promoting a cold expert into VRAM (0 disables dynamic promotions)."
+        warn=${whole(d.promote) ? null : "A whole number, or empty."}>
+        <${Num} label="Promote threshold" value=${d.promote} ph="4" unit="hits" on=${(v) => setDraft({promote: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="Threads computing cold experts from host RAM. Empty: engine auto-selects per NUMA node."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+// Meta Muse-Glimmer 1.5 (strata-glimmer: dense 30B GGUF)
+function glimmerFields(m, d, s, ch, images, gpus) {
+  const opts = (m.choices && m.choices.draft) || ["suffix", "none"];
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {}, ["kv"]),
+      html`<${Row} label="Drafting" flag="--draft / --suffix" changed=${ch("draft")}
+        hint="DFlash2 block-diffusion drafter (when configured) or zero-VRAM suffix lookup.">
+        <${Seg} label="Drafting" value=${d.draft} options=${opts.map((id) => ({id, label: DRAFTS[id] || id}))}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      images,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Concurrent slots sharing the KV cache.">
+        <${Stepper} label="Answers at once" value=${d.parallel || 1} min=${1} max=${16} on=${(v) => setDraft({parallel: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+        hint="Auto picks the sharpest quantization that fits the context in VRAM.">
+        <${Seg} label="KV cache" value=${d.kv || "auto"} options=${[{id: "auto", label: "Auto"}, {id: "fp16", label: "FP16"}, {id: "q8_0", label: "Q8_0"}, {id: "q4_0", label: "Q4_0"}, {id: "nvfp4", label: "NVFP4"}]}
+          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="Tokens processed per prefill chunk. Empty: engine default."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU FFN groups" flag="--cpu-ffn" changed=${ch("cpu_ffn")}
+        hint="Optional dense FFN layer groups offloaded to CPU RAM (0 = all in VRAM)."
+        warn=${whole(d.cpu_ffn) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU FFN groups" value=${d.cpu_ffn} ph="0" unit="groups" on=${(v) => setDraft({cpu_ffn: v})}/><//>`]},
   ];
 }
 

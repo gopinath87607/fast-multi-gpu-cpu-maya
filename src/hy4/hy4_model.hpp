@@ -208,6 +208,10 @@ public:
     int tensor_parallel() const;
     int eos() const;
     const Stats& stats() const;
+    int active_vram_experts() const;
+    int base_vram_experts() const;
+    bool kv_is_q8() const;
+    double pinned_ram_gb() const;
     std::vector<std::string> info_lines() const;
     /// The web app's map of the GPUs: a "VRAM dev=.. total=.. free=.. weights=.. kv=.. pool=.. slots=.. layers=a-b"
     /// line a GPU (serve/gpu_map.py), measured now

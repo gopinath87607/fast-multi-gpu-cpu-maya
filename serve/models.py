@@ -59,9 +59,16 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 # (maya-qwen4moe: 32,768, the most it starts with by itself - its default context is the trained one capped there; no
 #  longer context has been run end to end on it yet, though Qwen4-35B-A3B is trained for 1,048,576.  Raised as the
 #  long-context runs of docs/QWEN4MOE_PLAN.md (steps 8 and 9) pass)
-CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
-                  "qwen4moe": 32768}
+CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 1048576, "hy4-q4": 1048576, "ik2": 262144, "ling": 262144,
+                  "qwen4moe": 32768, "nemochonk": 1048576, "glimmer": 524288}
 CONTEXT_TESTED_DEFAULT = 262144
+NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+NEMOCHONK_KEYS = ("context", "images", "gpus", "env", "draft", "kv_fp8", "dense_fp8", "head_fp8", "borrow",
+                  "promote", "prefill_chunk", "reserve_gb", "cpu_threads", "parallel")
+GLIMMER_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288]
+GLIMMER_KEYS = ("context", "images", "gpus", "env", "draft", "kv", "prefill_chunk", "cpu_ffn", "parallel")
+CONFIG_GLOBS = ("maya-*.json", "hy41-*.json", "hy4-*.json", "nemochonk-*.json", "glimmer-*.json", "muse-*.json")
+CONFIG_NAME_RE = re.compile(r"^(?:maya|hy41|hy4|nemochonk|glimmer|muse)-[^/\\]+\.json$")
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
 # its 1M reach (past CONTEXT_TESTED the page says untested) - its --kv, its settings, and what its engine does not
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
@@ -187,11 +194,15 @@ def gpus_of(cfg: dict) -> list:
 
 def pack_of(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
+    fam = family(cfg)
     p = flag(args, "--glm-pack") or flag(args, "--pack")
+    if not p and fam in ("nemochonk", "glimmer"):
+        m = flag(args, "--model") or cfg.get("model")
+        return Path(m) if m else None
     # (Inkling 2 reads --model only, as before; maya-ling and maya-qwen4moe also read their GGUF from --gguf or -m)
-    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "qwen4moe") and
+    own_gguf = flag(args, "--model") or (fam in ("ling", "qwen4moe") and
                                          (flag(args, "--gguf") or flag(args, "-m")))
-    if not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer"):
+    if not p and fam in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer"):
         # (maya-ik2 reads its GGUF in place: the setup's folder beside it - the tokenizer and its sources.json - stands
         #  for the pack, in the model's folder; maya-ling's and maya-qwen4moe's the same)
         return Path(str(cfg["tokenizer"])).parent
@@ -325,16 +336,39 @@ def trained_context_fitq(path: str) -> int | None:
         return None
 
 
+def trained_context_nemochonk(model_dir: str) -> int | None:
+    p = Path(model_dir)
+    for fn in ("config.json", "params.json"):
+        fp = p / fn if p.is_dir() else p.parent / fn
+        if fp.is_file():
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                tc = d.get("text_config") if isinstance(d.get("text_config"), dict) else {}
+                for k in ("max_position_embeddings", "max_seq_len", "context_length"):
+                    v = tc.get(k) or d.get(k)
+                    if isinstance(v, int) and v > 0:
+                        return v
+            except (OSError, ValueError):
+                pass
+    return trained_context(p) or 1048576
+
+
 def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (GLM: its GGUF header
-    beside --glm-pack; DeepSeek and MiniMax: --pack's own file; Ling and Qwen4: the header of the GGUF they read in
-    place - Qwen4-35B-A3B's qwen4exp.context_length, 1,048,576); kept once found (a header read is not free)."""
+    beside --glm-pack; DeepSeek and MiniMax: --pack's own file; Ling, Qwen4, NemoChonk, Glimmer: their model dir/GGUF)."""
     args = [str(x) for x in cfg.get("args") or []]
+    fam = family(cfg)
     if "--glm-pack" in args[:-1]:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
-    elif family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+    elif fam == "nemochonk" and ("--model" in args[:-1] or cfg.get("model")):
+        mp = args[args.index("--model") + 1] if "--model" in args[:-1] else str(cfg.get("model"))
+        key, read_it = ("nemochonk", mp), trained_context_nemochonk
+    elif fam == "glimmer" and "--model" in args[:-1]:
+        gp = Path(args[args.index("--model") + 1]).resolve()
+        key, read_it = ("gguf", str(gp)), lambda p: trained_context(p) or 524288
+    elif fam in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
@@ -605,7 +639,27 @@ def choices(cfg: dict) -> dict:
 
 
 def _choices(cfg: dict) -> dict:
-    if family(cfg) == "minimax":
+    fam = family(cfg)
+    if fam == "nemochonk":
+        args = [str(a) for a in cfg.get("args") or []]
+        has_df2 = bool(flag(args, "--dflash2"))
+        has_mtp = flag(args, "--mtp") == "1" or bool(flag(args, "--mtp-dir"))
+        mpath = str(flag(args, "--model") or cfg.get("model") or "").lower()
+        is_ternary = "ternary" in mpath or "t-nemochonk" in mpath
+        has_vis = not is_ternary
+        drafts = ["auto"]
+        if has_df2:
+            drafts.append("dflash2")
+        if has_mtp:
+            drafts.append("mtp")
+        drafts += ["suffix", "none"]
+        return {"draft": drafts, "images": has_vis, **({"text_only": True} if is_ternary else {})}
+    if fam == "glimmer":
+        args = [str(a) for a in cfg.get("args") or []]
+        has_df2 = bool(flag(args, "--draft"))
+        return {"draft": (["dflash2", "suffix", "none"] if has_df2 else ["suffix", "none"]),
+                "images": bool(flag(args, "--mmproj"))}
+    if fam == "minimax":
         return {"draft": ["dspark", "none"] if mm3_pack_has(cfg, "dspark.num_hidden_layers") else ["none"],
                 "images": mm3_pack_has(cfg, "vision.hidden_size")}
     if family(cfg) == "deepseek":
@@ -657,12 +711,52 @@ def _choices(cfg: dict) -> dict:
 def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
-    # (maya-ling's and maya-qwen4moe's configs may name the context --ctx; every other model reads --max-context only)
-    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe") else None)
+    fam = family(cfg)
+    # (maya-ling, maya-qwen4moe, strata-nemochonk and strata-glimmer may name the context --ctx)
+    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if fam in ("ling", "qwen4moe", "nemochonk", "glimmer") else None)
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
-    if family(cfg) == "minimax":                       # (maya-mm3's own defaults where the config names none)
+    if fam == "nemochonk":
+        spec = str(flag(args, "--spec", "auto")).lower()
+        if spec == "auto":
+            if flag(args, "--dflash2"):
+                draft = "auto"
+            elif flag(args, "--mtp") == "1" or flag(args, "--mtp-dir"):
+                draft = "auto"
+            else:
+                draft = "auto"
+        elif spec in ("dflash2", "mtp", "suffix", "none"):
+            draft = spec
+        else:
+            draft = "auto"
+        vis_raw = flag(args, "--vision")
+        mpath = str(flag(args, "--model") or cfg.get("model") or "").lower()
+        is_ternary = "ternary" in mpath or "t-nemochonk" in mpath
+        out.update(images=(vis_raw != "0" and vis_raw != "off") if not is_ternary else False,
+                   draft=draft,
+                   kv_fp8=(flag(args, "--kv-fp8", "1") != "0"),
+                   dense_fp8=(flag(args, "--dense-fp8", "0") == "1"),
+                   head_fp8=_int(flag(args, "--head-fp8"), -1),
+                   borrow=(flag(args, "--borrow", "1") != "0"),
+                   promote=_int(flag(args, "--promote"), 4),
+                   prefill_chunk=_int(flag(args, "--chunk"), 4096),
+                   reserve_gb=_float(flag(args, "--vram-reserve-gb")),
+                   cpu_threads=_int(flag(args, "--cpu-threads")),
+                   parallel=_int(flag(args, "--parallel"), 8))
+        return out
+    if fam == "glimmer":
+        has_df = bool(flag(args, "--draft"))
+        sfx = flag(args, "--suffix")
+        draft = "dflash2" if has_df else ("none" if sfx == "0" else "suffix")
+        out.update(images=bool(flag(args, "--mmproj")),
+                   draft=draft,
+                   kv=str(flag(args, "--kv", "auto")).lower(),
+                   prefill_chunk=_int(flag(args, "--chunk")),
+                   cpu_ffn=_int(flag(args, "--cpu-ffn")),
+                   parallel=_int(flag(args, "--parallel"), 1))
+        return out
+    if fam == "minimax":                       # (maya-mm3's own defaults where the config names none)
         vision, kvs = flag(args, "--vision"), flag(args, "--kv-streaming")
         out.update(images=vision == "on" or (vision is None and mm3_pack_has(cfg, "vision.hidden_size")),
                    parallel=_int(flag(args, "--parallel"), 1),
@@ -811,7 +905,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS,
-             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS}.get(fam, GLM_KEYS)
+             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS,
+             "glimmer": GLIMMER_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "qwen4moe":                              # (Qwen4-35B-A3B: what its engine does not have yet, said)
         off = dict(QWEN4MOE_OFF, images=qwen4moe_pictures(cfg))   # (pictures: on where the config reads them)
@@ -859,7 +954,11 @@ def apply(cfg: dict, settings: dict) -> dict:
     if not s["ablate"] and isinstance(out.get("sampling"), dict):
         out["sampling"].pop("ablate", None)
     args = [str(a) for a in out.get("args") or []]
-    args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    ctx_val = _num(s, "context", 1024, 1048576, "Context size", none_ok=False)
+    if fam in ("nemochonk", "glimmer"):
+        args = set_flag(drop_flag(args, "--max-context"), "--ctx", ctx_val)
+    else:
+        args = set_flag(args, "--max-context", ctx_val)
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
@@ -868,7 +967,7 @@ def apply(cfg: dict, settings: dict) -> dict:
                                              for g in gpus) or (not gpus and (fam != "qwen4moe" or gpus_of(cfg))):
         raise ValueError("GPUs: pick at least one")
     if gpus != gpus_of(cfg):
-        out["gpu"] = sorted(set(gpus))
+        out["gpu"] = list(dict.fromkeys(gpus)) if fam == "nemochonk" else sorted(set(gpus))
 
     env = s.get("env") or {}
     if not isinstance(env, dict):
@@ -891,9 +990,48 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "ling") \
+    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "ling", "nemochonk", "glimmer") \
         else None
-    if fam == "qwen4moe":
+    if fam == "nemochonk":
+        if s.get("draft") not in can["draft"]:
+            raise ValueError("Drafting: pick auto, suffix, none, or a configured drafter")
+        args = set_flag(args, "--spec", s["draft"])
+        if s.get("images") and not can["images"]:
+            raise ValueError("Images: this checkpoint is text-only (no vision weights)")
+        args = set_flag(args, "--vision", "1" if s.get("images") else "0")
+        args = set_flag(args, "--kv-fp8", "1" if s.get("kv_fp8") else "0")
+        args = set_flag(args, "--dense-fp8", "1" if s.get("dense_fp8") else "0")
+        hfp8 = _num(s, "head_fp8", -1, 1, "LM head FP8")
+        if hfp8 is not None:
+            args = set_flag(args, "--head-fp8", hfp8)
+        args = set_flag(args, "--borrow", "1" if s.get("borrow") else "0")
+        pr = _num(s, "promote", 0, 1000, "Promote threshold")
+        if pr is not None:
+            args = set_flag(args, "--promote", pr)
+        ch = _num(s, "prefill_chunk", 128, 65536, "Prompt chunk")
+        args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
+        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
+        args = set_flag(args, "--vram-reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--vram-reserve-gb")
+        ct = _num(s, "cpu_threads", 1, 512, "CPU threads")
+        args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
+        par = _num(s, "parallel", 1, 16, "Answers at once")
+        if par is not None and (par != 8 or "--parallel" in args):
+            args = set_flag(args, "--parallel", par)
+    elif fam == "glimmer":
+        if gpus != gpus_of(cfg):
+            args = set_flag(args, "--gpus", len(set(gpus)))
+        kv = str(s.get("kv") or "auto").lower()
+        if kv not in ("auto", "fp16", "q8_0", "q5_0", "q4_1", "q4_0", "nvfp4"):
+            raise ValueError("KV cache: auto, fp16, q8_0, q5_0, q4_1, q4_0 or nvfp4")
+        args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
+        ch = _num(s, "prefill_chunk", 64, 65536, "Prompt chunk")
+        args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
+        cf = _num(s, "cpu_ffn", 0, 78, "CPU FFN groups")
+        args = set_flag(args, "--cpu-ffn", cf) if cf is not None else drop_flag(args, "--cpu-ffn")
+        par = _num(s, "parallel", 1, 64, "Answers at once")
+        if par is not None and (par > 1 or "--parallel" in args):
+            args = set_flag(args, "--parallel", par)
+    elif fam == "qwen4moe":
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
         #  maya-hy4's and maya-ling's; the cache's format; drafting where it changes; the VRAM kept free, the prompt
         #  chunk and the CPU threads - empty: the engine's own.  Nothing else: it stops at a flag it does not know)
@@ -1223,8 +1361,13 @@ def command(cfg: dict) -> dict:
 def config_paths(root: Path) -> list:
     """The installed models' configs, the most recently used first (maya.py's configs())."""
     try:
-        found = [p for p in Path(root).glob("maya-*.json") if not p.name.endswith(".shared-settings.json")]
-        return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+        seen = {}
+        for pat in CONFIG_GLOBS:
+            for p in Path(root).glob(pat):
+                if p.name.endswith(".shared-settings.json") or p.name.endswith(".example.json"):
+                    continue
+                seen[p.name] = p
+        return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
 
@@ -1244,12 +1387,19 @@ def write(path: Path, cfg: dict):
     os.replace(tmp, p)
 
 
-def folder_size(pack: Path | None) -> int | None:
-    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each."""
+def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
+    """The model's files: for a pack subdir, its parent + pack; for a direct model dir (NemoChonk) or GGUF file (Glimmer), only itself."""
     if pack is None:
         return None
+    fam = family(cfg) if cfg else ""
+    if pack.is_file():
+        try:
+            return pack.stat(follow_symlinks=False).st_size or None
+        except OSError:
+            return None
+    dirs = (pack,) if fam in ("nemochonk", "glimmer") else (pack.parent, pack)
     total = 0
-    for d in (pack.parent, pack):
+    for d in dirs:
         try:
             with os.scandir(d) as it:
                 for e in it:
@@ -1262,8 +1412,38 @@ def folder_size(pack: Path | None) -> int | None:
 
 def quant_label(cfg: dict, path: Path) -> str:
     """The files a config runs, as shown after the model's name ("Maya-XS", "UD-Q8_K_XL", "EXL3 3.5 bpw" - the setup's
-    names, maya_quants); else its installer key, or the config's own name for one the setup did not write."""
+    names, maya_quants); else its installer key, or a clean label from the model/config name."""
     fam, key = family(cfg), maya_quants.config_key(cfg)
+    if fam == "nemochonk":
+        stem = path.stem.lower()
+        args = [str(a) for a in cfg.get("args") or []]
+        m = str(cfg.get("model_name") or flag(args, "--model") or "").lower()
+        is_ternary = "ternary" in stem or "t-nemochonk" in m
+        is_422b = "422b" in stem or "422b" in m
+        base = "TernaryNet GGUF" if is_ternary else ("MXFP4/MXFP8" if is_422b else "MXFP4")
+        extras = []
+        if flag(args, "--dflash2"):
+            extras.append("DFlash2")
+        if flag(args, "--mtp") == "1" or flag(args, "--mtp-dir"):
+            extras.append("MTP")
+        if "lowram" in stem:
+            extras.append("Low-RAM")
+        elif "lowcpu" in stem:
+            extras.append("Low-CPU")
+        return " · ".join([base] + extras)
+    if fam == "glimmer":
+        mp = str(flag(cfg.get("args") or [], "--model") or path.stem)
+        m = re.search(r"((?:UD-)?(?:IQ\d_[A-Z0-9]+|Q\d_[A-Z0-9_]+|BF16|F16))", Path(mp).name, re.I)
+        return m.group(1) if m else path.stem.removeprefix("glimmer-").removeprefix("muse-")
+    if fam == "hy4" and not key:
+        mn = str(cfg.get("model_name") or path.stem)
+        m = re.search(r"mix[-_]?(\d+g)", mn, re.I)
+        if m:
+            return f"Mix-{m.group(1).upper()}"
+        m2 = re.search(r"(Q\d_K_[A-Z]+|EXL3[\s_-]*[\d.]+bpw)", mn, re.I)
+        if m2:
+            return m2.group(1)
+        return path.stem.removeprefix("maya-").removeprefix("hy41-").removeprefix("hy4-")
     if maya_quants.is_glm53(cfg):                      # (GLM-5.3, 744B: "UD-IQ2_M" after its own name)
         return str(maya_quants.glm53_quant(key) or path.stem.removeprefix("maya-").removesuffix("-hip"))
     what = maya_quants.tier(fam, key) or maya_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
@@ -1273,10 +1453,18 @@ def quant_label(cfg: dict, path: Path) -> str:
 
 def missing(cfg: dict) -> str | None:
     """What keeps a config from starting (maya.py stops at it - a switch to it would leave no model running): None when
-    its engine and pack are named and the pack is on this PC."""
+    its engine and model/pack are named and present on this PC."""
+    exe = cfg.get("exe")
     pack = pack_of(cfg)
-    if not cfg.get("exe") or pack is None:
-        return "its engine or pack is not set"
+    if not exe or pack is None:
+        return "its engine or model path is not set"
+    if not Path(str(exe)).is_file():
+        return f"its engine binary is not built ({exe})"
+    fam = family(cfg)
+    if fam in ("nemochonk", "glimmer"):
+        if not pack.exists():
+            return f"its model files are not on this PC ({pack})"
+        return None
     if not pack.is_dir():
         return f"its model files are not on this PC ({pack.parent})"
     return None
@@ -1296,6 +1484,7 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"),
                         {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2", "ling": "ling", "qwen4moe": "qwen4moe",
+                         "nemochonk": "nemochonk", "glimmer": "glimmer",
                          "hy4": "hy4-q4" if hy4_plain(cfg) else "hy4"}.get(family(cfg), ""))
     hy4_fits = hy4_contexts(cfg) if family(cfg) == "hy4" else []
     ik2 = family(cfg) == "ik2"
@@ -1365,16 +1554,18 @@ def describe(path: Path, running: str | None) -> dict:
     #  answers nothing for every other family; a unified card's figure is the setup's, not the sysfs carve-out;
     #  owner, 4 Dec 2026)
     own.update(Q4S.page_data(cfg, family(cfg), cur, gpus_of(cfg) or [0], machine_gpus, hy4_ram_gb, apu_gpu_gib))
+    folder = (str(pack) if family(cfg) == "nemochonk" else str(pack.parent)) if pack else None
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
-            "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
-            "size": folder_size(pack), "ok": why is None, "missing": why,
+            "port": cfg.get("port"), "script": script, "folder": folder,
+            "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
-                         "qwen4moe": QWEN4MOE_CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS,
+                         "glimmer": GLIMMER_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -1383,9 +1574,8 @@ _gpu_cache: dict = {}
 
 
 def hy4_plain(cfg: dict) -> bool:
-    """Hy4-flash in files the table has no VRAM plan for - AngelSlim's Q4_K_M: its contexts are the setup's own list
-    for it (HY4_Q4_CONTEXTS; the cache by HY4_KV_BYTES), with no fit worked out."""
-    return maya_quants.config_key(cfg) == "q4_k_m"
+    """Hy4-flash in files the table has no VRAM plan for - AngelSlim's Q4_K_M or custom/Mix-256G packs."""
+    return maya_quants.config_key(cfg) in ("q4_k_m", None)
 
 
 _HY4_BEFORE = {}                                    # {GPU index: MiB in use before this server started its engine}

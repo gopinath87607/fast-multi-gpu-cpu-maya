@@ -8,8 +8,8 @@ from __future__ import annotations
 # the VRAM line's byte counts (Glm5Model::VramReport, src/program/generate.cpp; strata-ds4's info_lines, whose vision
 # tower runs in the engine's own process: vision_own, and which also tells its prompt chunks' buffers apart (prompt)
 # and what its tensor parallel copies (tp, of a group of tp_n GPUs - out of its weights and kv))
-BYTES = ("total", "free", "weights", "kv", "kv_ram", "act", "drafter", "window", "pool", "tail", "borrow", "vision",
-         "vision_own", "prompt", "tp", "helper")
+BYTES = ("total", "free", "weights", "kv", "kv_lent", "kv_ram", "act", "drafter", "window", "pool", "tail", "borrow",
+         "vision", "vision_own", "prompt", "tp", "helper")
 
 
 def parse(line: str) -> dict | None:
@@ -125,7 +125,8 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
         out.append({"dev": r["dev"], "index": (card or {}).get("index"), "name": (card or {}).get("name"),
                     "total": total, "free": max(0, total - sum(parts.values())), "parts": parts,
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
-                    "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
+                    "borrow": r.get("borrow", 0), "kv_lent": r.get("kv_lent", 0),
+                    "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),

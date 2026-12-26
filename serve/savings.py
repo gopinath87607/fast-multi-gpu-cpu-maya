@@ -52,9 +52,9 @@ REFERENCES = [
     # MiniMax's own, flat (no context tiers or peak hours for the Flash model):
     # https://platform.minimax.io/docs/pricing/overview (read 2026-10-27)
     {"match": r"minimax[-_.]?m3\.1[-_.]?flash", "api": "MiniMax", "input": 0.15, "cached": 0.015, "output": 0.60},
-    # Hy4-flash: Tencent's own (Tencent Cloud TokenHub, USD), https://www.tencentcloud.com/document/product/1300/78937
+    # Hy4-flash / Hy4.1-flash: Tencent's own (Tencent Cloud TokenHub, USD), https://www.tencentcloud.com/document/product/1300/78937
     # (read 2026-11-22; its launch discount - 50% off until 2026-11-30 - not counted).  Flat: no peak hours
-    {"match": r"(?:^|[/_.-])hy[-_.]?4[-_.]?flash", "api": "Tencent", "input": 0.07, "cached": 0.003, "output": 0.281},
+    {"match": r"(?:^|[/_.-])hy[-_.]?4(?:\.\d+)?[-_.]?flash", "api": "Tencent", "input": 0.07, "cached": 0.003, "output": 0.281},
 ]
 BANDS = ("base", "peak")
 

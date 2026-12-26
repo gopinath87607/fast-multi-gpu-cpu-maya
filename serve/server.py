@@ -59,7 +59,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
+from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, muse_kind, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
@@ -2776,6 +2776,8 @@ def engine_args(cfg: dict) -> list[str]:
         if len(gl) > 1 and "--gpu-ids" not in out:
             out += ["--gpu-ids", ",".join(str(x) for x in gl)]
         return out
+    if muse_kind.is_muse(cfg):
+        return muse_kind.engine_args(cfg)
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     gl = gpu_list(cfg)
     if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
@@ -4072,8 +4074,8 @@ class Service:
     def _model_path(self, name) -> Path:
         name = str(name or "")
         p = self.models_root() / name
-        if (not re.fullmatch(r"maya-[^/\\]+\.json", name) or name.endswith(".shared-settings.json")
-                or not p.is_file()):
+        if (not models.CONFIG_NAME_RE.fullmatch(name) or name.endswith(".shared-settings.json")
+                or name.endswith(".example.json") or not p.is_file()):
             raise ValueError(f"no model config named {name!r} here")
         return p
 
@@ -8992,6 +8994,7 @@ def exec_nemochonk(ap: argparse.ArgumentParser, a: argparse.Namespace, argv: lis
         env["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + ([prev] if prev else []))
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
+    env["STRATA_NC_CONFIG_PATH"] = str(Path(a.config).resolve())
     if cfg.get("cwd"):
         os.chdir(str(cfg["cwd"]))
     print(f"[nemochonk] Launching {exe} on {host or '127.0.0.1'}:{port}", flush=True)
@@ -9036,6 +9039,13 @@ def main() -> int:
     a = ap.parse_args()
     if a.engine == "nemochonk":
         return exec_nemochonk(ap, a, sys.argv[1:])
+    if a.config and a.engine in ("maya", "strata"):
+        try:
+            _pre_cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+            if isinstance(_pre_cfg, dict) and models.family(_pre_cfg) == "nemochonk":
+                return exec_nemochonk(ap, a, sys.argv[1:])
+        except (OSError, ValueError):
+            pass
     clean_stale_picture_dirs()
     stop = threading.Event()
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then

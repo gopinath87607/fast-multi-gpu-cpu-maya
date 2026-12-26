@@ -96,11 +96,13 @@ struct NcPlacementSummary {
     std::vector<int> block_start;      // per GPU
     std::vector<int> block_end;        // per GPU (exclusive)
     std::vector<double> dense_gib;     // per GPU (model weights only)
+    std::vector<double> drafter_gib;   // per GPU (DFlash2 / MTP drafter weights + draft head)
     std::vector<double> kv_state_gib;  // per GPU (KV + indexer caches only)
     std::vector<double> act_gib;       // per GPU (activations, workspace, GDP states, page tables)
     std::vector<double> expert_vram_gib;
     std::vector<double> free_gib;      // per GPU free VRAM after load
     std::vector<int> vram_slots_per_moe;
+    std::vector<int> vram_slots_total; // per GPU total VRAM expert slots across its MoE layers
     std::vector<double> borrow_gib;        // per GPU lent expert-pool tail during prefill
     std::vector<int> borrow_tail_slots;    // per GPU lent slots/MoE during prefill
     int trained_ctx = 1048576;

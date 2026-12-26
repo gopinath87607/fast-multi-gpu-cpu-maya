@@ -52,10 +52,13 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 #  include <netinet/tcp.h>
 #  include <poll.h>
 #  include <signal.h>
+#  include <spawn.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #  include <cuda_runtime.h>
+extern char** environ;
 using nc_sock_t = int;
 static constexpr nc_sock_t NC_INVALID_SOCK = -1;
 static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
@@ -87,7 +90,9 @@ struct NcNvmlGpuRead {
     double power_limit = 0.0;
     int temp = 0;
     int pcie_gen = 0;
+    int pcie_gen_max = 0;
     int pcie_width = 0;
+    double pcie_rx_mb = -1.0;
     uint64_t mem_used = 0;
     uint64_t mem_total = 0;
 };
@@ -101,6 +106,7 @@ class NcNvmlMonitor {
     mutable std::mutex nvml_mu_;
     std::vector<nvmlDevice_t> devs_;
     std::vector<std::string> names_;
+    std::vector<int> max_gen_;
     int (*pInit_)() = nullptr;
     int (*pByPci_)(const char*, nvmlDevice_t*) = nullptr;
     int (*pName_)(nvmlDevice_t, char*, unsigned int) = nullptr;
@@ -110,7 +116,9 @@ class NcNvmlMonitor {
     int (*pTemp_)(nvmlDevice_t, int, unsigned int*) = nullptr;
     int (*pMem_)(nvmlDevice_t, nvmlMemory_t*) = nullptr;
     int (*pPcieGen_)(nvmlDevice_t, unsigned int*) = nullptr;
+    int (*pPcieGenMax_)(nvmlDevice_t, unsigned int*) = nullptr;
     int (*pPcieWidth_)(nvmlDevice_t, unsigned int*) = nullptr;
+    int (*pPcieThroughput_)(nvmlDevice_t, int, unsigned int*) = nullptr;
 public:
     void init(const std::vector<int>& gpu_ids) {
         lib_ = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
@@ -124,10 +132,13 @@ public:
         pTemp_      = reinterpret_cast<decltype(pTemp_)>(dlsym(lib_, "nvmlDeviceGetTemperature"));
         pMem_       = reinterpret_cast<decltype(pMem_)>(dlsym(lib_, "nvmlDeviceGetMemoryInfo"));
         pPcieGen_   = reinterpret_cast<decltype(pPcieGen_)>(dlsym(lib_, "nvmlDeviceGetCurrPcieLinkGeneration"));
+        pPcieGenMax_= reinterpret_cast<decltype(pPcieGenMax_)>(dlsym(lib_, "nvmlDeviceGetMaxPcieLinkGeneration"));
         pPcieWidth_ = reinterpret_cast<decltype(pPcieWidth_)>(dlsym(lib_, "nvmlDeviceGetCurrPcieLinkWidth"));
+        pPcieThroughput_ = reinterpret_cast<decltype(pPcieThroughput_)>(dlsym(lib_, "nvmlDeviceGetPcieThroughput"));
         if (!pInit_ || !pByPci_ || pInit_() != 0) return;
         devs_.resize(gpu_ids.size(), nullptr);
         names_.resize(gpu_ids.size());
+        max_gen_.assign(gpu_ids.size(), 0);
         for (size_t i = 0; i < gpu_ids.size(); ++i) {
             char pci[32] = {};
             if (cudaDeviceGetPCIBusId(pci, sizeof(pci), gpu_ids[i]) == cudaSuccess) {
@@ -136,6 +147,8 @@ public:
                     devs_[i] = h;
                     char nm[96] = {};
                     if (pName_ && pName_(h, nm, sizeof(nm)) == 0) names_[i] = nm;
+                    unsigned int mg = 0;
+                    if (pPcieGenMax_ && pPcieGenMax_(h, &mg) == 0) max_gen_[i] = (int)mg;
                 }
             }
         }
@@ -160,6 +173,7 @@ public:
             auto& r = out[i];
             r.valid = true;
             r.name = names_[i];
+            r.pcie_gen_max = max_gen_[i];
             nvmlUtilization_t u{};
             if (pUtil_ && pUtil_(h, &u) == 0) r.util = (int)u.gpu;
             unsigned int v = 0;
@@ -168,10 +182,194 @@ public:
             if (pTemp_ && pTemp_(h, 0, &v) == 0) r.temp = (int)v;
             if (pPcieGen_ && pPcieGen_(h, &v) == 0) r.pcie_gen = (int)v;
             if (pPcieWidth_ && pPcieWidth_(h, &v) == 0) r.pcie_width = (int)v;
+            // NVML_PCIE_UTIL_RX_BYTES = 1 (KB/s -> MB/s)
+            if (pPcieThroughput_ && pPcieThroughput_(h, 1, &v) == 0) r.pcie_rx_mb = (double)v / 1024.0;
             nvmlMemory_t mem{};
             if (pMem_ && pMem_(h, &mem) == 0) { r.mem_total = (uint64_t)mem.total; r.mem_used = (uint64_t)mem.used; }
         }
         return out;
+    }
+};
+
+struct NcHostRead {
+    double cpu_pct = -1.0;
+    double cpu_temp = -1.0;
+    uint64_t ram_total = 0;
+    uint64_t ram_used = 0;
+    double disk_read_mb = -1.0;
+    double disk_write_mb = -1.0;
+};
+
+class NcHostMonitor {
+    std::string cpu_name_;
+    int cores_ = 0;
+    int threads_ = 0;
+    bool have_cpu_ = false;
+    uint64_t prev_idle_ = 0;
+    uint64_t prev_total_ = 0;
+    bool have_disk_ = false;
+    uint64_t prev_r_sec_ = 0;
+    uint64_t prev_w_sec_ = 0;
+    std::chrono::steady_clock::time_point prev_disk_tp_{};
+    std::vector<std::string> temp_files_;
+
+    static bool is_whole_disk(const std::string& dev) {
+        if (dev.rfind("nvme", 0) == 0) return dev.find('p') == std::string::npos && dev.find('n') != std::string::npos;
+        if (dev.size() >= 3 && (dev.rfind("sd", 0) == 0 || dev.rfind("vd", 0) == 0 || dev.rfind("hd", 0) == 0)) {
+            return !std::isdigit((unsigned char)dev.back());
+        }
+        return false;
+    }
+
+public:
+    void init() {
+        threads_ = (int)std::thread::hardware_concurrency();
+        std::ifstream f("/proc/cpuinfo");
+        std::string line;
+        int phys_id = -1, core_id = -1;
+        std::vector<std::pair<int, int>> seen_cores;
+        while (std::getline(f, line)) {
+            if (cpu_name_.empty() && line.rfind("model name", 0) == 0) {
+                auto p = line.find(':');
+                if (p != std::string::npos) {
+                    std::string v = line.substr(p + 1);
+                    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+                    cpu_name_ = v;
+                }
+            } else if (line.rfind("physical id", 0) == 0) {
+                auto p = line.find(':');
+                if (p != std::string::npos) phys_id = std::atoi(line.c_str() + p + 1);
+            } else if (line.rfind("core id", 0) == 0) {
+                auto p = line.find(':');
+                if (p != std::string::npos) core_id = std::atoi(line.c_str() + p + 1);
+            } else if (line.empty()) {
+                if (phys_id >= 0 && core_id >= 0) {
+                    std::pair<int, int> k{phys_id, core_id};
+                    if (std::find(seen_cores.begin(), seen_cores.end(), k) == seen_cores.end()) seen_cores.push_back(k);
+                }
+                phys_id = core_id = -1;
+            }
+        }
+        if (phys_id >= 0 && core_id >= 0) {
+            std::pair<int, int> k{phys_id, core_id};
+            if (std::find(seen_cores.begin(), seen_cores.end(), k) == seen_cores.end()) seen_cores.push_back(k);
+        }
+        cores_ = seen_cores.empty() ? threads_ : (int)seen_cores.size();
+
+        // Discover CPU hwmon / thermal_zone sensors once.
+        std::error_code ec;
+        if (std::filesystem::is_directory("/sys/class/hwmon", ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator("/sys/class/hwmon", ec)) {
+                std::ifstream nf(entry.path() / "name");
+                std::string nm;
+                if (!std::getline(nf, nm)) continue;
+                if (nm == "coretemp" || nm == "k10temp" || nm == "zenpower" || nm == "cpu_thermal") {
+                    for (const auto& fe : std::filesystem::directory_iterator(entry.path(), ec)) {
+                        std::string fn = fe.path().filename().string();
+                        if (fn.rfind("temp", 0) == 0 && fn.size() > 6 && fn.compare(fn.size() - 6, 6, "_input") == 0) {
+                            temp_files_.push_back(fe.path().string());
+                        }
+                    }
+                }
+            }
+        }
+        if (temp_files_.empty() && std::filesystem::is_directory("/sys/class/thermal", ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator("/sys/class/thermal", ec)) {
+                std::ifstream tf(entry.path() / "type");
+                std::string tp;
+                if (std::getline(tf, tp) && (tp == "x86_pkg_temp" || tp.find("cpu") != std::string::npos)) {
+                    auto p = entry.path() / "temp";
+                    if (std::filesystem::is_regular_file(p, ec)) temp_files_.push_back(p.string());
+                }
+            }
+        }
+        (void)sample();
+    }
+
+    const std::string& cpu_name() const { return cpu_name_; }
+    int cores() const { return cores_; }
+    int threads() const { return threads_; }
+
+    NcHostRead sample() {
+        NcHostRead r;
+        // 1. CPU %
+        {
+            std::ifstream f("/proc/stat");
+            std::string tag;
+            uint64_t u = 0, n = 0, s = 0, id = 0, iw = 0, irq = 0, sirq = 0, st = 0;
+            if (f >> tag >> u >> n >> s >> id >> iw >> irq >> sirq >> st && tag == "cpu") {
+                uint64_t idle = id + iw;
+                uint64_t tot = u + n + s + id + iw + irq + sirq + st;
+                if (have_cpu_ && tot > prev_total_) {
+                    double dt = (double)(tot - prev_total_);
+                    double di = (double)(idle >= prev_idle_ ? idle - prev_idle_ : 0);
+                    r.cpu_pct = std::clamp(100.0 * (dt - di) / dt, 0.0, 100.0);
+                }
+                prev_idle_ = idle;
+                prev_total_ = tot;
+                have_cpu_ = true;
+            }
+        }
+        // 2. RAM (MemTotal - MemAvailable)
+        {
+            std::ifstream f("/proc/meminfo");
+            std::string k;
+            uint64_t val = 0;
+            std::string unit;
+            uint64_t mem_tot = 0, mem_avail = 0;
+            while (f >> k >> val >> unit) {
+                if (k == "MemTotal:") mem_tot = val * 1024ull;
+                else if (k == "MemAvailable:") mem_avail = val * 1024ull;
+                if (mem_tot && mem_avail) break;
+            }
+            if (mem_tot > 0) {
+                r.ram_total = mem_tot;
+                r.ram_used = (mem_tot > mem_avail) ? (mem_tot - mem_avail) : 0;
+            }
+        }
+        // 3. CPU temperature (hottest sensor)
+        {
+            double best = -1.0;
+            for (const auto& tf : temp_files_) {
+                std::ifstream f(tf);
+                long mv = 0;
+                if (f >> mv && mv > 0) {
+                    double c = (mv > 1000) ? ((double)mv / 1000.0) : (double)mv;
+                    if (c > 0.0 && c < 130.0) best = std::max(best, c);
+                }
+            }
+            r.cpu_temp = best;
+        }
+        // 4. Disk read/write MB/s
+        {
+            std::ifstream f("/proc/diskstats");
+            std::string line;
+            uint64_t rs = 0, ws = 0;
+            while (std::getline(f, line)) {
+                std::istringstream iss(line);
+                int maj = 0, min = 0;
+                std::string dev;
+                uint64_t f1 = 0, f2 = 0, rsec = 0, f4 = 0, f5 = 0, f6 = 0, wsec = 0;
+                if (iss >> maj >> min >> dev >> f1 >> f2 >> rsec >> f4 >> f5 >> f6 >> wsec) {
+                    if (is_whole_disk(dev)) { rs += rsec; ws += wsec; }
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (have_disk_) {
+                double dt = std::chrono::duration<double>(now - prev_disk_tp_).count();
+                if (dt > 0.05) {
+                    double dr = (rs >= prev_r_sec_) ? (double)(rs - prev_r_sec_) * 512.0 / (1024.0 * 1024.0) / dt : 0.0;
+                    double dw = (ws >= prev_w_sec_) ? (double)(ws - prev_w_sec_) * 512.0 / (1024.0 * 1024.0) / dt : 0.0;
+                    r.disk_read_mb = dr;
+                    r.disk_write_mb = dw;
+                }
+            }
+            prev_r_sec_ = rs;
+            prev_w_sec_ = ws;
+            prev_disk_tp_ = now;
+            have_disk_ = true;
+        }
+        return r;
     }
 };
 #endif
@@ -1374,6 +1572,9 @@ struct NcServerMetrics {
     bool prefill_sampled_this_req = false;
     double pending_prefill_hist = 0.0;
     double live_vram_hit = 0.0;
+    double live_cpu_per_tok = 0.0;
+    double live_promo_per_tok = 0.0;
+    bool have_tier_live = false;
     uint64_t live_draft_acc = 0;
     uint64_t live_draft_off = 0;
     std::string live_spec_kind = "off";
@@ -1407,7 +1608,17 @@ struct NcServerMetrics {
     std::deque<double> hist_gpu_power;
     std::deque<double> hist_gpu_temp;
     std::deque<double> hist_gpu_mem_used;
+    std::deque<double> hist_gpu_pcie_rx_mb;
     std::deque<double> hist_ram_used;
+    std::deque<double> hist_cpu;
+    std::deque<double> hist_cpu_temp;
+    std::deque<double> hist_disk_read_mb;
+    std::deque<double> hist_tier_cpu;
+    std::deque<double> hist_tier_promo;
+    std::deque<double> hist_tier_vram_hit;
+#ifndef _WIN32
+    NcHostRead last_host{};
+#endif
 
     static void push_hist(std::deque<double>& q, double v) {
         q.push_back(v);
@@ -1511,12 +1722,29 @@ inline int run_openai_http_server(NcEngine& eng,
 #ifndef _WIN32
     NcNvmlMonitor nvml;
     nvml.init(pl.gpu_ids);
+    NcHostMonitor host_mon;
+    host_mon.init();
 #endif
+
+    const std::string repo_root_str = [&]() -> std::string {
+        std::error_code ec;
+        if (!web_root.empty()) {
+            auto p = std::filesystem::weakly_canonical(web_root, ec).parent_path().parent_path();
+            if (std::filesystem::is_regular_file(p / "serve" / "models.py", ec)) return p.string();
+        }
+        auto cwd = std::filesystem::current_path(ec);
+        if (std::filesystem::is_regular_file(cwd / "serve" / "models.py", ec)) return cwd.string();
+        return cwd.string();
+    }();
+    std::mutex models_cache_mu;
+    std::string models_cache_json;
+    double models_cache_ts = 0.0;
 
     double total_vram_gb = 0.0;
     for (size_t i = 0; i < pl.expert_vram_gib.size(); ++i) {
         double act_g = (i < pl.act_gib.size()) ? pl.act_gib[i] : 0.0;
-        total_vram_gb += pl.expert_vram_gib[i] + pl.dense_gib[i] + pl.kv_state_gib[i] + act_g;
+        double dr_g = (i < pl.drafter_gib.size()) ? pl.drafter_gib[i] : 0.0;
+        total_vram_gb += pl.expert_vram_gib[i] + pl.dense_gib[i] + pl.kv_state_gib[i] + act_g + dr_g;
     }
     const double total_expert_vram_gb = [&]() {
         double s = pl.peer_expert_vram_gib;
@@ -1532,8 +1760,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (stop_sampler.load(std::memory_order_acquire)) break;
-            double sum_u = 0.0, sum_p = 0.0;
-            int max_t = 0, n_v = 0;
+            double sum_u = 0.0, sum_p = 0.0, sum_pcie = 0.0;
+            int max_t = 0, n_v = 0, n_pcie = 0;
             uint64_t sum_mu = 0;
 #ifndef _WIN32
             auto gr = nvml.sample();
@@ -1544,7 +1772,9 @@ inline int run_openai_http_server(NcEngine& eng,
                 sum_p += r.power;
                 max_t = std::max(max_t, r.temp);
                 sum_mu += r.mem_used;
+                if (r.pcie_rx_mb >= 0.0) { sum_pcie += r.pcie_rx_mb; ++n_pcie; }
             }
+            NcHostRead hr = host_mon.sample();
 #endif
             std::lock_guard<std::mutex> lk(metrics.mu);
             const double tps = (metrics.live_state == "generating" || metrics.writing > 0) ? metrics.live_tok_s : 0.0;
@@ -1562,7 +1792,21 @@ inline int run_openai_http_server(NcEngine& eng,
             http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_power, sum_p);
             http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_temp, (double)max_t);
             http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_mem_used, (double)sum_mu);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_gpu_pcie_rx_mb, n_pcie > 0 ? sum_pcie : 0.0);
+#ifndef _WIN32
+            metrics.last_host = hr;
+            http_detail::NcServerMetrics::push_hist(metrics.hist_ram_used,
+                hr.ram_used > 0 ? (double)hr.ram_used : (total_ram_gb * (1024.0 * 1024.0 * 1024.0)));
+            http_detail::NcServerMetrics::push_hist(metrics.hist_cpu, hr.cpu_pct >= 0.0 ? hr.cpu_pct : 0.0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_cpu_temp, hr.cpu_temp >= 0.0 ? hr.cpu_temp : 0.0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_disk_read_mb, hr.disk_read_mb >= 0.0 ? hr.disk_read_mb : 0.0);
+#else
             http_detail::NcServerMetrics::push_hist(metrics.hist_ram_used, total_ram_gb * (1024.0 * 1024.0 * 1024.0));
+#endif
+            const bool active_gen = (metrics.live_state == "generating" || metrics.writing > 0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_tier_cpu, active_gen ? metrics.live_cpu_per_tok : 0.0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_tier_promo, active_gen ? metrics.live_promo_per_tok : 0.0);
+            http_detail::NcServerMetrics::push_hist(metrics.hist_tier_vram_hit, active_gen ? metrics.live_vram_hit : 0.0);
         }
     });
     struct SamplerGuard {
@@ -1944,8 +2188,27 @@ inline int run_openai_http_server(NcEngine& eng,
             const double agg_draft_ms = n_draft_ms > 0 ? (sum_draft_ms / (double)n_draft_ms) : 0.0;
             const double agg_verify_ms = n_verify_ms > 0 ? (sum_verify_ms / (double)n_verify_ms) : 0.0;
             const auto& lst = eng.stats();
+            static uint64_t prev_tier_lookups = 0, prev_tier_hits = 0, prev_tier_cpu = 0, prev_tier_promo = 0;
+            const int exp_per_tok = std::max(1, eng.config().num_moe_layers * eng.config().num_experts_per_tok);
             double hit_now = lst.total_expert_lookups > 0
                 ? (double)(lst.vram_expert_hits + lst.peer_expert_hits) / (double)lst.total_expert_lookups : 0.0;
+            double cpu_per_tok = -1.0, promo_per_tok = -1.0;
+            if (lst.total_expert_lookups > prev_tier_lookups) {
+                const uint64_t dl = lst.total_expert_lookups - prev_tier_lookups;
+                const uint64_t dh = (lst.vram_expert_hits + lst.peer_expert_hits >= prev_tier_hits)
+                    ? (lst.vram_expert_hits + lst.peer_expert_hits - prev_tier_hits) : 0;
+                const uint64_t dc = (lst.cpu_expert_misses >= prev_tier_cpu) ? (lst.cpu_expert_misses - prev_tier_cpu) : 0;
+                const uint64_t dp = (lst.lru_promotions >= prev_tier_promo) ? (lst.lru_promotions - prev_tier_promo) : 0;
+                if (dl >= (uint64_t)exp_per_tok) {
+                    hit_now = (double)dh / (double)dl;
+                    cpu_per_tok = (double)dc * (double)exp_per_tok / (double)dl;
+                    promo_per_tok = (double)dp * (double)exp_per_tok / (double)dl;
+                    prev_tier_lookups = lst.total_expert_lookups;
+                    prev_tier_hits = lst.vram_expert_hits + lst.peer_expert_hits;
+                    prev_tier_cpu = lst.cpu_expert_misses;
+                    prev_tier_promo = lst.lru_promotions;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(metrics.mu);
                 metrics.queued = q_size;
@@ -1955,6 +2218,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 metrics.live_tok_s = display_tok_s;
                 metrics.live_ms_tok = (wrt_cnt > 0) ? last_ms_tok : 0.0;
                 metrics.live_vram_hit = hit_now;
+                if (cpu_per_tok >= 0.0) {
+                    metrics.live_cpu_per_tok = cpu_per_tok;
+                    metrics.live_promo_per_tok = promo_per_tok;
+                    metrics.have_tier_live = true;
+                }
                 // Active-window exact sums (not lifetime counters).
                 metrics.live_draft_acc = agg_accepted;
                 metrics.live_draft_off = agg_drafted;
@@ -2793,10 +3061,12 @@ inline int run_openai_http_server(NcEngine& eng,
                 << "\",\"model_label\":\"" << json_escape(model_id)
                 << "\",\"max_context\":" << opts.max_ctx
                 << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
+                << ",\"text_only\":" << (!eng.config().has_vision ? "true" : "false")
+                << ",\"kv\":\"" << (pl.kv_fp8 ? "fp8" : "bf16") << "\""
                 << ",\"api_key\":" << (server_api_key.empty() ? "false" : "true")
                 << ",\"mcp_tools\":false"
                 << ",\"history_thinking\":true"
-                << ",\"thinking_levels\":[\"low\",\"high\",\"max\"]"
+                << ",\"thinking_levels\":[\"none\",\"low\",\"high\",\"max\"]"
                 << ",\"ablate\":{\"available\":" << (eng.ablate_active() ? "true" : "false")
                 << ",\"default\":" << ((eng.ablate_active() && opts.ablate_default) ? "true" : "false")
                 << ",\"why\":\"" << (eng.ablate_active() ? "" : "no refusal direction loaded for this model") << "\"}"
@@ -2857,11 +3127,14 @@ inline int run_openai_http_server(NcEngine& eng,
             const bool batch_mtp_on = (batch_mtp_cfg && pl.mtp_loaded) || (batch_df2_cfg && pl.dflash2_loaded);
             const double tot_draft_tps = (metrics.total_draft_ms > 0.5 && metrics.total_draft_off > 0)
                 ? (1000.0 * (double)metrics.total_draft_off / metrics.total_draft_ms) : 0.0;
+            const int total_vram_slots_all = pl.total_vram_experts + pl.total_peer_experts;
             oss << "{\"time\":" << now_s
                 << ",\"engine\":{\"model\":\"" << json_escape(model_id)
                 << "\",\"model_label\":\"" << json_escape(model_id)
-                << "\",\"backend\":\"cuda\",\"max_context\":" << opts.max_ctx
+                << "\",\"engine_kind\":\"nemochonk\""
+                << ",\"backend\":\"cuda\",\"max_context\":" << opts.max_ctx
                 << ",\"trained_context\":" << pl.trained_ctx
+                << ",\"kv\":\"" << (pl.kv_fp8 ? "fp8" : "bf16") << "\""
                 << ",\"total_slots\":" << eng.max_slots()
                 << ",\"kv_resident\":" << pl.kv_pool_tokens
                 << ",\"kv_pages_used\":" << eng.kv_pool_pages_used()
@@ -2869,7 +3142,15 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"kv_swapped\":" << eng.kv_swapped_slots()
                 << ",\"images\":" << (pl.vision_loaded ? "true" : "false")
                 << ",\"experts\":" << pl.total_moe_experts
-                << ",\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
+                << ",\"vram_slots\":" << total_vram_slots_all
+                << ",\"expert_slots\":" << total_vram_slots_all
+                << ",\"vram_gb\":" << total_expert_vram_gb
+                << ",\"ram_gb\":" << total_ram_gb
+                << ",\"borrow\":" << (pl.borrow_enabled ? 1 : 0)
+                << ",\"numa_interleaved\":" << (pl.numa_interleaved ? "true" : "false")
+                << ",\"dflash\":" << (pl.dflash2_loaded ? 1 : 0)
+                << ",\"mtp\":" << (pl.mtp_loaded ? 1 : 0)
+                << ",\"lookup\":" << (spec_sfx ? 1 : 0)
                 << ",\"mtp_loaded\":" << (pl.mtp_loaded ? "true" : "false")
                 << ",\"mtp_depth\":" << opts.mtp_depth
                 << ",\"dflash2_loaded\":" << (pl.dflash2_loaded ? "true" : "false")
@@ -2927,24 +3208,40 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"spec_verify_ms\":" << sl.spec_verify_ms << "}";
             }
             oss << "]}";
+            auto emit_arr_raw = [&](const char* key, const std::deque<double>& q, bool comma) {
+                if (comma) oss << ',';
+                oss << "\"" << key << "\":[";
+                for (size_t i = 0; i < q.size(); ++i) {
+                    if (i) oss << ',';
+                    oss << q[i];
+                }
+                oss << "]";
+            };
             oss << ",\"tiers\":{\"now\":{\"time\":" << (metrics.live_tier_time > 0.0 ? metrics.live_tier_time : now_s)
-                << ",\"vram_used\":" << (pl.total_vram_experts + pl.total_peer_experts)
-                << ",\"ram_used\":" << std::max(0, pl.total_moe_experts - pl.total_vram_experts - pl.total_peer_experts)
+                << ",\"vram_used\":" << total_vram_slots_all
+                << ",\"ram_used\":" << std::max(0, pl.total_moe_experts - total_vram_slots_all)
                 << ",\"vram_gb\":" << total_expert_vram_gb
                 << ",\"ram_gb\":" << total_ram_gb
                 << ",\"ms_tok\":" << (metrics.live_ms_tok > 0.0 ? std::to_string(metrics.live_ms_tok) : std::string("null"))
                 << ",\"vram_hit\":" << metrics.live_vram_hit
+                << ",\"cpu\":" << (metrics.have_tier_live ? std::to_string(metrics.live_cpu_per_tok) : std::string("null"))
+                << ",\"promo\":" << (metrics.have_tier_live ? std::to_string(metrics.live_promo_per_tok) : std::string("null"))
                 << ",\"draft_acc\":" << metrics.live_draft_acc
-                << ",\"draft_off\":" << metrics.live_draft_off << "},\"history\":{}}"
+                << ",\"draft_off\":" << metrics.live_draft_off << "},\"history\":{";
+            emit_arr_raw("cpu", metrics.hist_tier_cpu, false);
+            emit_arr_raw("promo", metrics.hist_tier_promo, true);
+            emit_arr_raw("vram_hit", metrics.hist_tier_vram_hit, true);
+            oss << "}}"
                 << ",\"gpu_map\":[";
             for (int i = 0; i < pl.num_gpus; ++i) {
                 if (i) oss << ',';
                 uint64_t w_b = (uint64_t)(pl.dense_gib[(size_t)i] * GIB_B);
+                uint64_t dr_b = (i < (int)pl.drafter_gib.size()) ? (uint64_t)(pl.drafter_gib[(size_t)i] * GIB_B) : 0;
                 uint64_t kv_b = (uint64_t)(pl.kv_state_gib[(size_t)i] * GIB_B);
                 uint64_t act_b = (i < (int)pl.act_gib.size()) ? (uint64_t)(pl.act_gib[(size_t)i] * GIB_B) : 0;
                 uint64_t pool_b = (uint64_t)(pl.expert_vram_gib[(size_t)i] * GIB_B);
                 uint64_t free_b = (i < (int)pl.free_gib.size()) ? (uint64_t)(pl.free_gib[(size_t)i] * GIB_B) : 0;
-                uint64_t tot_b = w_b + kv_b + act_b + pool_b + free_b;
+                uint64_t tot_b = w_b + dr_b + kv_b + act_b + pool_b + free_b;
                 std::string gname;
 #ifndef _WIN32
                 if ((size_t)i < gpu_reads.size() && gpu_reads[(size_t)i].valid) {
@@ -2955,26 +3252,31 @@ inline int run_openai_http_server(NcEngine& eng,
                     gname = gpu_reads[(size_t)i].name;
                 }
 #endif
-                uint64_t used_acc = w_b + kv_b + act_b + pool_b + free_b;
+                uint64_t used_acc = w_b + dr_b + kv_b + act_b + pool_b + free_b;
                 uint64_t rest_b = (tot_b > used_acc) ? (tot_b - used_acc) : 0;
                 uint64_t borrow_b = (i < (int)pl.borrow_gib.size()) ? (uint64_t)(pl.borrow_gib[(size_t)i] * GIB_B) : 0;
-                oss << "{\"index\":" << (i < (int)pl.gpu_ids.size() ? pl.gpu_ids[(size_t)i] : i)
+                int gpu_slots = (i < (int)pl.vram_slots_total.size() && pl.vram_slots_total[(size_t)i] > 0)
+                    ? pl.vram_slots_total[(size_t)i]
+                    : (i < (int)pl.vram_slots_per_moe.size() ? pl.vram_slots_per_moe[(size_t)i] : 0);
+                oss << "{\"dev\":" << i
+                    << ",\"index\":" << (i < (int)pl.gpu_ids.size() ? pl.gpu_ids[(size_t)i] : i)
                     << ",\"name\":\"" << json_escape(gname) << "\""
                     << ",\"total\":" << tot_b
                     << ",\"free\":" << free_b
                     << ",\"ctx\":" << opts.max_ctx
-                    << ",\"slots\":" << (i < (int)pl.vram_slots_per_moe.size() ? pl.vram_slots_per_moe[(size_t)i] : 0)
+                    << ",\"slots\":" << gpu_slots
+                    << ",\"drafter\":" << dr_b
                     << ",\"borrow\":" << borrow_b
                     << ",\"layers\":[" << (i < (int)pl.block_start.size() ? pl.block_start[(size_t)i] : 0)
                     << "," << (i < (int)pl.block_end.size() ? pl.block_end[(size_t)i] : 0) << "]"
-                    << ",\"parts\":{\"weights\":" << w_b << ",\"kv\":" << kv_b
+                    << ",\"parts\":{\"weights\":" << w_b << ",\"drafter\":" << dr_b << ",\"kv\":" << kv_b
                     << ",\"act\":" << act_b << ",\"pool\":" << pool_b << ",\"rest\":" << rest_b << "}}";
             }
             oss << "],\"hardware\":{\"gpus\":[";
 #ifndef _WIN32
-            double sum_util = 0.0, sum_pwr = 0.0, sum_plim = 0.0;
+            double sum_util = 0.0, sum_pwr = 0.0, sum_plim = 0.0, sum_pcie_rx = 0.0;
             uint64_t sum_mem_u = 0, sum_mem_t = 0;
-            int n_nvml = 0, max_temp = 0, min_gen = 0, min_w = 0;
+            int n_nvml = 0, n_pcie_rx = 0, max_temp = 0, min_gen = 0, min_gen_max = 0, min_w = 0;
             for (size_t i = 0; i < gpu_reads.size(); ++i) {
                 if (i) oss << ',';
                 const auto& r = gpu_reads[i];
@@ -2987,7 +3289,9 @@ inline int run_openai_http_server(NcEngine& eng,
                     sum_mem_t += r.mem_total;
                     max_temp = std::max(max_temp, r.temp);
                     min_gen = (min_gen == 0 || (r.pcie_gen > 0 && r.pcie_gen < min_gen)) ? r.pcie_gen : min_gen;
+                    min_gen_max = (min_gen_max == 0 || (r.pcie_gen_max > 0 && r.pcie_gen_max < min_gen_max)) ? r.pcie_gen_max : min_gen_max;
                     min_w = (min_w == 0 || (r.pcie_width > 0 && r.pcie_width < min_w)) ? r.pcie_width : min_w;
+                    if (r.pcie_rx_mb >= 0.0) { sum_pcie_rx += r.pcie_rx_mb; ++n_pcie_rx; }
                 }
                 oss << "{\"index\":" << (i < pl.gpu_ids.size() ? pl.gpu_ids[i] : (int)i)
                     << ",\"util\":" << r.util
@@ -2995,7 +3299,9 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"power_limit\":" << r.power_limit
                     << ",\"temp\":" << r.temp
                     << ",\"pcie_gen\":" << r.pcie_gen
+                    << ",\"pcie_gen_max\":" << (r.pcie_gen_max > 0 ? r.pcie_gen_max : r.pcie_gen)
                     << ",\"pcie_width\":" << r.pcie_width
+                    << ",\"pcie_rx_mb\":" << (r.pcie_rx_mb >= 0.0 ? std::to_string(r.pcie_rx_mb) : std::string("null"))
                     << ",\"mem_used\":" << r.mem_used
                     << ",\"mem_total\":" << r.mem_total << "}";
             }
@@ -3008,17 +3314,31 @@ inline int run_openai_http_server(NcEngine& eng,
                     << ",\"gpu_mem_used\":" << sum_mem_u
                     << ",\"gpu_mem_total\":" << sum_mem_t
                     << ",\"gpu_pcie_gen\":" << min_gen
+                    << ",\"gpu_pcie_gen_max\":" << (min_gen_max > 0 ? min_gen_max : min_gen)
                     << ",\"gpu_pcie_width\":" << min_w;
+                if (n_pcie_rx > 0) oss << ",\"gpu_pcie_rx_mb\":" << sum_pcie_rx;
             }
+            const auto& hr = metrics.last_host;
+            if (hr.cpu_pct >= 0.0) oss << ",\"cpu\":" << hr.cpu_pct;
+            if (hr.cpu_temp >= 0.0) oss << ",\"cpu_temp\":" << hr.cpu_temp;
+            oss << ",\"ram_used\":" << (hr.ram_used > 0 ? hr.ram_used : (uint64_t)(total_ram_gb * GIB_B));
+            if (hr.ram_total > 0) oss << ",\"ram_total\":" << hr.ram_total;
+            if (hr.disk_read_mb >= 0.0) oss << ",\"disk_read_mb\":" << hr.disk_read_mb;
+            if (hr.disk_write_mb >= 0.0) oss << ",\"disk_write_mb\":" << hr.disk_write_mb;
+            oss << ",\"ram_used_gb\":" << total_ram_gb << "}"
+                << ",\"hardware_static\":{\"gpu_backend\":\"CUDA\",\"gpu_count\":" << pl.num_gpus
+                << ",\"gpu_vram_gb\":" << total_vram_gb
+                << ",\"psutil\":true";
+            if (!gpu_names_str.empty()) oss << ",\"gpu_name\":\"" << json_escape(gpu_names_str) << "\"";
+            if (!host_mon.cpu_name().empty()) oss << ",\"cpu_name\":\"" << json_escape(host_mon.cpu_name()) << "\"";
+            if (host_mon.cores() > 0) oss << ",\"cores\":" << host_mon.cores();
+            if (host_mon.threads() > 0) oss << ",\"threads\":" << host_mon.threads();
 #else
             oss << "]";
-#endif
             oss << ",\"ram_used\":" << (uint64_t)(total_ram_gb * GIB_B)
                 << ",\"ram_used_gb\":" << total_ram_gb << "}"
                 << ",\"hardware_static\":{\"gpu_backend\":\"CUDA\",\"gpu_count\":" << pl.num_gpus
                 << ",\"gpu_vram_gb\":" << total_vram_gb;
-#ifndef _WIN32
-            if (!gpu_names_str.empty()) oss << ",\"gpu_name\":\"" << json_escape(gpu_names_str) << "\"";
 #endif
             oss << "}";
             oss << ",\"totals\":{\"requests\":" << metrics.requests_served
@@ -3058,7 +3378,11 @@ inline int run_openai_http_server(NcEngine& eng,
             emit_arr("gpu_power", metrics.hist_gpu_power);
             emit_arr("gpu_temp", metrics.hist_gpu_temp);
             emit_arr("gpu_mem_used", metrics.hist_gpu_mem_used);
+            emit_arr("gpu_pcie_rx_mb", metrics.hist_gpu_pcie_rx_mb);
+            emit_arr("cpu", metrics.hist_cpu);
+            emit_arr("cpu_temp", metrics.hist_cpu_temp);
             emit_arr("ram_used", metrics.hist_ram_used);
+            emit_arr("disk_read_mb", metrics.hist_disk_read_mb);
             oss << "},\"requests\":[";
             size_t rcnt = 0;
             for (auto it = metrics.recent.rbegin(); it != metrics.recent.rend(); ++it) {
@@ -3087,13 +3411,224 @@ inline int run_openai_http_server(NcEngine& eng,
             return;
         }
 
+        if (req.method == "GET" && req.path == "/metrics/prometheus") {
+#ifndef _WIN32
+            auto gpu_reads = nvml.sample();
+#endif
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            std::ostringstream oss;
+            oss << "# HELP strata_nc_requests_total Finished requests since server start\n"
+                << "# TYPE strata_nc_requests_total counter\n"
+                << "strata_nc_requests_total " << metrics.requests_served << "\n"
+                << "# HELP strata_nc_prompt_tokens_total Prompt tokens processed\n"
+                << "# TYPE strata_nc_prompt_tokens_total counter\n"
+                << "strata_nc_prompt_tokens_total " << metrics.total_prompt_tokens << "\n"
+                << "# HELP strata_nc_output_tokens_total Output tokens generated\n"
+                << "# TYPE strata_nc_output_tokens_total counter\n"
+                << "strata_nc_output_tokens_total " << metrics.total_output_tokens << "\n"
+                << "# HELP strata_nc_decode_tok_s Live decode throughput (tokens/s)\n"
+                << "# TYPE strata_nc_decode_tok_s gauge\n"
+                << "strata_nc_decode_tok_s " << metrics.live_tok_s << "\n"
+                << "# HELP strata_nc_vram_hit_ratio Share of routed experts served from VRAM\n"
+                << "# TYPE strata_nc_vram_hit_ratio gauge\n"
+                << "strata_nc_vram_hit_ratio " << metrics.live_vram_hit << "\n"
+                << "# HELP strata_nc_expert_slots_vram Routed expert slots cached in VRAM\n"
+                << "# TYPE strata_nc_expert_slots_vram gauge\n"
+                << "strata_nc_expert_slots_vram " << (pl.total_vram_experts + pl.total_peer_experts) << "\n"
+                << "# HELP strata_nc_experts_total Total routed experts in model\n"
+                << "# TYPE strata_nc_experts_total gauge\n"
+                << "strata_nc_experts_total " << pl.total_moe_experts << "\n";
+#ifndef _WIN32
+            for (size_t i = 0; i < gpu_reads.size(); ++i) {
+                if (!gpu_reads[i].valid) continue;
+                int idx = (i < pl.gpu_ids.size()) ? pl.gpu_ids[i] : (int)i;
+                oss << "strata_nc_gpu_util_pct{gpu=\"" << idx << "\"} " << gpu_reads[i].util << "\n"
+                    << "strata_nc_gpu_power_watts{gpu=\"" << idx << "\"} " << gpu_reads[i].power << "\n"
+                    << "strata_nc_gpu_temp_celsius{gpu=\"" << idx << "\"} " << gpu_reads[i].temp << "\n"
+                    << "strata_nc_gpu_mem_used_bytes{gpu=\"" << idx << "\"} " << gpu_reads[i].mem_used << "\n";
+            }
+            if (metrics.last_host.cpu_pct >= 0.0) oss << "strata_nc_cpu_pct " << metrics.last_host.cpu_pct << "\n";
+            if (metrics.last_host.ram_used > 0) oss << "strata_nc_ram_used_bytes " << metrics.last_host.ram_used << "\n";
+#endif
+            send_bytes_response(cli, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", oss.str());
+            close_cli_once();
+            return;
+        }
+
         if (req.method == "GET" && req.path == "/mcp") {
             send_json_response(cli, 200, "OK", "{\"servers\":[],\"tools\":0}");
             close_cli_once();
             return;
         }
-        if (req.method == "GET" && req.path == "/settings") {
+        if ((req.method == "GET" || req.method == "POST") && req.path == "/settings") {
             send_json_response(cli, 200, "OK", "{\"shared\":false,\"defaults\":null}");
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/api/models") {
+            std::string body;
+            const double now_s = NcServerMetrics::now_epoch_s();
+            {
+                std::lock_guard<std::mutex> lk(models_cache_mu);
+                if (!models_cache_json.empty() && (now_s - models_cache_ts) < 5.0) {
+                    body = models_cache_json;
+                }
+            }
+#ifndef _WIN32
+            if (body.empty() && !repo_root_str.empty()) {
+                int fds[2];
+                if (::pipe(fds) == 0) {
+                    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+                    ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+                    posix_spawn_file_actions_t fa;
+                    posix_spawn_file_actions_init(&fa);
+                    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+                    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                    posix_spawn_file_actions_addclose(&fa, fds[0]);
+                    posix_spawn_file_actions_addclose(&fa, fds[1]);
+                    static const char* kPyScript =
+                        "import json,os,sys; from pathlib import Path; "
+                        "r=Path(sys.argv[1]); sys.path.insert(0,str(r/'serve')); sys.path.insert(0,str(r/'tools')); "
+                        "import models; cfg=os.environ.get('STRATA_NC_CONFIG_PATH') or None; "
+                        "out=models.listing(r,cfg); "
+                        "out.update(restarts=False,running=Path(cfg).name if cfg else None,restarting=None,"
+                        "deleted=None,loaded=True,can_unload=False,pull=None,leftovers=None); "
+                        "print(json.dumps(out))";
+                    char* argv[] = {
+                        const_cast<char*>("python3"),
+                        const_cast<char*>("-c"),
+                        const_cast<char*>(kPyScript),
+                        const_cast<char*>(repo_root_str.c_str()),
+                        nullptr
+                    };
+                    pid_t pid = -1;
+                    int sp_rc = ::posix_spawnp(&pid, "python3", &fa, nullptr, argv, environ);
+                    posix_spawn_file_actions_destroy(&fa);
+                    ::close(fds[1]);
+                    if (sp_rc == 0 && pid > 0) {
+                        std::string out;
+                        char buf[4096];
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        bool timed_out = false;
+                        for (;;) {
+                            int rem_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now()).count();
+                            if (rem_ms <= 0) { timed_out = true; break; }
+                            struct pollfd pfd{fds[0], POLLIN | POLLHUP, 0};
+                            int pr = ::poll(&pfd, 1, rem_ms);
+                            if (pr < 0) { if (errno == EINTR) continue; break; }
+                            if (pr == 0) { timed_out = true; break; }
+                            ssize_t n = ::read(fds[0], buf, sizeof(buf));
+                            if (n > 0) out.append(buf, (size_t)n);
+                            else if (n == 0) break;
+                            else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+                        }
+                        ::close(fds[0]);
+                        if (timed_out) { ::kill(pid, SIGKILL); }
+                        int status = 0;
+                        ::waitpid(pid, &status, 0);
+                        if (!timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !out.empty() && out.front() == '{') {
+                            body = std::move(out);
+                            std::lock_guard<std::mutex> lk(models_cache_mu);
+                            models_cache_json = body;
+                            models_cache_ts = now_s;
+                        }
+                    } else {
+                        ::close(fds[0]);
+                    }
+                }
+            }
+#endif
+            if (body.empty()) {
+                std::ostringstream oss;
+                oss << "{\"models\":[{\"file\":\"running\",\"path\":\"" << json_escape(opts.model_dir)
+                    << "\",\"model\":\"" << json_escape(model_id)
+                    << "\",\"shown\":\"" << json_escape(model_id)
+                    << "\",\"family\":\"nemochonk\",\"quant\":\"NemoChonk\",\"backend\":\"cuda\""
+                    << ",\"running\":true,\"ok\":true,\"missing\":null,\"folder\":\"" << json_escape(opts.model_dir)
+                    << "\",\"port\":" << scfg.port
+                    << ",\"settings\":{\"context\":" << opts.max_ctx << ",\"draft\":\"" << json_escape(opts.spec_mode)
+                    << "\",\"gpus\":[";
+                for (size_t i = 0; i < pl.gpu_ids.size(); ++i) { if (i) oss << ','; oss << pl.gpu_ids[i]; }
+                oss << "],\"images\":" << (pl.vision_loaded ? "true" : "false")
+                    << ",\"kv\":\"" << (pl.kv_fp8 ? "fp8" : "bf16") << "\",\"parallel\":" << eng.max_slots()
+                    << ",\"env\":{}},\"setup\":{},\"choices\":{\"images\":" << (eng.config().has_vision ? "true" : "false")
+                    << ",\"text_only\":" << (!eng.config().has_vision ? "true" : "false")
+                    << ",\"draft\":[\"auto\",\"none\"]}}],\"gpus\":[],\"contexts\":[8192,32768,131072,262144,524288,1048576]"
+                    << ",\"restarts\":false,\"running\":\"running\",\"loaded\":true,\"can_unload\":false}";
+                body = oss.str();
+            }
+            send_json_response(cli, 200, "OK", body);
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/api/report") {
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            std::ostringstream oss;
+            oss << "FastMaya / strata-nemochonk report\n"
+                << "Model: " << model_id << "\n"
+                << "Model dir: " << opts.model_dir << "\n"
+                << "Context: " << opts.max_ctx << " (trained " << pl.trained_ctx << "), KV: " << (pl.kv_fp8 ? "FP8" : "BF16") << "\n"
+                << "Experts: " << (pl.total_vram_experts + pl.total_peer_experts) << " / " << pl.total_moe_experts
+                << " in VRAM (" << total_expert_vram_gb << " GiB), RAM backing " << total_ram_gb << " GiB\n"
+                << "Speculation: mode=" << opts.spec_mode << " dflash2=" << (pl.dflash2_loaded ? "on" : "off")
+                << " mtp=" << (pl.mtp_loaded ? "on" : "off") << " borrow=" << (pl.borrow_enabled ? "on" : "off") << "\n"
+                << "Vision: " << (pl.vision_loaded ? "on" : (eng.config().has_vision ? "off" : "text-only")) << "\n"
+                << "GPUs (" << pl.num_gpus << "):\n";
+            for (int i = 0; i < pl.num_gpus; ++i) {
+                int gid = (i < (int)pl.gpu_ids.size()) ? pl.gpu_ids[(size_t)i] : i;
+                int gs = (i < (int)pl.vram_slots_total.size()) ? pl.vram_slots_total[(size_t)i] : 0;
+                oss << "  GPU " << gid << ": blocks [" << pl.block_start[(size_t)i] << "," << pl.block_end[(size_t)i]
+                    << ") dense=" << pl.dense_gib[(size_t)i] << "GiB kv=" << pl.kv_state_gib[(size_t)i]
+                    << "GiB pool=" << pl.expert_vram_gib[(size_t)i] << "GiB (" << gs << " slots)\n";
+            }
+            oss << "Requests served: " << metrics.requests_served
+                << " (prompt=" << metrics.total_prompt_tokens << ", output=" << metrics.total_output_tokens << ")\n";
+            send_bytes_response(cli, 200, "OK", "text/plain; charset=utf-8", oss.str());
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/api/savings") {
+            send_json_response(cli, 200, "OK", "{\"usd\":null,\"models\":[],\"price_list\":[]}");
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/api/usage") {
+            send_json_response(cli, 200, "OK", "{\"period\":null,\"totals\":null,\"rows\":[],\"chart\":{\"unit\":\"day\",\"bars\":[]}}");
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/api/catalog") {
+            send_json_response(cli, 200, "OK", "{\"models\":[],\"pull\":null}");
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/slots") {
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            std::ostringstream oss;
+            oss << "[";
+            int ns = std::max(1, eng.max_slots());
+            for (int i = 0; i < ns; ++i) {
+                if (i) oss << ',';
+                bool proc = false;
+                for (const auto& sl : metrics.live_slots) if (sl.slot == i) { proc = true; break; }
+                oss << "{\"id\":" << i << ",\"n_ctx\":" << opts.max_ctx << ",\"is_processing\":" << (proc ? "true" : "false") << "}";
+            }
+            oss << "]";
+            send_json_response(cli, 200, "OK", oss.str());
+            close_cli_once();
+            return;
+        }
+        if (req.method == "GET" && req.path == "/v1/status") {
+            std::lock_guard<std::mutex> lk(metrics.mu);
+            std::ostringstream oss;
+            oss << "{\"status\":\"ok\",\"engine\":\"strata-nemochonk\",\"model\":\"" << json_escape(model_id)
+                << "\",\"state\":\"" << metrics.live_state << "\",\"active\":" << metrics.active
+                << ",\"queued\":" << metrics.queued << ",\"max_context\":" << opts.max_ctx
+                << ",\"vram_slots\":" << (pl.total_vram_experts + pl.total_peer_experts)
+                << ",\"experts\":" << pl.total_moe_experts << "}";
+            send_json_response(cli, 200, "OK", oss.str());
             close_cli_once();
             return;
         }

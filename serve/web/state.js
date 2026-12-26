@@ -175,9 +175,10 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
                       minimax: ["none", "auto", "low", "medium", "high", "xhigh", "max"], qwen: ["none", "low", "medium", "xhigh"],
                       hy4: ["none", "high"], ik2: ["none", "low", "medium", "high", "max"], ling: ["none", "high"],
-                      qwen4: ["none", "low", "high", "max"], nemochonk: ["none", "low", "high", "max"]};
+                      qwen4: ["none", "low", "high", "max"], nemochonk: ["none", "low", "high", "max"],
+                      glimmer: ["low", "medium", "high", "xhigh"]};
 const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high", ik2: "high", ling: "high",
-                       qwen4: "high", nemochonk: "max"};   // (the run config's level wins: loadHealth)
+                       qwen4: "high", nemochonk: "max", glimmer: "high"};   // (the run config's level wins: loadHealth)
 const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};
@@ -207,6 +208,10 @@ export const THINK_TITLES = {
   nemochonk: {none: "No thinking: it answers right away", low: "Reasoning effort low: a short think",
               high: "Reasoning effort high: thinks it through",
               max: "Reasoning effort max: the most thorough, and the longest"},
+  glimmer: {low: "Muse Low: reasoning strength 8 (shortest think)",
+            medium: "Muse Medium: reasoning strength 32 (moderate think)",
+            high: "Muse High: reasoning strength 256 (default, thinks it through)",
+            xhigh: "Muse XHigh: reasoning strength 512 (the most thorough)"},
 };
 // Qwen4 (Qwen4-35B-A3B on maya-qwen4moe) by any of its names: the API's qwen4-35b-a3b, Qwen's and unsloth's names
 // (Qwen4-35B-A3B[-UD-Q4_K_XL], unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL), Maya's (the setup's qwen4-ud-q4_k_xl, the
@@ -219,6 +224,7 @@ const isQwen4 = (model) => QWEN4_RX.test(model || "") && !/cyber-frost/i.test(mo
 export const familyOf = (model = S.health.model) =>
   (/deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
     : /nemochonk|mistral/i.test(model || "") ? "nemochonk"
+    : /muse|glimmer/i.test(model || "") ? "glimmer"
     : isQwen4(model) ? "qwen4" : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4"
     : /inkling/i.test(model || "") ? "ik2" : /^ling-/i.test(model || "") ? "ling" : "glm");
 export let THINKING = THINK_LEVELS.glm;
@@ -272,7 +278,8 @@ function ownKeyOnce(key) {
 }
 export const prefsKey = () => ownKeyOnce(isGlm53() ? GLM53_KEY
   : {deepseek: "sampling_deepseek", minimax: "sampling_minimax", qwen: "sampling_qwen", hy4: "sampling_hy4",
-     ik2: "sampling_ik2", ling: "sampling_ling", qwen4: "sampling_qwen4", nemochonk: "sampling_nemochonk"}[familyOf()] || "sampling");
+     ik2: "sampling_ik2", ling: "sampling_ling", qwen4: "sampling_qwen4", nemochonk: "sampling_nemochonk",
+     glimmer: "sampling_glimmer"}[familyOf()] || "sampling");
 export let P = null;                     // the running model's chat settings: its defaults, then its user's own choices
 // stored: only what the user chose (a preset, a slider, a level) - the model's own defaults fill the rest, so they apply
 // until its user picks something.  Before (prefs_v 3) a change saved every value as it was then, the defaults too:

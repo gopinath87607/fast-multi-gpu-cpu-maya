@@ -1510,12 +1510,18 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 std::snprintf(pci, sizeof pci, "-");
             }
-            char b[512];
+            size_t kv_lent_b = 0;
+            for (const Layer& l : L)
+                if (l.gpu == (int) i && l.grow_k > 0) kv_lent_b += (size_t) l.grow_k * l.blob;
+            for (const KvSharedSlot& ks : kv_sh_slots)
+                if (ks.expert >= 0 && ks.gpu == (int) i && ks.dst_il >= 0 && ks.dst_il < g.n_layer)
+                    kv_lent_b += L[(size_t) ks.dst_il].blob;
+            char b[560];
             std::snprintf(b, sizeof b,
-                          "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=0 drafter=%zu window=0 "
+                          "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_lent=%zu kv_ram=0 act=0 drafter=%zu window=0 "
                           "pool=%zu helper=0 tail=0 borrow=%zu vision=0 vision_own=0 prompt=%zu tp=0 tp_n=%d slots=%lld "
                           "ctx=%lld layers=%d-%d",
-                          gp.dev, pci, tot, fr, gp.vbytes[kVWeights], gp.vbytes[kVKv], gp.vbytes[kVDrafter] + hm_b,
+                          gp.dev, pci, tot, fr, gp.vbytes[kVWeights], gp.vbytes[kVKv], kv_lent_b, gp.vbytes[kVDrafter] + hm_b,
                           gp.vbytes[kVPool], gp.borrow_bytes, gp.vbytes[kVPrompt], member ? tp : 1, slots,
                           (long long) o.max_ctx, a, z);
             out.push_back(b);
@@ -16697,6 +16703,20 @@ void Model::set_images(std::vector<Image> images) {
     m->imgs = std::move(images);
 }
 const Stats& Model::stats() const { return m->st; }
+int Model::active_vram_experts() const {
+    return m->st.experts_vram + m->kv_sh_total_slots + (m->ab_borrowed ? m->ab_total_slots : 0);
+}
+int Model::base_vram_experts() const {
+    int own_grow = 0;
+    for (const auto& l : m->L) own_grow += l.grow_k;
+    return std::max(0, m->st.experts_vram - own_grow);
+}
+bool Model::kv_is_q8() const { return m->kv_q8; }
+double Model::pinned_ram_gb() const {
+    size_t tot = 0;
+    for (const auto& sl : m->ram_slabs) tot += sl.bytes;
+    return (double) tot / 1073741824.0;
+}
 std::vector<std::string> Model::info_lines() const { return m->info; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }

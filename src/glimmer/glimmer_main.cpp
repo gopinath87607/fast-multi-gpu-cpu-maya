@@ -500,16 +500,21 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const int n_slots = std::max(1, engine.batch_slots());
     std::vector<BatchSlotState> slots(static_cast<size_t>(n_slots));
 
-    std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+    std::printf("INFO engine=%s engine_kind=glimmer arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
+                "ctx=%d kv=%s kv_global=%s kv_swa=%s dflash=%d mtp=%d lookup=%d images=%d prefix_cache=1\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
                 n_slots,
+                capacity,
+                ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
+                ri.dflash_loaded ? 1 : 0,
+                ri.suffix_enabled ? 1 : 0,
                 engine.has_mmproj() ? 1 : 0);
+    for (const auto& vl : engine.vram_lines()) std::printf("%s\n", vl.c_str());
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 

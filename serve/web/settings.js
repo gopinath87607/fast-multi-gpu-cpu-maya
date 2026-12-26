@@ -48,7 +48,8 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
 // the engines by their INFO engine_kind
 const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
                  hy4: "Hy4-Flash (maya-hy4)", ik2: "Inkling 2 (maya-ik2)", ling: "Ling-3.2-air (maya-ling)",
-                 qwen4moe: "Qwen4 MoE (maya-qwen4moe)", nemochonk: "Mistral 5 NemoChonk (strata-nemochonk)"};
+                 qwen4moe: "Qwen4 MoE (maya-qwen4moe)", nemochonk: "Mistral 5 NemoChonk (strata-nemochonk)",
+                 glimmer: "Muse-Glimmer 1.5 (strata-glimmer)"};
 // maya-ling's INFO spec=: what its start decided (the measurement where --drafting is auto)
 const LING_SPEC = {"mtp+lookup": "MTP and the prompt lookup: the model's draft block and text copied from the chat propose tokens, the full model checks them",
                    mtp: "MTP: the model's draft block proposes the next tokens, the full model checks them",
@@ -549,6 +550,13 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
          `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
          " (10 attention layers; the other 30 keep a fixed-size state)";
+  } else if (eng.engine_kind === "hy4") {
+    kv = `${eng.kv === "q8" ? "8-bit (Q8_0)" : "16-bit (F16)"}, all in VRAM (13 attention layers; 35 linear-attention layers keep a fixed state; idle KV slices lent to experts)`;
+  } else if (eng.engine_kind === "nemochonk") {
+    kv = `${eng.kv === "fp8" ? "8-bit (FP8-E4M3)" : "16-bit (BF16)"}, paged in VRAM (DSA sparse attention layers; GDP linear layers keep a fixed state)`;
+  } else if (eng.engine_kind === "glimmer") {
+    const gt = {fp16: "16-bit (FP16)", q8_0: "8-bit (Q8_0)", q5_0: "5-bit (Q5_0)", q4_1: "4-bit (Q4_1)", q4_0: "4-bit (Q4_0)", nvfp4: "4-bit (NVFP4)"}[eng.kv] || eng.kv;
+    kv = gt ? `${gt}, all in VRAM` : "all in VRAM";
   } else {
     const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
       ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
@@ -575,10 +583,10 @@ export function facts() {   // (exported for serve/test_dashboard.py)
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
-    // (maya-hy4: the experts in VRAM, the others computed on the CPU from RAM - none read from the SSD)
-    ["Experts", eng.experts && eng.engine_kind === "hy4"
+    // (maya-hy4 / strata-nemochonk: hot experts in VRAM, cold experts computed on the CPU from RAM - none read from SSD)
+    ["Experts", eng.experts && (eng.engine_kind === "hy4" || eng.engine_kind === "nemochonk")
                 ? `${fmt(eng.experts)} routed; ${+eng.vram_slots >= +eng.experts ? "all of them in VRAM"
-                    : `${fmt(+eng.vram_slots || 0)} in VRAM, the others computed on the CPU from RAM`}`
+                    : `${fmt(+eng.vram_slots || +eng.expert_slots || 0)} in VRAM, the others computed on the CPU from RAM${+eng.ram_gb > 0 ? ` (${fmt(+eng.ram_gb, 1)} GB)` : ""}`}`
                 // (maya-qwen4moe on the CPU: every expert computed there, read in place from the model file - the page
                 //  cache keeps what the RAM holds)
                 : eng.experts && qwen4moeOnCpu(eng)
@@ -588,8 +596,23 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
     ["Speculation", eng.engine_kind === "ling" ? LING_SPEC[eng.spec] || null
                   : eng.engine_kind === "qwen4moe" ? QWEN4MOE_SPEC[eng.spec === "off" && qwen4moeOnCpu(eng) ? "cpu" : eng.spec] || null
-                  : eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
-                  : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
+                  : eng.engine_kind === "nemochonk"
+                  ? (Array.isArray(eng.speculation) && eng.speculation.length
+                      ? `${eng.speculation.join(" + ")}: proposes draft tokens checked in one batched pass (100% lossless)`
+                      : "off (--spec none)")
+                  : eng.engine_kind === "glimmer"
+                  ? (+eng.dflash && +eng.lookup ? "DFlash2 + Lookup: block-diffusion drafter and suffix lookup propose tokens, the full model checks them"
+                      : +eng.dflash ? "DFlash2: block-diffusion drafter proposes tokens, the full model checks them"
+                      : +eng.lookup ? "Lookup: prompt suffix lookup proposes tokens, the full model checks them"
+                      : "off")
+                  : eng.engine_kind === "hy4"
+                  ? (+eng.dfly2 && +eng.lookup ? "DFly2 + Lookup: the DFly2 drafter and prompt suffix lookup propose tokens, the full model checks them"
+                      : +eng.dfly2 ? "DFly2: the model's small drafter proposes tokens in one pass, the full model checks them"
+                      : +eng.mtp && +eng.lookup ? "MTP + Lookup: the model's draft block and prompt suffix lookup propose tokens, the full model checks them"
+                      : +eng.mtp ? "MTP: the model's draft block proposes the next token, the full model checks it"
+                      : +eng.lookup ? "Lookup: prompt suffix lookup proposes tokens, the full model checks them"
+                      : "off (no drafter enabled in this config)")
+                  : eng.dspark != null
                   ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +
                                   (m.tiers && m.tiers.now && m.tiers.now.drafts != null ? ` (${fmt(100 * m.tiers.now.drafts)}% of them kept in the last answer)` : "")
                                 : "off (the config's --dspark, or no DSpark drafter in this pack)")

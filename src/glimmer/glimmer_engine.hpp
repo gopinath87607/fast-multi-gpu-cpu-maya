@@ -137,6 +137,7 @@ public:
     const DFlashConfig& draft_config() const;
     const EngineRuntimeInfo& runtime_info() const;
     size_t device_bytes(int dev) const;
+    std::vector<std::string> vram_lines() const;
     int batch_slots() const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;

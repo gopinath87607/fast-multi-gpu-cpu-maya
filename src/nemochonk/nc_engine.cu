@@ -6923,11 +6923,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.num_gpus = n_gpus;
     placement_.gpu_ids = opts.gpu_ids;
     placement_.dense_gib.assign((size_t)n_gpus, 0.0);
+    placement_.drafter_gib.assign((size_t)n_gpus, 0.0);
     placement_.kv_state_gib.assign((size_t)n_gpus, 0.0);
     placement_.act_gib.assign((size_t)n_gpus, 0.0);
     placement_.expert_vram_gib.assign((size_t)n_gpus, 0.0);
     placement_.free_gib.assign((size_t)n_gpus, 0.0);
     placement_.vram_slots_per_moe.assign((size_t)n_gpus, 0);
+    placement_.vram_slots_total.assign((size_t)n_gpus, 0);
     placement_.borrow_gib.assign((size_t)n_gpus, 0.0);
     placement_.borrow_tail_slots.assign((size_t)n_gpus, 0);
     placement_.trained_ctx = cfg_.max_position_embeddings;
@@ -7685,9 +7687,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
         const size_t tot_last = (fb0 > fb1) ? (fb0 - fb1) : 0;
-        const size_t non_w = last_act_bytes + last_kv_bytes;
+        const size_t df2_b = placement_.dflash2_loaded ? impl_->dflash2.vram_bytes() : 0;
+        const size_t dh_b = (gl.draft_head_n > 0 && gl.draft_head_k > 0)
+            ? ((size_t)gl.draft_head_n * (size_t)(gl.draft_head_k >> 1) +
+               (size_t)gl.draft_head_n * (size_t)(gl.draft_head_k >> 5))
+            : 0;
+        const size_t drafter_last = std::min(tot_last, df2_b + dh_b);
+        const size_t non_w = last_act_bytes + last_kv_bytes + drafter_last;
         const size_t w_last = (tot_last > non_w) ? (tot_last - non_w) : 0;
         placement_.dense_gib[(size_t)(n_gpus - 1)]    += (double)w_last         / (1024.0 * 1024.0 * 1024.0);
+        placement_.drafter_gib[(size_t)(n_gpus - 1)]  += (double)drafter_last   / (1024.0 * 1024.0 * 1024.0);
         placement_.act_gib[(size_t)(n_gpus - 1)]      += (double)last_act_bytes / (1024.0 * 1024.0 * 1024.0);
         placement_.kv_state_gib[(size_t)(n_gpus - 1)] += (double)last_kv_bytes  / (1024.0 * 1024.0 * 1024.0);
     }
@@ -8030,6 +8039,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
             }
             total_vram_exp += mp->vram_slots;
+            placement_.vram_slots_total[(size_t)gi] += mp->vram_slots;
             total_peer_exp += mp->peer_vram_slots;
             total_ram_bytes += mp->host_arena_bytes;
             placement_.numa_interleaved = placement_.numa_interleaved || mp->host_arena.numa_interleaved;

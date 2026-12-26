@@ -6352,6 +6352,37 @@ const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_
 size_t GlimmerEngine::device_bytes(int dev) const {
     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
 }
+std::vector<std::string> GlimmerEngine::vram_lines() const {
+    std::vector<std::string> out;
+    int cur = -1;
+    (void) cudaGetDevice(&cur);
+    const int ng = std::max(1, std::min(impl_->model.num_gpus, GlimmerModelData::kMaxGpus));
+    for (int d = 0; d < ng; ++d) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        char pci[32] = "-";
+        if (cudaDeviceGetPCIBusId(pci, sizeof(pci), d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::snprintf(pci, sizeof(pci), "-");
+        }
+        const size_t w_b = impl_->model.vram_bytes[d];
+        const size_t kv_act_b = impl_->ws[d].alloc_bytes;
+        const int a = impl_->model.split_layers[d];
+        const int z = impl_->model.split_layers[d + 1];
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=0 drafter=0 window=0 "
+                      "pool=0 helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=0 "
+                      "ctx=%d layers=%d-%d",
+                      d, pci, tot, fr, w_b, kv_act_b, impl_->rt_info.max_context, a, z);
+        out.push_back(buf);
+    }
+    if (cur >= 0) (void) cudaSetDevice(cur);
+    return out;
+}
 int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }

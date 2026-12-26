@@ -1306,10 +1306,16 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
           const std::string& pack, const LookupArgs& la = LookupArgs{}) {
     for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
     const auto& st0 = m.stats();
-    std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
-                "vram_slots=%d expert_slots=%d\n",
-                (long long) m.max_ctx(), st0.vram_gb, m.has_mtp() && n_draft > 0 ? 1 : 0, st0.experts_all,
-                st0.experts_vram, st0.experts_vram);
+    const int active_vram = m.active_vram_experts();
+    const int base_vram = m.base_vram_experts();
+    const double ram_gb = m.pinned_ram_gb();
+    std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f kv=%s dspark=0 mtp=%d "
+                "lookup=%d experts=%d vram_slots=%d expert_slots=%d base_vram_slots=%d",
+                (long long) m.max_ctx(), st0.vram_gb, m.kv_is_q8() ? "q8" : "f16",
+                m.has_mtp() && n_draft > 0 ? 1 : 0, (la.on && la.cap_max > 0) ? 1 : 0,
+                st0.experts_all, active_vram, active_vram, base_vram);
+    if (ram_gb > 0.1) std::printf(" ram_gb=%.1f", ram_gb);
+    std::printf("\n");
     for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
     if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
     if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)
@@ -1518,10 +1524,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             const long long d_ex = (long long) m.stats().experts - ex0;
             const long long d_cpu = (long long) m.stats().cpu_experts - cpu0;
             const double d_eg = m.stats().engram_ms - eg0;
-            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
+            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f vram_used=%d", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
                         produced > 0 ? ms / (double) produced : 0.0,
                         d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
-                        produced > 0 ? (double) d_cpu / (double) produced : 0.0);
+                        produced > 0 ? (double) d_cpu / (double) produced : 0.0,
+                        m.active_vram_experts());
             if (d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) d_acc / (double) d_off, d_acc,
                                        d_off);
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);

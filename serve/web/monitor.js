@@ -333,12 +333,19 @@ const TIER_SETS = {
     {key: "disk", label: "From the model file", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the model file (page cache or SSD)"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
   ],
+  // Mistral 5 NemoChonk (strata-nemochonk): hot experts in VRAM, cold experts computed on dual-socket CPU from RAM,
+  // promoted via Aged-LFU (0 experts on SSD)
+  nemochonk: [
+    {key: "cpu", label: "Run on the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from host RAM"},
+    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts promoted into VRAM (Aged-LFU)"},
+  ],
 };
 export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds4" : eng && eng.engine_kind === "mm3" ? "mm3"
                                            : eng && eng.engine_kind === "qwen" ? "qwen"
                                            : eng && eng.engine_kind === "ik2" ? "ik2"
                                            : eng && eng.engine_kind === "ling" ? "ling"
                                            : eng && eng.engine_kind === "qwen4moe" ? "qwen4moe"
+                                           : eng && eng.engine_kind === "nemochonk" ? "nemochonk"
                                            : eng && eng.engine_kind === "hy4" ? "hy4" : "glm"];
 // the card's advice, from the live reading n (stale: the last answer's), the SSD-only share (disk: experts with no home
 // in VRAM or RAM) and the helper pool.  The "more RAM" advice only where experts really live on the SSD alone: a model
@@ -347,6 +354,7 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   const ds4 = !!(eng && eng.engine_kind === "ds4"), mm3 = !!(eng && eng.engine_kind === "mm3");
   const qwen = !!(eng && eng.engine_kind === "qwen"), hy4 = !!(eng && eng.engine_kind === "hy4");
   const ling = !!(eng && eng.engine_kind === "ling"), qwen4 = !!(eng && eng.engine_kind === "qwen4moe");
+  const nc = !!(eng && eng.engine_kind === "nemochonk");
   if (stale) return "";
   if (ds4) {
     if (n.disk_mb != null && n.disk_mb >= 500) return "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
@@ -357,7 +365,7 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
   }
   if (n.disk != null && n.disk >= 3 && disk > 0)
     return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
-  if (mm3 || qwen || hy4 || ling || qwen4) {   // (MiniMax, Qwen, Hy4, Ling, Qwen4: the CPU computes the experts VRAM does not hold)
+  if (mm3 || qwen || hy4 || ling || qwen4 || nc) {   // (MiniMax, Qwen, Hy4, Ling, Qwen4, NemoChonk: the CPU computes the experts VRAM does not hold)
     // (maya-qwen4moe on its CPU backend: every expert on the CPU by design - no GPU to advise about)
     return n.vram_hit != null && n.vram_hit < 0.5 && !qwen4moeOnCpu(eng) ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
   }
@@ -367,11 +375,12 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
 }
 function Tiers({t, eng}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
-  // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
-  //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
+  const nc = !!(eng && eng.engine_kind === "nemochonk");
+  const twoTier = hy4 || nc;
+  // (Hy4-Flash / NemoChonk: where their experts live is known at start - shown from the start, before an answer's readings)
+  if (!(t && t.now) && !(twoTier && +eng.experts > 0)) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!twoTier && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
@@ -385,15 +394,15 @@ function Tiers({t, eng}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${age == null ? (twoTier ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
-    <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
+    <div class="tierbar" role="img" aria-label=${twoTier ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
       <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
-    ${hy4 ? html`<div class="legend">
-      <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
-      <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
+    ${twoTier ? html`<div class="legend">
+      <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
+      <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span></div>` : html`<div class="legend">
       <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
       <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
@@ -480,8 +489,13 @@ function gpuLayers(g, eng) {
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
 function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
-  const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  const p = g.parts || {};
+  const draft = (eng.dflash || eng.dflash2_loaded) ? "DFlash2"
+    : (+eng.mtp || eng.mtp_loaded) ? "MTP"
+    : +eng.dfly2 ? "DFly2"
+    : dsparkEngine(eng) ? "DSpark" : "";
+  const hasPool = (p.pool || 0) > 0 || g.slots > 0 || +eng.experts > 0;
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (d.key === "pool" && hasPool) || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0,
                   label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.key === "rest" ? restLabel : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
@@ -509,12 +523,15 @@ function gpuDetail(g, segs, m) {
   const sub = {
     weights: "attention, shared experts and the other dense tensors",
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
-        (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
+        (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : "") +
+        (g.kv_lent ? ` · ${gb(g.kv_lent)} GB lent to experts` : ""),
     act: "one token's working buffers",
     prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
     drafter: [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
-    pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
+    pool: [g.slots ? `${fmt(g.slots)} expert slots` : "",
+           g.borrow ? (eng.engine_kind === "hy4" ? `includes ${gb(g.borrow)} GB borrowed from KV/prompt/drafter`
+                                                 : `prompts borrow up to ${gb(g.borrow)} GB of it`) : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
@@ -572,7 +589,9 @@ function GpuMap({m}) {
   const vis = map.find((g) => g.vision_lent);
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
   const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
-            : lentNow ? `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).` : "";
+            : lentNow ? (eng.engine_kind === "hy4"
+                ? `Reading a prompt: KV and prompt buffers reclaim up to ${gb(lentNow)} GB from borrowed expert slots (hatched).`
+                : `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).`) : "";
   // advice: memory the expert pool could have at the next start
   const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
   const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
