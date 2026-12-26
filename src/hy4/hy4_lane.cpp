@@ -993,27 +993,51 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             const int t = sc.toks[(size_t) i];
             iqc::iq_cpu_quant(f.gu_act, x + (size_t) t * E, E, sc.xq.data() + (size_t) t * f.act_bytes);
         };
-        if (nq <= 2)
+        if (nq <= 8)
             for (int i = 0; i < nq; ++i) qx(i);
         else
             lane.parallel_for(nq, qx);
     }
-    // the entries grouped by expert (ascending; in each, the entries' order), a group up to kMaxNt of them: an
-    // expert's rows read once for its tokens
+    // the entries grouped by expert (ascending; in each, the entries' exact order), a group up to kMaxNt of them:
+    // O(n) zero-alloc counting sort for e < 1024 (replaces O(n log n) std::stable_sort heap buffer on 30K prefill entries).
     std::vector<Grp>& groups = sc.groups;   // (the caller's, as sc: a worker's own thread_local would be another)
     groups.clear();
     sc.order.resize((size_t) n);
-    for (int i = 0; i < n; ++i) sc.order[(size_t) i] = i;
-    std::stable_sort(sc.order.begin(), sc.order.end(),
-                     [&](int i, int j) { return entries[(size_t) i].e < entries[(size_t) j].e; });
+    int max_e = -1;
+    bool all_small = true;
+    for (int i = 0; i < n; ++i) {
+        const int e = entries[(size_t) i].e;
+        if ((unsigned) e >= 1024u) { all_small = false; break; }
+        if (e > max_e) max_e = e;
+    }
     const int gn = group_nt();
-    for (int i = 0; i < n;) {
-        const int e = entries[(size_t) sc.order[(size_t) i]].e;
-        int j = i;
-        while (j < n && entries[(size_t) sc.order[(size_t) j]].e == e) ++j;
-        const uint8_t* q4 = ex.q4x && use_q4 ? ex.q4x->p[(size_t) e].load(std::memory_order_acquire) : nullptr;
-        for (int a = i; a < j; a += gn) groups.push_back({e, a, std::min(gn, j - a), q4});
-        i = j;
+    if (all_small && max_e >= 0) {
+        int cnt[1024] = {}, off[1024];
+        const int ne_used = max_e + 1;
+        for (int i = 0; i < n; ++i) ++cnt[entries[(size_t) i].e];
+        int cur = 0;
+        for (int e = 0; e < ne_used; ++e) {
+            off[e] = cur;
+            const int c = cnt[e];
+            if (c > 0) {
+                const uint8_t* q4 = ex.q4x && use_q4 ? ex.q4x->p[(size_t) e].load(std::memory_order_acquire) : nullptr;
+                for (int a = 0; a < c; a += gn) groups.push_back({e, cur + a, std::min(gn, c - a), q4});
+                cur += c;
+            }
+        }
+        for (int i = 0; i < n; ++i) sc.order[(size_t) (off[entries[(size_t) i].e]++)] = i;
+    } else {
+        for (int i = 0; i < n; ++i) sc.order[(size_t) i] = i;
+        std::stable_sort(sc.order.begin(), sc.order.end(),
+                         [&](int i, int j) { return entries[(size_t) i].e < entries[(size_t) j].e; });
+        for (int i = 0; i < n;) {
+            const int e = entries[(size_t) sc.order[(size_t) i]].e;
+            int j = i;
+            while (j < n && entries[(size_t) sc.order[(size_t) j]].e == e) ++j;
+            const uint8_t* q4 = ex.q4x && use_q4 ? ex.q4x->p[(size_t) e].load(std::memory_order_acquire) : nullptr;
+            for (int a = i; a < j; a += gn) groups.push_back({e, a, std::min(gn, j - a), q4});
+            i = j;
+        }
     }
     static const bool small_fast = [] {
         const char* v = std::getenv("HY4_LANE_SMALL_FAST");
@@ -1055,6 +1079,9 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
     const SmallDispatchPlan dn_plan = plan_small_dispatch(
         n_dn, nnodes, lane.caller_node(), dn_node_items, node_workers, lane.threads(), dn_rc,
         small_fast && T == 1 && ng <= 4, true);
+    const bool fuse_qh = !dn_bf16 && f.d_act == 8 && (gu_rc % 32 == 0) && (F % 32 == 0) &&
+                         (f.h_bytes == (size_t) (F / 32) * 34);
+    if (fuse_qh) sc.hq.resize((size_t) n * f.h_bytes);
     const double tp1 = clk();
     lane.parallel_for_cfg(n_gu, [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];
@@ -1099,23 +1126,22 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             else
                 iqc::iq_cpu_rows(ex.tu, ex.U((size_t) gr.e), ex.u_row, E, act, gr.c, uo, r0, r1);
             const float lim = ex.limit;
+            const int nr = r1 - r0;
+            for (int k = 0; k < gr.c; ++k) silu_mul_rows(go[k] + r0, uo[k] + r0, nr, lim);
+        }
+        // Fused L1-hot Q8_0 quantization of h[r0..r1) -> hq: eliminates an entire 28-core cross-socket barrier & QPI bounce!
+        if (fuse_qh) {
+            const size_t qoff = (size_t) (r0 / 32) * 34;
+            const int nr = r1 - r0;
             for (int k = 0; k < gr.c; ++k) {
-                float* gp = go[k];
-                const float* up = uo[k];
-                for (int r = r0; r < r1; ++r) {
-                    float gv = gp[r], uv = up[r];
-                    if (lim > 0.0f) {
-                        if (gv > lim) gv = lim;
-                        if (uv > lim) uv = lim;
-                        else if (uv < -lim) uv = -lim;
-                    }
-                    gp[r] = (gv / (1.0f + std::exp(-gv))) * uv;
-                }
+                const int id = sc.order[(size_t) (gr.a + k)];
+                iqc::iq_cpu_quant(f.d_act, sc.h.data() + (size_t) id * F + r0, nr,
+                                  sc.hq.data() + (size_t) id * f.h_bytes + qoff);
             }
         }
     }, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask, gu_plan.worker_cap, gu_plan.caller_helps);
-    // each entry's h quantized once (each down item quantized its entries' h before: 12 times over in a decode)
-    if (!dn_bf16) {
+    // each entry's h quantized once (only when not already fused inside gate_up above)
+    if (!dn_bf16 && !fuse_qh) {
         sc.hq.resize((size_t) n * f.h_bytes);
         const auto qh = [&](int i) {
             iqc::iq_cpu_quant(f.d_act, sc.h.data() + (size_t) i * F, F, sc.hq.data() + (size_t) i * f.h_bytes);
@@ -1157,8 +1183,20 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         }
     }, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask, dn_plan.worker_cap, dn_plan.caller_helps);
     const double tp3 = clk();
-    // each token's weighted sum, in its entries' order (parallel across tokens when several tokens are present)
-    if (nq >= 4) {
+    // each token's weighted sum, in its entries' order (AVX2 FMA on caller for decode T<=16; parallel for prefill)
+    auto add_scaled = [](float* o, const float* y, float w, int dim) {
+        int d = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 vw = _mm256_set1_ps(w);
+        for (; d + 8 <= dim; d += 8) {
+            __m256 vo = _mm256_loadu_ps(o + d);
+            __m256 vy = _mm256_loadu_ps(y + d);
+            _mm256_storeu_ps(o + d, _mm256_fmadd_ps(vw, vy, vo));
+        }
+#endif
+        for (; d < dim; ++d) o[d] += w * y[d];
+    };
+    if (nq >= 16) {
         sc.t_off.assign((size_t) T + 1, 0);
         for (int i = 0; i < n; ++i) ++sc.t_off[(size_t) entries[(size_t) i].t + 1];
         for (int t = 0; t < T; ++t) sc.t_off[(size_t) t + 1] += sc.t_off[(size_t) t];
@@ -1170,17 +1208,13 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             float* o = out + (size_t) t * E;
             for (int p = sc.t_off[(size_t) t]; p < sc.t_off[(size_t) t + 1]; ++p) {
                 const int i = sc.t_ent[(size_t) p];
-                const float w = entries[(size_t) i].w;
-                const float* y = sc.y.data() + (size_t) i * E;
-                for (int d = 0; d < E; ++d) o[d] += w * y[d];
+                add_scaled(o, sc.y.data() + (size_t) i * E, entries[(size_t) i].w, E);
             }
         });
     } else {
         for (int i = 0; i < n; ++i) {
             const CpuEntry& e = entries[(size_t) i];
-            float* o = out + (size_t) e.t * E;
-            const float* y = sc.y.data() + (size_t) i * E;
-            for (int d = 0; d < E; ++d) o[d] += e.w * y[d];
+            add_scaled(out + (size_t) e.t * E, sc.y.data() + (size_t) i * E, e.w, E);
         }
     }
     {

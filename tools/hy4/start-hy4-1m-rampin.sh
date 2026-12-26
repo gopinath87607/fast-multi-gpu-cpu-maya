@@ -3,13 +3,14 @@
 # --mmap-experts off), 100% full Engram in RAM, pipelined 4-GPU parallel prefill, and optimal DFly2.1 decode:
 #   - All 20,992 routed experts (176.0 GB = 163.9 GiB) + token_embd (0.74 GB) loaded directly into
 #     private anonymous 2 MiB THP RAM slabs (MPOL_PREFERRED per NUMA node, 100% NUMA local, mlock'd;
-#     HY4_RAM_CUDA_REG=0 reclaims ~1.41 GiB of GPU page-table VRAM -> ~2,540 VRAM expert slots).
+#     HY4_RAM_CUDA_REG=0 reclaims ~1.41 GiB of GPU page-table VRAM -> 2,750 decode VRAM slots / 2,850 on spec=0).
 #   - 100% full Engram (47.52 GB = 44.26 GiB) loaded directly into NUMA-interleaved 2 MiB THP RAM
 #     and mlock'd (--ram-engram -> 0.01-0.02 ms/window, ZERO NVMe reads during inference).
-#   - Source GGUF page cache dropped before & during copy so Linux buff/cache stays ~6-8 GiB,
-#     VmLck ~208.8 GiB, RssAnon ~210.8 GiB, MemAvailable ~22 GiB, and VmSwap = 0 kB.
-#   - Hybrid CPU + 4-GPU pipelined parallel prefill (HY4_PREFILL_SPLIT=1, --chunk 4096, HY4_ATTN_SUB=512,
-#     ~427 tok/s pp4096) + HY4_ARENA_BORROW + HY4_AB_LIVE=2 + HY4_DRAFT_OPT=1 (~18-27 tok/s lossless).
+#   - Source GGUF page cache dropped before & during copy so Linux buff/cache stays ~8-10 GiB,
+#     VmLck ~208.8 GiB, RssAnon ~210.8 GiB, MemAvailable ~22.4 GiB, and VmSwap = 0 kB.
+#   - 100% unified VRAM lending/borrowing (prompt arena + 12 KV tails incl. Layer 0 + 12 l.pooled tails +
+#     lendable DFly2.1 w_arena on spec=0 + Vision), HY4_ATTN_TC=1 + HY4_ATTN_FLASH=1, 2-barrier fused AVX-2
+#     CPU lane, overlapped sh_down, and pipelined 4-GPU prefill (431-442 tok/s @ 4K-24K; 20.7-29.7 tok/s lossless).
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 # Usage: tools/hy4/start-hy4-1m-rampin.sh

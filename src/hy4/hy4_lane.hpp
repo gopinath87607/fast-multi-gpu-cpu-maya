@@ -155,6 +155,9 @@ inline int expert_numa_node(int e, int nodes) {
 /// Compiled with AVX2+FMA on x86-64 (scalar fallback elsewhere).
 void bf16_cpu_rows(const uint16_t* w, int k, const float* const* x, int nt, float* const* out, int r0, int r1);
 
+/// Vectorized AVX2+FMA SwiGLU epilogue (exact <3e-7 minimax expf): gate[r] = silu(clamp(gate[r])) * clamp(up[r]).
+void silu_mul_rows(float* gate, const float* up, int n, float limit);
+
 /// Multi-token / multi-row AVX2+FMA+F16C Q8_0 row-dot and fused Gate+Up+SwiGLU kernels for CPU-lane experts.
 /// Returns false if unavailable on this CPU/build (caller falls back to ggml-cpu).
 bool q8_0_cpu_available();

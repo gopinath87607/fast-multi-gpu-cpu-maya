@@ -1439,6 +1439,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             for (const Pic& x : pics) held.push_back({x.start, x.hash});
             m.set_images(std::move(rows));
         }
+        const bool spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
+        if (!m.set_spec_active(spec, err)) {
+            std::printf("ERR %s\n", err.c_str());
+            done_cancel(r.ids.size());
+            m.set_images({});
+            continue;
+        }
         bool ok = true, cancel = false;
         const int C = std::max(1, m.chunk());
         // (the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every
@@ -1519,7 +1526,6 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                                        d_off);
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
-        const bool spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
         const float floor = r.conf >= 0.0f ? r.conf : floor0;
         std::vector<int> drafts;
         Weights wts;   // (plain sampling's rows)
@@ -2581,6 +2587,10 @@ int main(int argc, char** argv) {
     // (page-locked: with the output head over several GPUs each one copies its rows' logits straight into it)
     const bool lg_pinned = hy4::Model::pin(logits.data(), logits.size() * sizeof(float));
     (void) lg_pinned;
+    if (!m.set_spec_active(m.has_draft() && n_draft > 0 && gen > 0, err)) {
+        std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
+        return 1;
+    }
     const double t0 = now();
     if (!m.forward(ids.data(), (int) ids.size(), 0, 1, logits.data(), err)) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());

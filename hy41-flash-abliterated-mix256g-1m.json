@@ -68,6 +68,8 @@
     "HY4_PREFILL_PEERS": "1",
     "HY4_ATTN_SUB": "512",
     "HY4_FAT_ROWS": "32",
+    "HY4_ATTN_TC": "1",
+    "HY4_ATTN_FLASH": "1",
     "HY4_DECODE_PEERS": "0",
     "MAYA_VRAM_LATE_MB": "0"
   },

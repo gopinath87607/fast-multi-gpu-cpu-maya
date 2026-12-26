@@ -27,15 +27,17 @@ inline uint8_t cfg_node_mask(uint64_t gc) { return static_cast<uint8_t>((gc >> 8
 inline uint8_t cfg_worker_cap(uint64_t gc) { return static_cast<uint8_t>(gc & 0xffu); }
 
 /// Choose a row chunk size for Gate/Up or Down projections.
-/// When fast_on is false (or outside T==1 small-group regimes), preserves the 128-row default.
+/// Adapts across ALL decode/verify batch sizes (T <= 16) whenever few unique experts miss VRAM,
+/// eliminating cross-socket barrier straggler tails while keeping chunks a multiple of 32 for fused Q8_0 quant.
 inline int choose_row_chunk(int n_groups, int n_rows, int T, bool fast_on, int env_chunk_override = 0) {
-    if (!fast_on || T != 1 || n_groups <= 0 || n_groups > 4 || n_rows <= 0) return kDefaultLaneRowChunk;
+    if (!fast_on || T > 16 || n_groups <= 0 || n_groups > 12 || n_rows <= 0) return kDefaultLaneRowChunk;
     if (env_chunk_override > 0) {
         const int c = std::max(16, std::min(kDefaultLaneRowChunk, env_chunk_override));
         return std::min(c, n_rows);
     }
     int c = kDefaultLaneRowChunk;
     if (n_groups <= 4) c = 32;
+    else if (n_groups <= 12) c = 64;
     return std::min(c, n_rows);
 }
 

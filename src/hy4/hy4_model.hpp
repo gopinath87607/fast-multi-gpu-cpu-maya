@@ -138,6 +138,9 @@ public:
     /// count), draft_max() the most a round takes.
     bool has_dfly2() const;
     bool has_draft() const { return has_mtp() || has_dfly2(); }
+    /// Inform the engine whether speculative drafting is active for the upcoming request (spec=0 lends the DFly2.1
+    /// weight arena to extra routed expert slots; spec=1 restores it seamlessly before drafting).
+    bool set_spec_active(bool on, std::string& err);
     /// The drafters the pack holds, loaded or not: 1 the MTP block, 2 the DFly2 drafter (bits); gpu_count(): the GPUs
     /// this start runs on
     int pack_drafters() const;

@@ -101,7 +101,136 @@ void bf16_rows_avx2_1(const uint16_t* w, int k, const float* x, float* out, int 
     }
 }
 
-// Multi-token path for NT=2 or NT=4 (2 accumulators/token -> <=8 YMM regs, zero spills)
+// Fast AVX2+FMA expf(x) via range reduction x = k*ln(2) + r, |r| <= ln(2)/2, degree-5 minimax polynomial (<3e-7 rel err).
+inline __m256 exp256_ps(__m256 x) {
+    const __m256 c_lo = _mm256_set1_ps(-88.3762626647949f);
+    const __m256 c_hi = _mm256_set1_ps(88.3762626647949f);
+    x = _mm256_max_ps(c_lo, _mm256_min_ps(c_hi, x));
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm256_fnmadd_ps(fx, ln2_lo, r);
+    // Horner degree-5 polynomial for exp(r)
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    __m256i emm0 = _mm256_cvttps_epi32(fx);
+    emm0 = _mm256_add_epi32(emm0, _mm256_set1_epi32(0x7f));
+    emm0 = _mm256_slli_epi32(emm0, 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(emm0));
+}
+
+inline void silu_mul_avx2_impl(float* gp, const float* up, int n, float limit) {
+    int i = 0;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    if (limit > 0.0f) {
+        const __m256 vlim = _mm256_set1_ps(limit);
+        const __m256 vnlim = _mm256_set1_ps(-limit);
+        for (; i + 8 <= n; i += 8) {
+            __m256 gv = _mm256_min_ps(_mm256_loadu_ps(gp + i), vlim);
+            __m256 uv = _mm256_max_ps(vnlim, _mm256_min_ps(_mm256_loadu_ps(up + i), vlim));
+            __m256 eg = exp256_ps(_mm256_sub_ps(zero, gv));
+            __m256 res = _mm256_mul_ps(_mm256_div_ps(gv, _mm256_add_ps(one, eg)), uv);
+            _mm256_storeu_ps(gp + i, res);
+        }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            __m256 gv = _mm256_loadu_ps(gp + i);
+            __m256 uv = _mm256_loadu_ps(up + i);
+            __m256 eg = exp256_ps(_mm256_sub_ps(zero, gv));
+            __m256 res = _mm256_mul_ps(_mm256_div_ps(gv, _mm256_add_ps(one, eg)), uv);
+            _mm256_storeu_ps(gp + i, res);
+        }
+    }
+    for (; i < n; ++i) {
+        float gv = gp[i], uv = up[i];
+        if (limit > 0.0f) {
+            if (gv > limit) gv = limit;
+            if (uv > limit) uv = limit;
+            else if (uv < -limit) uv = -limit;
+        }
+        gp[i] = (gv / (1.0f + std::exp(-gv))) * uv;
+    }
+}
+
+// 2-row unrolled multi-token BF16 path for NT=2 or NT=3: 2 output rows x NT tokens (4 or 6 YMM accumulators, zero
+// spills), reusing every x[t] load across both rows.
+template <int NT>
+void bf16_rows_avx2_2row_nt(const uint16_t* w, int k, const float* const* x, float* const* out, int r0, int r1) {
+    const int k8 = k & ~7;
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint16_t* wr0 = w + (size_t) r * (size_t) k;
+        const uint16_t* wr1 = wr0 + (size_t) k;
+        __m256 a0[NT], a1[NT];
+        for (int t = 0; t < NT; ++t) {
+            a0[t] = _mm256_setzero_ps();
+            a1[t] = _mm256_setzero_ps();
+        }
+        int j = 0;
+        for (; j + 16 <= k8; j += 16) {
+            _mm_prefetch((const char*) (wr0 + j + 64), _MM_HINT_T0);
+            _mm_prefetch((const char*) (wr1 + j + 64), _MM_HINT_T0);
+            const __m256 w00 = load_bf16_8(wr0 + j);
+            const __m256 w10 = load_bf16_8(wr1 + j);
+            for (int t = 0; t < NT; ++t) {
+                const __m256 xt = _mm256_loadu_ps(x[t] + j);
+                a0[t] = _mm256_fmadd_ps(w00, xt, a0[t]);
+                a1[t] = _mm256_fmadd_ps(w10, xt, a1[t]);
+            }
+            const __m256 w01 = load_bf16_8(wr0 + j + 8);
+            const __m256 w11 = load_bf16_8(wr1 + j + 8);
+            for (int t = 0; t < NT; ++t) {
+                const __m256 xt = _mm256_loadu_ps(x[t] + j + 8);
+                a0[t] = _mm256_fmadd_ps(w01, xt, a0[t]);
+                a1[t] = _mm256_fmadd_ps(w11, xt, a1[t]);
+            }
+        }
+        for (; j < k8; j += 8) {
+            const __m256 w00 = load_bf16_8(wr0 + j);
+            const __m256 w10 = load_bf16_8(wr1 + j);
+            for (int t = 0; t < NT; ++t) {
+                const __m256 xt = _mm256_loadu_ps(x[t] + j);
+                a0[t] = _mm256_fmadd_ps(w00, xt, a0[t]);
+                a1[t] = _mm256_fmadd_ps(w10, xt, a1[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            float s0 = hsum256(a0[t]);
+            float s1 = hsum256(a1[t]);
+            for (int i = k8; i < k; ++i) {
+                const float xv = x[t][i];
+                s0 += bf16_to_f32_scalar(wr0[i]) * xv;
+                s1 += bf16_to_f32_scalar(wr1[i]) * xv;
+            }
+            out[t][r] = s0;
+            out[t][r + 1] = s1;
+        }
+    }
+    for (; r < r1; ++r) {
+        const uint16_t* wr = w + (size_t) r * (size_t) k;
+        __m256 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+        for (int j = 0; j < k8; j += 8) {
+            const __m256 w0 = load_bf16_8(wr + j);
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + j), acc[t]);
+        }
+        for (int t = 0; t < NT; ++t) {
+            float sum = hsum256(acc[t]);
+            for (int i = k8; i < k; ++i) sum += bf16_to_f32_scalar(wr[i]) * x[t][i];
+            out[t][r] = sum;
+        }
+    }
+}
+
+// Multi-token path for NT=4 (2 accumulators/token -> 8 YMM regs, zero spills)
 template <int NT>
 void bf16_rows_avx2_nt(const uint16_t* w, int k, const float* const* x, float* const* out, int r0, int r1) {
     const int k8 = k & ~7;
@@ -134,26 +263,28 @@ void bf16_rows_avx2_nt(const uint16_t* w, int k, const float* const* x, float* c
     }
 }
 
-// 8-token path: 1 accumulator per token (8 YMM regs + weight + x -> fits cleanly in 16 AVX2 YMM regs, zero spills)
-void bf16_rows_avx2_8(const uint16_t* w, int k, const float* const* x, float* const* out, int r0, int r1) {
+// Single-pass 5..8-token path: 1 accumulator per token (5..8 YMM regs -> fits cleanly in 16 AVX2 YMM regs, zero spills,
+// eliminates 2x DRAM traffic on NT=5,6,7 verify windows and prefill remainders!)
+template <int NT>
+void bf16_rows_avx2_1row_nt(const uint16_t* w, int k, const float* const* x, float* const* out, int r0, int r1) {
     const int k8 = k & ~7;
     for (int r = r0; r < r1; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) k;
-        __m256 acc[8];
-        for (int t = 0; t < 8; ++t) acc[t] = _mm256_setzero_ps();
+        __m256 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
         int j = 0;
         for (; j + 16 <= k8; j += 16) {
             _mm_prefetch((const char*) (wr + j + 64), _MM_HINT_T0);
             const __m256 w0 = load_bf16_8(wr + j);
-            for (int t = 0; t < 8; ++t) acc[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + j), acc[t]);
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + j), acc[t]);
             const __m256 w1 = load_bf16_8(wr + j + 8);
-            for (int t = 0; t < 8; ++t) acc[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x[t] + j + 8), acc[t]);
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x[t] + j + 8), acc[t]);
         }
         for (; j < k8; j += 8) {
             const __m256 w0 = load_bf16_8(wr + j);
-            for (int t = 0; t < 8; ++t) acc[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + j), acc[t]);
+            for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + j), acc[t]);
         }
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < NT; ++t) {
             float sum = hsum256(acc[t]);
             for (int i = k8; i < k; ++i) sum += bf16_to_f32_scalar(wr[i]) * x[t][i];
             out[t][r] = sum;
@@ -478,23 +609,27 @@ void q8_0_cpu_gate_up(const uint8_t* gate, const uint8_t* up, size_t row_bytes, 
     for (int t = 0; t < nt; ++t) uo[(size_t) t] = ubuf.data() + (size_t) t * (size_t) nr;
     q8_0_rows_dispatch(gate, row_bytes, k, act, nt, ff, r0, r1, 0);
     q8_0_rows_dispatch(up, row_bytes, k, act, nt, uo.data(), r0, r1, r0);
-    const bool clamp = limit > 0.0f;
-    for (int t = 0; t < nt; ++t) {
-        float* gp = ff[t];
-        const float* up_p = uo[(size_t) t];
-        for (int r = 0; r < nr; ++r) {
-            float gv = gp[r0 + r], uv = up_p[r];
-            if (clamp) {
-                if (gv > limit) gv = limit;
-                if (uv > limit) uv = limit;
-                else if (uv < -limit) uv = -limit;
-            }
-            gp[r0 + r] = (gv / (1.0f + std::exp(-gv))) * uv;
-        }
-    }
+    for (int t = 0; t < nt; ++t) silu_mul_avx2_impl(ff[t] + r0, uo[(size_t) t], nr, limit);
 #else
     (void) gate; (void) up; (void) row_bytes; (void) k; (void) act; (void) nt; (void) ff; (void) r0; (void) r1;
     (void) limit;
+#endif
+}
+
+void silu_mul_rows(float* gate, const float* up, int n, float limit) {
+    if (n <= 0) return;
+#if defined(__AVX2__) && defined(__FMA__)
+    silu_mul_avx2_impl(gate, up, n, limit);
+#else
+    for (int i = 0; i < n; ++i) {
+        float gv = gate[i], uv = up[i];
+        if (limit > 0.0f) {
+            if (gv > limit) gv = limit;
+            if (uv > limit) uv = limit;
+            else if (uv < -limit) uv = -limit;
+        }
+        gate[i] = (gv / (1.0f + std::exp(-gv))) * uv;
+    }
 #endif
 }
 
@@ -504,16 +639,25 @@ void bf16_cpu_rows(const uint16_t* w, int k, const float* const* x, int nt, floa
     for (int t0 = 0; t0 < nt;) {
         const int rem = nt - t0;
         if (rem >= 8) {
-            bf16_rows_avx2_8(w, k, x + t0, out + t0, r0, r1);
+            bf16_rows_avx2_1row_nt<8>(w, k, x + t0, out + t0, r0, r1);
             t0 += 8;
-        } else if (rem >= 4) {
+        } else if (rem == 7) {
+            bf16_rows_avx2_1row_nt<7>(w, k, x + t0, out + t0, r0, r1);
+            t0 += 7;
+        } else if (rem == 6) {
+            bf16_rows_avx2_1row_nt<6>(w, k, x + t0, out + t0, r0, r1);
+            t0 += 6;
+        } else if (rem == 5) {
+            bf16_rows_avx2_1row_nt<5>(w, k, x + t0, out + t0, r0, r1);
+            t0 += 5;
+        } else if (rem == 4) {
             bf16_rows_avx2_nt<4>(w, k, x + t0, out + t0, r0, r1);
             t0 += 4;
         } else if (rem == 3) {
-            bf16_rows_avx2_nt<3>(w, k, x + t0, out + t0, r0, r1);
+            bf16_rows_avx2_2row_nt<3>(w, k, x + t0, out + t0, r0, r1);
             t0 += 3;
         } else if (rem == 2) {
-            bf16_rows_avx2_nt<2>(w, k, x + t0, out + t0, r0, r1);
+            bf16_rows_avx2_2row_nt<2>(w, k, x + t0, out + t0, r0, r1);
             t0 += 2;
         } else {
             bf16_rows_avx2_1(w, k, x[t0], out[t0], r0, r1);

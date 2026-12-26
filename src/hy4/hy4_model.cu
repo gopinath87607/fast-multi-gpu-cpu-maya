@@ -583,11 +583,14 @@ struct Layer {
     bool on_lane(int e) const {
         if (tpm >= 0) return !lane_e.empty() && lane_e[(size_t) e] != 0;
         if (slot_of[(size_t) e] >= 0) return false;
-        if (borrow_active && (size_t) e < borrow_slot_of.size() && borrow_slot_of[(size_t) e] >= 0) return false;
+        if (borrow_active) {
+            if ((size_t) e < kv_sh_slot_of.size() && kv_sh_slot_of[(size_t) e] >= 0) return false;
+            if ((size_t) e < borrow_slot_of.size() && borrow_slot_of[(size_t) e] >= 0) return false;
+        }
         return true;
     }
     int n_lane() const {
-        if (tpm < 0) return (int) slot_of.size() - n_res - (borrow_active ? borrow_n : 0);
+        if (tpm < 0) return (int) slot_of.size() - n_res - (borrow_active ? borrow_n + kv_sh_n : 0);
         int n = 0;
         for (char c : lane_e) n += c != 0;
         return n;
@@ -625,12 +628,21 @@ struct Layer {
     // grow_k - 1 of the layer's, the others numbered after them)
     uint8_t* grow_buf = nullptr;
     int grow_k = 0;
-    // HY4_ARENA_BORROW: extra hot routed experts borrowed from the idle tail of gp.arena during decode (T <= W).
-    // Returned instantaneously (zero-copy) before any T > W prompt chunk, vision encode, grow_set, or hot_rebalance.
+    // HY4_ARENA_BORROW + Unified KV/Pooled/DFly Lending:
+    // - kv_sh_* : context-gated persistent slots living inside unused 1M KV tails (including Dense Layer 0) and
+    //             1M indexer pooled-key tails on this GPU; persist across prefill/vision and evict zero-copy on grow_fit.
+    // - borrow_*: decode-only dynamic slots living inside idle prompt-arena tails [decode_b, arena_b) (+ DFly2.1
+    //             weight arena when spec=0); released zero-copy before prefill/vision/spec=1 restore.
     bool borrow_active = false;
     uint8_t* borrow_base = nullptr;
     int borrow_cap = 0, borrow_n = 0;
     std::vector<int> borrow_slot_of;
+    std::vector<uint8_t*> borrow_slot_ptrs;
+    int kv_sh_n = 0;
+    std::vector<int> kv_sh_slot_of;
+    std::vector<uint8_t*> kv_sh_ptrs;
+    std::vector<int> kv_sh_owner;
+    std::vector<int> kv_sh_gidx;
     std::vector<unsigned long long> borrow_eptr_h;
     unsigned long long* borrow_eptr = nullptr;
 };
@@ -656,7 +668,10 @@ struct Gpu {
     uint8_t* arena = nullptr;
     size_t arena_b = 0;
     size_t decode_b = 0;
+    size_t dec_ws_floats = 0;
     size_t borrow_bytes = 0;
+    uint8_t* sub_arena = nullptr;
+    size_t sub_at = 0, sub_cap = 0;
     uint8_t* ab_stage = nullptr;
     size_t ab_stage_b = 0;
     cudaStream_t s_ab = nullptr;
@@ -808,6 +823,14 @@ struct Gpu {
 
     template <typename T>
     bool alloc(T*& p, size_t n, std::string& err) {
+        if (sub_arena != nullptr) {
+            const size_t sb = (std::max<size_t>(n * sizeof(T), 256) + 255) & ~(size_t) 255;
+            if (sub_at + sb <= sub_cap) {
+                p = (T*) (void*) (sub_arena + sub_at);
+                sub_at += sb;
+                return true;
+            }
+        }
         void* v = nullptr;
         const size_t b = std::max<size_t>(n * sizeof(T), 256);
         const cudaError_t e = cudaMalloc(&v, b);
@@ -938,10 +961,15 @@ struct Model::Impl {
         int n_layers = 0;
         float *x = nullptr, *gu = nullptr, *hd = nullptr, *ws = nullptr;
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
+        uint8_t* w_arena = nullptr;      // contiguous DFly2.1 weight slab (lendable to experts when spec=0)
+        size_t w_arena_b = 0;
+        std::vector<uint8_t> w_host;     // lazily populated D2H snapshot on first spec=0 lend (0 B when spec=1)
         size_t vram = 0;
     };
     struct Dfly {
         bool on = false;
+        bool lent = false;               // true while w_arena is lent to routed expert slots (spec=0)
+        bool spec_wanted = true;
         bool fuse012 = false;         // mtp_fusion = fuse012 (gates on slots 0, 1, 2)
         bool sample_anchor = false;   // sample_from_anchor = true (first_pred = 0, block T = n)
         bool logit_corr = false;      // DFly2.1 low-rank logit_correction replaces hidden_correction
@@ -962,6 +990,7 @@ struct Model::Impl {
               *lc_low = nullptr, *lc_dlog = nullptr, *conf_w = nullptr, *conf_b = nullptr, *top = nullptr;
         std::vector<float> slot_scale_h;
         float* h_emb = nullptr;                 // pinned [W][E]
+        float* h_top = nullptr;                 // pinned [2] for top1 + conf D2H without pageable staging sync
         int64_t snap_p0 = -1;
         int snap_T = 0;
         const int *cur_keys = nullptr, *cur_nk = nullptr;   // (the layer in flight: attn_core's external keys)
@@ -1438,7 +1467,7 @@ struct Model::Impl {
             if (l.slot_of.empty()) return l.experts != nullptr ? g.n_expert : 0;
             long long n = 0;
             for (int x : l.slot_of) n += x >= 0;
-            if (l.borrow_active) n += l.borrow_n;
+            if (l.borrow_active) n += l.borrow_n + l.kv_sh_n;
             return n;
         };
         int cur = -1;
@@ -1620,6 +1649,7 @@ struct Model::Impl {
         if (h_pos) cudaFreeHost(h_pos);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
+        if (df.h_top) cudaFreeHost(df.h_top);
         if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
         if (h_who) cudaFreeHost(h_who);
         if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
@@ -4512,12 +4542,17 @@ struct Model::Impl {
             }
         } else {
             l.ring = 0;
+            const size_t pool_tot = (size_t) (o.max_ctx / g.ix_kpool + 1) * (size_t) g.ix_dim * pool_b();
             if (l.grow_buf != nullptr) l.kv = (uint16_t*) l.grow_buf;   // (HY4_KV_GROW: load_layer's allocation)
             if ((l.grow_buf == nullptr && !gp.alloc(l.kv, (size_t) o.max_ctx * kv_rb() / 2, err)) ||
-                !gp.alloc(l.pooled, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() / 4, err) ||
+                !gp.alloc(l.pooled, pool_tot / 4, err) ||
                 !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
                 return false;
-            CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
+            CK(cudaMemset(l.pooled, 0, pool_tot));
+            if (l.il >= 0 && l.il < g.n_layer) {
+                if ((int) pooled_zero_end.size() < g.n_layer) pooled_zero_end.assign((size_t) g.n_layer, 0);
+                pooled_zero_end[(size_t) l.il] = pool_tot;
+            }
         }
         return true;
     }
@@ -4847,13 +4882,51 @@ struct Model::Impl {
                 dat += b;
             };
             const size_t TW = (size_t) W;
+            int gi_self = -1;
+            for (size_t i = 0; i < G.size(); ++i)
+                if (&G[i] == &gp) {
+                    gi_self = (int) i;
+                    break;
+                }
+            bool has_dense_ff = false;
+            size_t dec_ws = 0;
+            if (gi_self >= 0 && tp <= 1 && !L.empty()) {
+                const size_t kl2 = (size_t) g.kv_lora + 2;
+                for (const Layer& l : L) {
+                    if (l.gpu != gi_self) continue;
+                    if (l.dense) has_dense_ff = true;
+                    const int lh = l.H > 0 ? l.H : (l.il >= 0 && l.il < (int) g.heads.size() ? g.heads[(size_t) l.il] : (int) H);
+                    const size_t lkeys = l.ix ? (maxk + TW) : ((size_t) g.n_swa + TW);
+                    const size_t nch = (lkeys + 31) / 32;
+                    dec_ws = std::max(dec_ws, TW * (size_t) lh * nch * kl2);
+                }
+                if (o.dfly2 && pk.num("dfly_layers") > 0) {
+                    const int dfH = std::max(1, (int) pk.num("dfly_heads"));
+                    const auto tgts = pk.ints("dfly_targets");
+                    for (int til : tgts) {
+                        if (til >= 0 && til < (int) L.size() && L[(size_t) til].gpu == gi_self) {
+                            const size_t nch = (maxk + TW + 31) / 32;
+                            dec_ws = std::max(dec_ws, TW * (size_t) dfH * nch * kl2);
+                        }
+                    }
+                }
+                if (o.mtp && gi_self == head_gpu) {
+                    has_dense_ff = true;
+                    dec_ws = std::max(dec_ws, k::attn_ws_floats(W, (int) H, g.kv_lora, (int) maxk + W));
+                }
+            } else {
+                has_dense_ff = true;
+            }
+            if (dec_ws == 0) dec_ws = k::attn_ws_floats(W, (int) H, g.kv_lora, (int) maxk + W);
+            gp.dec_ws_floats = dec_ws;
+            const size_t dec_ff = has_dense_ff ? std::max(ff, ffe) : ffe;
             dtake(d.x, TW * hc * E); dtake(d.cur, TW * E); dtake(d.post, TW * hc);
             dtake(d.xa, TW * E); dtake(d.qa, TW * g.q_lora); dtake(d.qr, TW * g.q_lora);
             dtake(d.q, TW * H * g.k_mla); dtake(d.qcat, TW * H * g.kv_row());
             dtake(d.kvr, TW * g.kv_row()); dtake(d.o, TW * H * g.kv_lora);
             dtake(d.ob, TW * H * g.v_mla); dtake(d.g, TW * H * g.v_mla);
             dtake(d.y, TW * E); dtake(d.xf, TW * E);
-            dtake(d.gu, TW * std::max(ff, ffe) * 2); dtake(d.hd, TW * std::max(ff, ffe));
+            dtake(d.gu, TW * dec_ff * 2); dtake(d.hd, TW * dec_ff);
             dtake(d.rl, TW * g.n_expert); dtake(d.rw, TW * 16); dtake(d.ids, TW * 16);
             dtake(d.lat, TW * lat); dtake(d.latout, TW * (lat + (gp.sFF ? E : 0))); dtake(d.cpo, TW * lat);
             dtake(d.xq, TW * qk); dtake(d.xd, TW * qk / 32);
@@ -4863,10 +4936,10 @@ struct Model::Impl {
             dtake(d.part, 16 * TW * lat);
             dtake(d.grp_ptr, 16 * TW + 1); dtake(d.plan, 16);
             dtake(d.grp_start, 16 * TW + 2); dtake(d.grp_ent, 16 * TW); dtake(d.n_groups, 1);
-            dtake(d.ws, k::attn_ws_floats(W, (int) H, g.kv_lora, (int) maxk + W));
-            dtake(d.pos, 3 * T);
-            d.lo = d.pos + T;
-            d.nk = d.pos + 2 * T;
+            dtake(d.ws, dec_ws);
+            dtake(d.pos, 3 * TW);
+            d.lo = d.pos + TW;
+            d.nk = d.pos + 2 * TW;
             dtake(d.keys, TW * maxk); dtake(d.knk, TW);
             dtake(d.iq, TW * g.ix_heads * g.ix_dim); dtake(d.ik, TW * g.ix_dim);
             dtake(d.ivt, TW * 2 * g.ix_dim); dtake(d.wt, TW * g.ix_heads);
@@ -6194,7 +6267,8 @@ struct Model::Impl {
     bool mm_heads(Gpu& gp, const Mat& M, const float* x, size_t ldt, size_t ldh, int T, int H, float* y, size_t ldyt,
                   size_t ldyh, bool pre = false) {
         if (M.type == kBF16) {
-            if ((T > W || (T >= 3 && gp.xh16 != nullptr && bf16_blas_on())) && bf16_native && gp.blas) {
+            const int blas_min_t = M.k <= 256 ? 2 : 3;
+            if ((T > W || (T >= blas_min_t && gp.xh16 != nullptr && bf16_blas_on())) && bf16_native && gp.blas) {
                 const size_t ldA = M.ld / 2;
                 const size_t per = (size_t) M.n * ldA;
                 k::to_bf16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
@@ -6501,11 +6575,14 @@ struct Model::Impl {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
         if (inject) k::set_mix_out(gp.rl);
-        // (xa's int8 rows from the mix's own launch: the stream's GEMVs', and the side stream's where the layer forks)
+        // (xa's int8 rows from the mix's own launch: only when a consumer matrix of xa is quantized, skipped on BF16/F32!)
         const bool f8 = q8f(T), af8 = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
+        auto need_q8 = [](const Mat& m) { return m.w != nullptr && m.type != kBF16 && m.type != kF32 && m.type != kF16; };
+        const bool xa_q = f8 && (need_q8(l.q_a) || need_q8(l.kv_a) || need_q8(l.gate) || (l.ix && need_q8(l.ix_k)));
+        const bool xa_q4 = xa_q && af8 && (need_q8(l.kv_a) || need_q8(l.gate));
         const bool xa_pre = k::hc_pre(gp.x, T, g.hc, E, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gp.xa,
                                       gp.post, s, l.attn_norm, g.eps, hc_el(),
-                                      q8o(f8, gp.xq, gp.xd, af8 ? gp.xq4 : nullptr, af8 ? gp.xd4 : nullptr));
+                                      q8o(xa_q, gp.xq, gp.xd, xa_q4 ? gp.xq4 : nullptr, xa_q4 ? gp.xd4 : nullptr));
         if (inject) {
             k::set_mix_out(nullptr);
             ref_cmp("hc_mixes", l.il, gp, gp.rl, (size_t) T * 2 * g.hc, T);
@@ -6583,11 +6660,14 @@ struct Model::Impl {
                       : mm_multi(gp, {{&l.q_a, gp.qa, (size_t) g.q_lora}, {&l.kv_a, gp.kvr, (size_t) KR},
                                       {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T, xa_pre);
         }
-        // (the token path, q8f: the norm writes qr's int8 rows for q_b - and for the forked indexer's ix_q_b beside it)
+        // (the token path, q8f: write qr's int8 rows only when q_b or ix_q_b is quantized, skipped on BF16/F32!)
         const bool f8 = q8f(T);
+        auto mat_q8 = [](const Mat& m) { return m.w != nullptr && m.type != kBF16 && m.type != kF32 && m.type != kF16; };
         const bool fork8 = l.ix && T <= W && gp.ixf && gp.s4 != nullptr && !dump && !inject;
+        const bool qr_q = f8 && (mat_q8(l.q_b) || (l.ix && mat_q8(l.ix_q_b)));
+        const bool qr_q4 = qr_q && fork8 && mat_q8(l.ix_q_b);
         const bool qr_pre = k::rmsnorm(gp.qa, g.q_lora, T, g.q_lora, l.q_a_norm, g.eps, gp.qr, g.q_lora, s,
-                                       q8o(f8, gp.xq, gp.xd, fork8 ? gp.xq4 : nullptr, fork8 ? gp.xd4 : nullptr));
+                                       q8o(qr_q, gp.xq, gp.xd, qr_q4 ? gp.xq4 : nullptr, qr_q4 ? gp.xd4 : nullptr));
         dbg("q_resid", l.il, gp, gp.qr, T, g.q_lora);
         if (inject) ref_cmp("q_resid", l.il, gp, gp.qr, (size_t) T * g.q_lora, T);
         // (a token window's indexer on its own stream from here - HY4_IX_FORK=0: in line.  Both chains are short kernels,
@@ -6636,7 +6716,8 @@ struct Model::Impl {
             // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
             ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
             k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
-            const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si, q8o(f8, gi.xq, gi.xd));
+            const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si,
+                                           q8o(f8 && (mat_q8(l.ix_val) || mat_q8(l.ix_gate)), gi.xq, gi.xd));
             dbg("indexer_k", l.il, gp, gp.ik, T, D);
             ok = ok && mm_multi(gi, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}}, gp.ik,
                                 D, T, ik_pre);
@@ -6933,7 +7014,8 @@ struct Model::Impl {
         dbg("attn_kqv", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
         if (inject) ref_cmp("attn_kqv", l.il, gp, gp.ob, (size_t) T * H * g.v_mla, T);
         const bool wo_pre = k::sigmoid_mul(gp.ob, gp.g, (size_t) T * H * g.v_mla, s,
-                                           q8o(f8 && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla, gp.xq, gp.xd));
+                                           q8o(f8 && mat_q8(l.wo) && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla,
+                                               gp.xq, gp.xd));
         dbg("attn_gated", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
         ok = ok && mm(gp, l.wo, gp.ob, (size_t) H * g.v_mla, T, gp.y, E, 1.0f, wo_pre);
         part(gp, "attn: gate and output", T);
@@ -8428,52 +8510,522 @@ struct Model::Impl {
         }
     }
 
-    // HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an
-    // indexed layer's latent cache is allocated for the whole context (--max-context), but a conversation uses its first
-    // `end` positions.  The rest lends its room to more of the layer's routed experts: the cache and the VRAM experts
-    // are one allocation, the cache first, and grow_k slots just below the experts' own live in the cache's tail - the
-    // experts' base moved down by grow_k blobs, the slots renumbered (the experts already in VRAM keep their bytes and
-    // addresses).  Between answers (idle) the room past end + kGrowRoom positions takes the layer's most routed experts
-    // of the CPU lane (HY4_HOT's scores); a window that would write a row inside the lent room first gives slots back
-    // (their experts to the CPU lane again - no copies, the slot tables only), so the cache holds every position as
-    // before.  The experts in VRAM change between answers only, as HY4_HOT's: an answer runs on one placement.
+    // HY4_KV_GROW + Unified Cross-Layer KV/Pooled/Arena/DFly Lending:
+    // - Own-layer HY4_KV_GROW: balanced hot slots in each indexed MoE layer's l.grow_buf just below l.experts
+    //   (also active during T > W prefill!).
+    // - Cross-layer KV_SHARED: ALL remaining unused 1M KV tails (including Dense Layer 0's ~693 MB on GPU 0!)
+    //   AND ALL 12 indexed layers' unused 1M l.pooled indexer key tails (~792 MB across all 4 GPUs!) packed
+    //   from highest survival position downward across all MoE layers on each GPU. Persists across prefill &
+    //   vision (zero reload!), evicts zero-copy on grow_fit, and zeroes newly reclaimed l.pooled bytes.
     static constexpr int64_t kGrowRoom = 16384, kGrowStep = 8192;
     int64_t grow_cap = std::numeric_limits<int64_t>::max();   // (positions every growing layer's cache holds: none lent yet)
     int64_t grow_lent = 0, grow_back = 0, grow_moves = 0;
     int grow_said = 0;
+    struct KvSharedSlot {
+        int gpu = -1;
+        int src_il = -1;
+        bool is_pooled = false;
+        size_t off_lo = 0;
+        size_t off_hi = 0;
+        uint8_t* ptr = nullptr;
+        int dst_il = -1;
+        int expert = -1;
+        int layer_slot = -1;
+    };
+    std::vector<KvSharedSlot> kv_sh_slots;
+    std::vector<size_t> pooled_zero_end;
+    int kv_sh_total_slots = 0;
+    size_t kv_sh_total_bytes = 0;
+    int kv_sh_kv_extents = 0, kv_sh_pool_extents = 0;
+    int64_t kv_sh_target_cap = std::numeric_limits<int64_t>::max();
     bool grow_wanted() const {
         const char* e = std::getenv("HY4_KV_GROW");
         return e && *e && std::atoi(e) != 0 && tp <= 1 && kv_res() == 0 && !o.trial;
     }
+    bool grow_share_wanted() const {
+        const char* e = std::getenv("HY4_KV_GROW_SHARE");
+        const bool enabled = !(e && *e && std::atoi(e) == 0);
+        return enabled && grow_wanted() && arena_borrow_wanted();
+    }
     bool grow_any() const {
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
             if (l.grow_buf != nullptr) return true;
+            if (grow_wanted() && l.ix && l.ring == 0 && kv_res() == 0 && (l.kv != nullptr || l.pooled != nullptr))
+                return true;
+        }
         return false;
+    }
+    static size_t align256(size_t b) { return (b + 255u) & ~(size_t) 255u; }
+    size_t pool_row_bytes() const { return (size_t) g.ix_dim * pool_b(); }
+    size_t pool_total_bytes() const { return ((size_t) o.max_ctx / (size_t) g.ix_kpool + 1) * pool_row_bytes(); }
+    size_t pool_guard_bytes(int64_t cap) const {
+        const size_t npool = (size_t) o.max_ctx / (size_t) g.ix_kpool + 1;
+        const size_t ag = std::min<size_t>(npool, (size_t) std::max<int64_t>(0, cap) / (size_t) g.ix_kpool + 2);
+        return std::min(pool_total_bytes(), align256(ag * pool_row_bytes()));
+    }
+    int64_t kv_grow_held_cap() const {
+        int64_t held = o.max_ctx;
+        const size_t kvb = (size_t) o.max_ctx * kv_rb();
+        const size_t prb = pool_row_bytes();
+        for (const Layer& l : L) {
+            if (l.grow_buf != nullptr && l.grow_k > 0)
+                held = std::min<int64_t>(held, (int64_t) ((kvb - (size_t) l.grow_k * l.blob) / kv_rb()));
+        }
+        for (const KvSharedSlot& s : kv_sh_slots) {
+            if (s.expert < 0) continue;
+            if (!s.is_pooled) {
+                held = std::min<int64_t>(held, (int64_t) (s.off_lo / kv_rb()));
+            } else if (prb > 0) {
+                const int64_t safe_g = (int64_t) (s.off_lo / prb);
+                const int64_t safe_pos = safe_g >= 2 ? (safe_g - 2) * (int64_t) g.ix_kpool : 0;
+                held = std::min<int64_t>(held, safe_pos);
+            }
+        }
+        return held;
+    }
+    void kv_shared_clear() {
+        for (Layer& l : L) {
+            l.kv_sh_n = 0;
+            if (!l.kv_sh_slot_of.empty()) std::fill(l.kv_sh_slot_of.begin(), l.kv_sh_slot_of.end(), -1);
+            l.kv_sh_ptrs.clear();
+            l.kv_sh_owner.clear();
+            l.kv_sh_gidx.clear();
+        }
+        kv_sh_slots.clear();
+        kv_sh_total_slots = 0;
+        kv_sh_total_bytes = 0;
+        kv_sh_kv_extents = 0;
+        kv_sh_pool_extents = 0;
+        kv_sh_target_cap = std::numeric_limits<int64_t>::max();
+    }
+    struct BorrowCopyItem {
+        int gi, il, e;
+        uint8_t* dst;
+    };
+    bool copy_borrow_items(const std::vector<std::vector<BorrowCopyItem>>& gitems, std::string& err) {
+        size_t max_items = 0;
+        for (size_t gi = 0; gi < G.size(); ++gi) max_items = std::max(max_items, gitems[gi].size());
+        if (max_items == 0) return true;
+        constexpr int kAbBatch = 4;
+        std::vector<std::array<cudaEvent_t, 2>> evs(G.size(), {nullptr, nullptr});
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (gitems[gi].empty()) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            CK(cudaEventCreateWithFlags(&evs[gi][0], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&evs[gi][1], cudaEventDisableTiming));
+        }
+        auto free_evs = [&]() {
+            for (size_t gi = 0; gi < G.size(); ++gi)
+                for (int h = 0; h < 2; ++h)
+                    if (evs[gi][h]) {
+                        cudaSetDevice(G[gi].dev);
+                        cudaEventDestroy(evs[gi][h]);
+                    }
+        };
+        struct Task {
+            int gi, il, e;
+            uint8_t* stage_ptr;
+            int role;
+        };
+        std::vector<Task> tasks;
+        tasks.reserve(G.size() * kAbBatch * 3);
+        int rnd = 0;
+        for (size_t off = 0; off < max_items; off += kAbBatch, ++rnd) {
+            const int h = rnd & 1;
+            tasks.clear();
+            for (size_t gi = 0; gi < G.size(); ++gi) {
+                if (off >= gitems[gi].size() || !G[gi].ab_stage) continue;
+                const size_t half_b = G[gi].ab_stage_b / 2;
+                if (rnd >= 2 && evs[gi][h]) {
+                    if (cudaSetDevice(G[gi].dev) != cudaSuccess || cudaEventSynchronize(evs[gi][h]) != cudaSuccess) {
+                        free_evs();
+                        err = "borrow event sync failed";
+                        return false;
+                    }
+                }
+                const int nc = (int) std::min<size_t>(kAbBatch, gitems[gi].size() - off);
+                size_t pos_b = 0;
+                for (int i = 0; i < nc; ++i) {
+                    const BorrowCopyItem& ci_it = gitems[gi][off + (size_t) i];
+                    const Layer& l = L[(size_t) ci_it.il];
+                    uint8_t* dst = G[gi].ab_stage + (size_t) h * half_b + pos_b;
+                    pos_b += l.blob;
+                    if (l.ram_dma) continue;
+                    for (int role = 0; role < 3; ++role)
+                        tasks.push_back({(int) gi, ci_it.il, ci_it.e, dst, role});
+                }
+            }
+            if (!tasks.empty()) {
+                auto run_task = [&](int ti) {
+                    const Task& tk = tasks[(size_t) ti];
+                    const Layer& l = L[(size_t) tk.il];
+                    const size_t e = (size_t) tk.e;
+                    if (tk.role == 0) std::memcpy(tk.stage_ptr + l.tr[0], l.cex.G(e), l.cex.g_stride);
+                    else if (tk.role == 1) std::memcpy(tk.stage_ptr + l.tr[1], l.cex.U(e), l.cex.u_stride);
+                    else std::memcpy(tk.stage_ptr + l.tr[2], l.cex.D(e), l.cex.d_stride);
+                };
+                if (lane && tasks.size() >= 4) lane->parallel_for((int) tasks.size(), run_task);
+                else
+                    for (int ti = 0; ti < (int) tasks.size(); ++ti) run_task(ti);
+            }
+            for (size_t gi = 0; gi < G.size(); ++gi) {
+                if (off >= gitems[gi].size() || !G[gi].ab_stage) continue;
+                Gpu& gp = G[gi];
+                const size_t half_b = gp.ab_stage_b / 2;
+                if (cudaSetDevice(gp.dev) != cudaSuccess) {
+                    free_evs();
+                    err = "cudaSetDevice failed";
+                    return false;
+                }
+                const int nc = (int) std::min<size_t>(kAbBatch, gitems[gi].size() - off);
+                size_t pos_b = 0;
+                for (int i = 0; i < nc; ++i) {
+                    const BorrowCopyItem& ci_it = gitems[gi][off + (size_t) i];
+                    const Layer& l = L[(size_t) ci_it.il];
+                    const void* src = l.ram_dma ? (const void*) l.cex.blobp[(size_t) ci_it.e]
+                                                : (const void*) (gp.ab_stage + (size_t) h * half_b + pos_b);
+                    pos_b += l.blob;
+                    if (cudaMemcpyAsync(ci_it.dst, src, l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s) !=
+                        cudaSuccess) {
+                        free_evs();
+                        err = "borrow H2D failed";
+                        return false;
+                    }
+                }
+                if (evs[gi][h]) cudaEventRecord(evs[gi][h], gp.s);
+            }
+        }
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (gitems[gi].empty()) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
+        }
+        free_evs();
+        return true;
+    }
+    void rebuild_layer_eptr_h(Layer& l) {
+        const int ne = g.n_expert;
+        if (l.borrow_eptr_h.size() < (size_t) ne) l.borrow_eptr_h.assign((size_t) ne, 0ull);
+        for (int e = 0; e < ne; ++e) {
+            if (l.slot_of[(size_t) e] >= 0) {
+                l.borrow_eptr_h[(size_t) e] = (unsigned long long) (l.experts + (size_t) l.slot_of[(size_t) e] * l.blob);
+            } else if ((size_t) e < l.kv_sh_slot_of.size() && l.kv_sh_slot_of[(size_t) e] >= 0) {
+                l.borrow_eptr_h[(size_t) e] = (unsigned long long) l.kv_sh_ptrs[(size_t) l.kv_sh_slot_of[(size_t) e]];
+            } else if ((size_t) e < l.borrow_slot_of.size() && l.borrow_slot_of[(size_t) e] >= 0) {
+                const int s = l.borrow_slot_of[(size_t) e];
+                l.borrow_eptr_h[(size_t) e] =
+                    (unsigned long long) (s < (int) l.borrow_slot_ptrs.size() ? l.borrow_slot_ptrs[(size_t) s]
+                                                                              : l.borrow_base + (size_t) s * l.blob);
+            } else {
+                l.borrow_eptr_h[(size_t) e] = 0ull;
+            }
+        }
+    }
+    // Zero any newly reclaimed slice [pooled_zero_end[il], target_z) of every indexed layer's l.pooled.
+    bool ensure_pooled_zeroed(int64_t cap, std::string& err) {
+        const size_t target_z = pool_guard_bytes(cap);
+        for (Layer& l : L) {
+            if (!l.ix || l.ring != 0 || kv_res() > 0 || l.pooled == nullptr || l.il < 0 || l.il >= g.n_layer) continue;
+            if ((int) pooled_zero_end.size() < g.n_layer) pooled_zero_end.assign((size_t) g.n_layer, pool_total_bytes());
+            if (pooled_zero_end[(size_t) l.il] < target_z) {
+                Gpu& gp = G[(size_t) l.gpu];
+                CK(cudaSetDevice(gp.dev));
+                CK(cudaMemsetAsync((uint8_t*) l.pooled + pooled_zero_end[(size_t) l.il], 0,
+                                   target_z - pooled_zero_end[(size_t) l.il], gp.s));
+                pooled_zero_end[(size_t) l.il] = target_z;
+            }
+        }
+        return true;
+    }
+    // Pack ALL remaining unused 1M KV tails (including Dense Layer 0) and ALL 12 indexed layers' 1M l.pooled
+    // tails into cross-layer persistent KV_SHARED slots from highest survival position downward.
+    bool kv_shared_acquire(int64_t cap, std::string& err) {
+        kv_shared_clear();
+        if (!ab_on || !grow_share_wanted() || fx.mode != 0) return true;
+        cap = std::min<int64_t>(std::max<int64_t>(cap, 0), o.max_ctx);
+        if (cap >= o.max_ctx) return true;
+        const int ne = g.n_expert;
+        const size_t kvb = (size_t) o.max_ctx * kv_rb();
+        const size_t kv_guard = align256((size_t) cap * kv_rb());
+        const size_t prb = pool_row_bytes();
+        const size_t pool_tot = pool_total_bytes();
+        const size_t pool_guard = pool_guard_bytes(cap);
+        const bool have_hot = hot.score.size() >= (size_t) g.n_layer * ne;
+        struct Ext {
+            int src_il;
+            bool is_pooled;
+            uint8_t* base;
+            size_t lo, cur_hi;
+        };
+        struct Pick {
+            int il, e;
+            float val;
+        };
+        std::vector<std::vector<BorrowCopyItem>> gitems(G.size());
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (!G[gi].ab_stage) continue;
+            std::vector<Ext> exts;
+            for (const Layer& l : L) {
+                if (l.gpu != (int) gi || !l.ix || l.ring != 0 || kv_res() > 0) continue;
+                if (l.kv != nullptr) {
+                    const size_t hi = l.grow_buf != nullptr ? (size_t) (l.experts - l.grow_buf) : kvb;
+                    if (hi > kv_guard) {
+                        exts.push_back({l.il, false, (uint8_t*) l.kv, kv_guard, hi});
+                        ++kv_sh_kv_extents;
+                    }
+                }
+                if (l.pooled != nullptr && pool_tot > pool_guard) {
+                    exts.push_back({l.il, true, (uint8_t*) l.pooled, pool_guard, pool_tot});
+                    ++kv_sh_pool_extents;
+                }
+            }
+            if (exts.empty()) continue;
+            std::vector<int> moes;
+            for (int il = 0; il < g.n_layer; ++il)
+                if (L[(size_t) il].gpu == (int) gi && L[(size_t) il].partial() && L[(size_t) il].borrow_eptr)
+                    moes.push_back(il);
+            if (moes.empty()) continue;
+            std::vector<Pick> cands;
+            for (int il : moes) {
+                const Layer& l = L[(size_t) il];
+                const float* sc = have_hot ? hot.score.data() + (size_t) il * ne : nullptr;
+                double gsum = 0.0;
+                if (sc) for (int e = 0; e < ne; ++e) gsum += sc[e];
+                const double ginv = gsum > 0.0 ? 1.0 / gsum : 0.0;
+                // CPU DDR4 time saved per hit scales with l.blob, so CPU_ms_saved / VRAM_bytes cancels l.blob!
+                const double roi = l.mixed_exp() ? 1.03 : 1.0;
+                for (int e = 0; e < ne; ++e) {
+                    if (l.slot_of[(size_t) e] >= 0) continue;
+                    const double pg = sc && ginv > 0.0 ? (double) sc[e] * ginv : 1.0 / (double) ne;
+                    cands.push_back({il, e, (float) (pg * roi)});
+                }
+            }
+            std::stable_sort(cands.begin(), cands.end(), [](const Pick& a, const Pick& b) { return a.val > b.val; });
+            auto survive_pos = [&](const Ext& ex, size_t off_lo) -> int64_t {
+                if (!ex.is_pooled) return (int64_t) (off_lo / kv_rb());
+                const int64_t sg = prb > 0 ? (int64_t) (off_lo / prb) : 0;
+                return sg >= 2 ? (sg - 2) * (int64_t) g.ix_kpool : 0;
+            };
+            for (const Pick& pk_i : cands) {
+                Layer& l = L[(size_t) pk_i.il];
+                const size_t b = l.blob;
+                int best_ei = -1;
+                int64_t best_pos = -1;
+                for (int ei = 0; ei < (int) exts.size(); ++ei) {
+                    const Ext& ex = exts[(size_t) ei];
+                    if (ex.cur_hi < ex.lo + b) continue;
+                    const size_t olo = (ex.cur_hi - b) & ~(size_t) 255u;
+                    if (olo < ex.lo) continue;
+                    const int64_t sp = survive_pos(ex, olo);
+                    if (sp > best_pos) {
+                        best_pos = sp;
+                        best_ei = ei;
+                    }
+                }
+                if (best_ei < 0) continue;
+                Ext& ex = exts[(size_t) best_ei];
+                const size_t olo = (ex.cur_hi - b) & ~(size_t) 255u;
+                ex.cur_hi = olo;
+                uint8_t* ptr = ex.base + olo;
+                if (ex.is_pooled && ex.src_il >= 0 && (size_t) ex.src_il < pooled_zero_end.size())
+                    pooled_zero_end[(size_t) ex.src_il] = std::min(pooled_zero_end[(size_t) ex.src_il], olo);
+                if (l.kv_sh_slot_of.empty()) l.kv_sh_slot_of.assign((size_t) ne, -1);
+                const int lslot = (int) l.kv_sh_ptrs.size();
+                const int gidx = (int) kv_sh_slots.size();
+                l.kv_sh_ptrs.push_back(ptr);
+                l.kv_sh_owner.push_back(pk_i.e);
+                l.kv_sh_gidx.push_back(gidx);
+                l.kv_sh_slot_of[(size_t) pk_i.e] = lslot;
+                ++l.kv_sh_n;
+                kv_sh_slots.push_back({(int) gi, ex.src_il, ex.is_pooled, olo, olo + b, ptr, pk_i.il, pk_i.e, lslot});
+                ++kv_sh_total_slots;
+                kv_sh_total_bytes += b;
+                gitems[gi].push_back({(int) gi, pk_i.il, pk_i.e, ptr});
+            }
+        }
+        if (!copy_borrow_items(gitems, err)) {
+            kv_shared_clear();
+            return false;
+        }
+        kv_sh_target_cap = cap;
+        return true;
+    }
+    // Fast zero-copy reclaim when context grows past grow_cap: evicts ONLY overlapping KV_SHARED slots, zeroes
+    // newly reclaimed l.pooled slices, shrinks l.grow_k only if needed, and keeps the 8+ GB ARENA borrow intact!
+    bool grow_shrink_to(int64_t cap, std::string& err) {
+        cap = std::min<int64_t>(std::max<int64_t>(cap, 0), o.max_ctx);
+        if (fx.mode != 0) return true;
+        for (Gpu& gp : G) {
+            if (gp.ab_busy && gp.s_ab) {
+                CK(cudaSetDevice(gp.dev));
+                CK(cudaStreamSynchronize(gp.s_ab));
+                gp.ab_busy = false;
+                gp.ab_pend_il = -1;
+            }
+        }
+        const size_t kvb = (size_t) o.max_ctx * kv_rb();
+        const size_t new_kv_guard = align256((size_t) cap * kv_rb());
+        const size_t new_pool_guard = pool_guard_bytes(cap);
+        std::vector<char> dirty((size_t) g.n_layer, 0);
+        int evicted_sh = 0;
+        for (KvSharedSlot& s : kv_sh_slots) {
+            if (s.expert < 0) continue;
+            const size_t guard = s.is_pooled ? new_pool_guard : new_kv_guard;
+            if (cap >= o.max_ctx || s.off_lo < guard) {
+                Layer& dl = L[(size_t) s.dst_il];
+                dl.kv_sh_slot_of[(size_t) s.expert] = -1;
+                dl.kv_sh_ptrs[(size_t) s.layer_slot] = nullptr;
+                dl.kv_sh_owner[(size_t) s.layer_slot] = -1;
+                --dl.kv_sh_n;
+                --kv_sh_total_slots;
+                kv_sh_total_bytes -= dl.blob;
+                s.expert = -1;
+                dirty[(size_t) s.dst_il] = 1;
+                ++evicted_sh;
+            }
+        }
+        if (!ensure_pooled_zeroed(cap, err)) return false;
+        for (Layer& l : L) {
+            if (l.grow_buf == nullptr || l.grow_k <= 0) continue;
+            const size_t cur_free_end = (size_t) (l.experts - l.grow_buf);
+            if (cap < o.max_ctx && new_kv_guard <= cur_free_end) continue;
+            const int want = cap >= o.max_ctx ? 0 : (int) std::min<size_t>((kvb - new_kv_guard) / l.blob, (size_t) l.grow_k);
+            if (want < l.grow_k) {
+                const int d = l.grow_k - want;
+                for (int e = 0; e < g.n_expert; ++e) {
+                    int& sl = l.slot_of[(size_t) e];
+                    if (sl >= 0) sl = sl < d ? -1 : sl - d;
+                }
+                l.experts += (size_t) d * l.blob;
+                l.n_res -= d;
+                l.grow_k = want;
+                grow_back += d;
+                dirty[(size_t) l.il] = 1;
+                Gpu& gp = G[(size_t) l.gpu];
+                CK(cudaSetDevice(gp.dev));
+                CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+            }
+        }
+        for (int il = 0; il < g.n_layer; ++il) {
+            if (!dirty[(size_t) il]) continue;
+            Layer& l = L[(size_t) il];
+            if (l.borrow_active && l.borrow_eptr != nullptr) {
+                rebuild_layer_eptr_h(l);
+                Gpu& gp = G[(size_t) l.gpu];
+                CK(cudaSetDevice(gp.dev));
+                CK(cudaMemcpyAsync(l.borrow_eptr, l.borrow_eptr_h.data(), sizeof(unsigned long long) * (size_t) g.n_expert,
+                                   cudaMemcpyHostToDevice, gp.s));
+                l.borrow_active = (l.kv_sh_n > 0 || l.borrow_n > 0);
+            }
+        }
+        grow_cap = kv_grow_held_cap();
+        if (evicted_sh > 0 && (kv_sh_target_cap == std::numeric_limits<int64_t>::max() || cap > kv_sh_target_cap))
+            kv_sh_target_cap = cap;
+        int own_lent = 0;
+        for (const Layer& l : L) own_lent += l.grow_k;
+        const int tot_lent = own_lent + kv_sh_total_slots;
+        if (tot_lent != grow_said) {
+            std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %d routed experts in KV/pooled VRAM (%d own + %d shared, "
+                         "evicted %d) past %lld positions\n",
+                         tot_lent, own_lent, kv_sh_total_slots, evicted_sh, (long long) grow_cap);
+            grow_said = tot_lent;
+        }
+        ++grow_moves;
+        return true;
     }
     // every growing layer's cache to hold `cap` positions at least (and no more than it must: the rest lent) - slots
     // given back first where the cap rises, the most routed lane experts copied in where it falls
     bool grow_set(int64_t cap, std::string& err) {
         cap = std::min<int64_t>(std::max<int64_t>(cap, 0), o.max_ctx);
         if (fx.mode != 0) return true;   // (the GPU fetch owns the slots)
+        if (cap > grow_cap) return grow_shrink_to(cap, err);
+        // Avoid rebuilding 5.8+ GB of persistent KV_SHARED slots between normal short turns when no significant
+        // context room was freed (only rebuild when context actually shrinks by >= kGrowStep/2 after a long chat).
+        if (ab_on && grow_share_wanted() && kv_sh_target_cap != std::numeric_limits<int64_t>::max() &&
+            cap + kGrowStep / 2 >= kv_sh_target_cap)
+            return true;
         const size_t kvb = (size_t) o.max_ctx * kv_rb();
+        const size_t kv_guard = align256((size_t) cap * kv_rb());
+        const size_t pool_tot = pool_total_bytes();
+        const size_t pool_guard = pool_guard_bytes(cap);
+        // Compute balanced own-layer l.grow_k targets per indexed MoE layer when cross-layer sharing is enabled,
+        // so indexed layers don't hoard 108 slots while SWA layers on the same GPU starve at 45.
+        std::vector<int> want_own((size_t) g.n_layer, 0);
+        const bool do_share = grow_share_wanted();
+        const int ne = g.n_expert;
+        const bool have_hot = hot.score.size() >= (size_t) g.n_layer * ne;
+        if (do_share && cap < o.max_ctx) {
+            for (size_t gi = 0; gi < G.size(); ++gi) {
+                size_t avail_b = 0;
+                std::vector<int> moes;
+                for (const Layer& l : L) {
+                    if (l.gpu != (int) gi) continue;
+                    if (l.ix && l.ring == 0 && kv_res() == 0) {
+                        if (l.kv != nullptr && kvb > kv_guard) avail_b += kvb - kv_guard;
+                        if (l.pooled != nullptr && pool_tot > pool_guard) avail_b += pool_tot - pool_guard;
+                    }
+                    if (!l.dense && !l.mtp && !l.hs_peer && l.blob > 0) moes.push_back(l.il);
+                }
+                if (moes.empty() || avail_b == 0) continue;
+                struct Cand { int il; float val; };
+                std::vector<Cand> cands;
+                std::vector<int> base_n((size_t) g.n_layer, 0);
+                for (int il : moes) {
+                    const Layer& l = L[(size_t) il];
+                    base_n[(size_t) il] = l.n_res - l.grow_k;
+                    const float* sc = have_hot ? hot.score.data() + (size_t) il * ne : nullptr;
+                    std::vector<float> sp((size_t) ne, 1.0f / (float) ne);
+                    if (sc) {
+                        double gsum = 0.0;
+                        for (int e = 0; e < ne; ++e) gsum += sc[e];
+                        if (gsum > 0.0)
+                            for (int e = 0; e < ne; ++e) sp[(size_t) e] = (float) (sc[e] / gsum);
+                    }
+                    std::sort(sp.begin(), sp.end(), std::greater<float>());
+                    const double roi = l.mixed_exp() ? 1.03 : 1.0;
+                    for (int k = base_n[(size_t) il]; k < ne; ++k)
+                        cands.push_back({il, (float) (sp[(size_t) k] * roi)});
+                }
+                std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
+                size_t used = 0;
+                for (const Cand& c : cands) {
+                    const Layer& l = L[(size_t) c.il];
+                    if (used + l.blob <= avail_b) {
+                        used += l.blob;
+                        if (l.grow_buf != nullptr) ++want_own[(size_t) c.il];
+                    }
+                }
+                for (int il : moes) {
+                    const Layer& l = L[(size_t) il];
+                    if (l.grow_buf == nullptr) continue;
+                    const int max_fit = (int) std::min<size_t>((kvb - kv_guard) / l.blob,
+                                                               (size_t) (g.n_expert - (l.n_res - l.grow_k)));
+                    want_own[(size_t) il] = std::min(want_own[(size_t) il], max_fit);
+                }
+            }
+        } else {
+            for (const Layer& l : L) {
+                if (l.grow_buf == nullptr) continue;
+                want_own[(size_t) l.il] =
+                    cap >= o.max_ctx ? 0
+                                     : (int) std::min<size_t>((kvb - kv_guard) / l.blob,
+                                                              (size_t) (g.n_expert - (l.n_res - l.grow_k)));
+            }
+        }
         bool any_change = false;
         for (const Layer& l : L) {
-            if (l.grow_buf == nullptr) continue;
-            const int want = cap >= o.max_ctx ? 0 : (int) std::min<size_t>((kvb - (size_t) cap * kv_rb()) / l.blob,
-                                                                          (size_t) (g.n_expert - (l.n_res - l.grow_k)));
-            if (want != l.grow_k) {
+            if (l.grow_buf != nullptr && want_own[(size_t) l.il] != l.grow_k) {
                 any_change = true;
                 break;
             }
         }
-        if (!any_change) return true;
+        if (!any_change && (!ab_on || !do_share || cap >= grow_cap)) return true;
         if (!arena_borrow_release(err)) return false;
-        int64_t held = o.max_ctx;
+        kv_shared_clear();
         for (Layer& l : L) {
             if (l.grow_buf == nullptr) continue;
             Gpu& gp = G[(size_t) l.gpu];
-            const int want = cap >= o.max_ctx ? 0 : (int) std::min<size_t>((kvb - (size_t) cap * kv_rb()) / l.blob,
-                                                                          (size_t) (g.n_expert - (l.n_res - l.grow_k)));
+            const int want = want_own[(size_t) l.il];
             if (want < l.grow_k) {   // (the lowest slots - the cache's next rows - back to the CPU lane)
                 const int d = l.grow_k - want;
                 for (int e = 0; e < g.n_expert; ++e) {
@@ -8525,15 +9077,20 @@ struct Model::Impl {
                 grow_lent += a;
                 CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
             }
-            held = std::min<int64_t>(held, (int64_t) ((kvb - (size_t) l.grow_k * l.blob) / kv_rb()));
         }
-        int lent = 0;
-        for (const Layer& l : L) lent += l.grow_k;
-        if (lent != grow_said)
-            std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %d more routed experts in VRAM, in the latent cache's room past "
-                         "%lld positions\n", lent, (long long) held);
-        grow_said = lent;
-        grow_cap = held;
+        if (!ensure_pooled_zeroed(cap, err)) return false;
+        if (ab_on && do_share && cap < o.max_ctx) {
+            if (!kv_shared_acquire(cap, err)) return false;
+        }
+        grow_cap = kv_grow_held_cap();
+        int own_lent = 0;
+        for (const Layer& l : L) own_lent += l.grow_k;
+        const int tot_lent = own_lent + kv_sh_total_slots;
+        if (tot_lent != grow_said)
+            std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %d more routed experts in VRAM (%d own + %d shared), "
+                         "in the KV/pooled room past %lld positions\n",
+                         tot_lent, own_lent, kv_sh_total_slots, (long long) grow_cap);
+        grow_said = tot_lent;
         ++grow_moves;
         return true;
     }
@@ -8543,22 +9100,27 @@ struct Model::Impl {
         return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err);
     }
 
-    // HY4_ARENA_BORROW: during decode/verify windows (T <= W), borrow the unused prompt-buffer tail [decode_b, arena_b)
-    // of every GPU's scratch arena for extra hot routed expert slots, ranked per GPU by normalized routing probability
-    // across all MoE layers on that GPU (greedy optimal fractional knapsack — naturally prioritizes starved SWA layers).
-    // Instant zero-copy release before any T > W prompt chunk, vision encode, grow_set, or hot_rebalance; 4-GPU parallel
-    // H2D reload (~95 ms total) before decode resumes. Default ON on layer-split with CPU lane (HY4_ARENA_BORROW=0 off).
+    // HY4_ARENA_BORROW + Unified KV/Pooled/DFly Lending:
+    // During decode/verify windows (T <= W), combines:
+    //   1. Permanent base + balanced own-layer HY4_KV_GROW slots (l.experts)
+    //   2. Persistent cross-layer KV_SHARED slots in unused 1M KV tails (incl. Dense Layer 0) + all 12 1M l.pooled tails
+    //   3. Dynamic ARENA slots in tightened idle prompt buffers [decode_b, arena_b) (+ DFly2.1 w_arena when spec=0)
+    // All 3 tiers share one per-layer device pointer table (l.borrow_eptr) and HY4_AB_LIVE=2 live async promotion.
     bool ab_on = false;
     bool ab_borrowed = false;
     bool ab_adapt_on = false;
     int ab_first_moe = -1;
     int ab_total_slots = 0;
     size_t ab_total_bytes = 0;
+    int ab_dfly_slots = 0;
+    size_t ab_dfly_bytes = 0;
     int ab_acquires = 0;
     double ab_acquire_s = 0.0;
     int64_t ab_req_tok = 0;
     int64_t ab_adapt_swaps = 0;
     std::vector<float> ab_req_score;
+    int ab_defer_il = -1, ab_defer_T = 0;
+    std::vector<int> ab_defer_ids;
     bool arena_borrow_wanted() const {
         const char* e = std::getenv("HY4_ARENA_BORROW");
         const bool enabled = !(e && *e && std::atoi(e) == 0);
@@ -8575,13 +9137,11 @@ struct Model::Impl {
         for (Layer& l : L) {
             if (!l.partial() || l.blob == 0 || l.gpu < 0) continue;
             if (ab_first_moe < 0) ab_first_moe = l.il;
+            max_blob = std::max(max_blob, l.blob);
             Gpu& gp = G[(size_t) l.gpu];
-            if (gp.arena_b > gp.decode_b + l.blob) {
-                any = true;
-                max_blob = std::max(max_blob, l.blob);
-            }
+            if (gp.arena_b > gp.decode_b + l.blob || grow_share_wanted()) any = true;
         }
-        if (!any) return true;
+        if (!any || max_blob == 0) return true;
         const char* ae = std::getenv("HY4_ARENA_BORROW_ADAPT");
         ab_adapt_on = !(ae && *ae && std::atoi(ae) == 0);
         ab_req_score.assign((size_t) g.n_layer * (size_t) g.n_expert, 0.0f);
@@ -8592,11 +9152,14 @@ struct Model::Impl {
             CK(cudaSetDevice(gp.dev));
             if (!gp.alloc(l.borrow_eptr, (size_t) g.n_expert, err)) return false;
             l.borrow_slot_of.assign((size_t) g.n_expert, -1);
+            l.kv_sh_slot_of.assign((size_t) g.n_expert, -1);
             l.borrow_eptr_h.assign((size_t) g.n_expert, 0ull);
         }
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
-            if (gp.arena_b <= gp.decode_b + max_blob) continue;
+            bool has_moe = false;
+            for (const Layer& l : L) has_moe |= (l.gpu == (int) gi && l.partial() && l.borrow_eptr != nullptr);
+            if (!has_moe) continue;
             gp.ab_stage_b = max_blob * 8;   // 2 double-buffered halves of 4 experts each for overlapped 28-core memcpy + H2D
             CK(cudaMallocHost(&gp.ab_stage, gp.ab_stage_b));
             if (ab_adapt_on) {
@@ -8607,11 +9170,36 @@ struct Model::Impl {
             }
         }
         ab_on = true;
+        if (grow_share_wanted()) {
+            const int64_t init_cap = std::min<int64_t>(o.max_ctx, kGrowRoom);
+            if (!kv_shared_acquire(init_cap, err)) return false;
+            grow_cap = kv_grow_held_cap();
+            int own_grow = 0;
+            for (const Layer& l : L) own_grow += l.grow_k;
+            grow_said = own_grow + kv_sh_total_slots;
+            char kbuf[320];
+            std::snprintf(kbuf, sizeof kbuf,
+                          "INFO HY4_KV_GROW: +%d own-layer + %d cross-layer shared (%.2f GB from %d KV tails incl. "
+                          "Layer 0 + %d pooled-key tails) = +%d slots past %lld positions",
+                          own_grow, kv_sh_total_slots, (double) kv_sh_total_bytes / 1e9, kv_sh_kv_extents,
+                          kv_sh_pool_extents, own_grow + kv_sh_total_slots, (long long) grow_cap);
+            info.push_back(kbuf);
+        }
         if (!arena_borrow_acquire(err)) return false;
-        char buf[280];
-        std::snprintf(buf, sizeof buf, "INFO HY4_ARENA_BORROW: +%d hot routed expert slots (%.2f GB) lent from idle prompt buffers during decode (%d total VRAM slots%s)",
-                      ab_total_slots, (double) ab_total_bytes / 1e9, st.experts_vram + ab_total_slots,
-                      ab_adapt_on ? ", prompt+live adaptive" : "");
+        int own_grow = 0;
+        for (const Layer& l : L) own_grow += l.grow_k;
+        const int base_slots = st.experts_vram - own_grow;
+        size_t df_lend_b = 0;
+        if (df.on) for (const DflyGpu& dg : df.g) df_lend_b += dg.w_arena_b;
+        char buf[384];
+        std::snprintf(buf, sizeof buf,
+                      "INFO HY4_ARENA_BORROW: +%d hot routed expert slots (%.2f GB) lent from idle prompt buffers "
+                      "(%d total VRAM slots: %d base + %d KV/pooled + %d arena%s%s)",
+                      ab_total_slots, (double) ab_total_bytes / 1e9,
+                      st.experts_vram + kv_sh_total_slots + ab_total_slots,
+                      base_slots, own_grow + kv_sh_total_slots, ab_total_slots,
+                      ab_adapt_on ? ", prompt+live adaptive" : "",
+                      df_lend_b > 0 ? "; DFly2.1 lendable on spec=0" : "");
         info.push_back(buf);
         return true;
     }
@@ -8627,26 +9215,30 @@ struct Model::Impl {
             gp.apply_arena(gp.prm_ptrs);
             gp.borrow_bytes = 0;
         }
+        // Release ONLY dynamic ARENA/DFLY slots; persistent KV_SHARED slots stay warm in VRAM across prefill/vision!
+        // l.borrow_active = false ensures l.on_lane(e) during T > W prefill matches l.slot_of (experts_sets/pfs_run).
         for (Layer& l : L) {
             l.borrow_active = false;
             l.borrow_n = 0;
             l.borrow_cap = 0;
             l.borrow_base = nullptr;
+            l.borrow_slot_ptrs.clear();
             if (!l.borrow_slot_of.empty()) std::fill(l.borrow_slot_of.begin(), l.borrow_slot_of.end(), -1);
         }
         ab_borrowed = false;
+        ab_dfly_slots = 0;
+        ab_dfly_bytes = 0;
+        ab_defer_il = -1;
         return true;
     }
-    // Zero-stall async in-request promotion across ALL VRAM slots of layer l (both borrowed and permanent slots):
-    // runs after cpu_experts while the GPU's PCIe DMA engine is idle. Non-blocking poll on gp.ev_ab_done skips if a
-    // prior transfer is still in flight on this GPU. Prior-weighted score protects universal hot experts while rapidly
-    // caching the active request's domain-specific working set (up to 2 experts/layer during ramp-up, 1 steady-state).
-    void arena_borrow_adapt(Layer& l, Gpu& gp, int T) {
+    // Zero-stall async in-request promotion across ALL 3 VRAM tiers of layer l (permanent, KV_SHARED, and ARENA/DFLY):
+    // runs deferred inside the dead route-wait window of layer l+1 while GPU runs attention(l+1) and PCIe DMA is idle.
+    void arena_borrow_adapt(Layer& l, Gpu& gp, int T, const int* routed_ids = nullptr) {
         static const int live_mode = std::getenv("HY4_AB_LIVE") ? std::atoi(std::getenv("HY4_AB_LIVE")) : 1;
         if (!ab_adapt_on || live_mode <= 0 || !l.partial() || !gp.s_ab || !gp.ab_stage) return;
         const bool allow_perm = live_mode >= 2;
-        if (!allow_perm && (!l.borrow_active || l.borrow_n <= 0)) return;
-        if (l.n_res + (l.borrow_active ? l.borrow_n : 0) <= 0) return;
+        if (!allow_perm && (!l.borrow_active || (l.borrow_n + l.kv_sh_n) <= 0)) return;
+        if (l.n_res + (l.borrow_active ? l.borrow_n + l.kv_sh_n : 0) <= 0) return;
         if (gp.ab_busy) {
             const cudaError_t q = cudaEventQuery(gp.ev_ab_done);
             if (q == cudaErrorNotReady) return;
@@ -8659,6 +9251,7 @@ struct Model::Impl {
         }
         const int ne = g.n_expert, nu = g.n_used;
         const StageHost& S = shost();
+        const int* ids = routed_ids ? routed_ids : S.h_ids;
         const float* rs = ab_req_score.data() + (size_t) l.il * (size_t) ne;
         const float* hs = hot.score.size() >= (size_t) (l.il + 1) * (size_t) ne
                               ? hot.score.data() + (size_t) l.il * (size_t) ne
@@ -8668,15 +9261,15 @@ struct Model::Impl {
         const float inv_h = max_h > 0.0f ? 1.0f / max_h : 0.0f;
         uint8_t in_win[1024] = {};
         for (int i = 0; i < T * nu; ++i) {
-            const int e = S.h_ids[i];
+            const int e = ids[i];
             if ((unsigned) e < (unsigned) ne && e < 1024) in_win[e] = 1;
         }
-        static const float min_hits = std::getenv("HY4_AB_MIN_HITS") ? (float) std::atof(std::getenv("HY4_AB_MIN_HITS")) : 2.0f;
-        static const float min_margin = std::getenv("HY4_AB_MARGIN") ? (float) std::atof(std::getenv("HY4_AB_MARGIN")) : 1.5f;
+        static const float min_hits = std::getenv("HY4_AB_MIN_HITS") ? (float) std::atof(std::getenv("HY4_AB_MIN_HITS")) : 3.0f;
+        static const float min_margin = std::getenv("HY4_AB_MARGIN") ? (float) std::atof(std::getenv("HY4_AB_MARGIN")) : 2.0f;
         int best_in = -1;
         float best_in_sc = min_hits - 0.01f;
         for (int i = 0; i < T * nu; ++i) {
-            const int e = S.h_ids[i];
+            const int e = ids[i];
             if ((unsigned) e >= (unsigned) ne || !l.on_lane(e)) continue;
             const float sc = rs[e] + (hs ? 0.5f * hs[e] * inv_h : 0.0f);
             if (rs[e] >= min_hits && sc > best_in_sc) {
@@ -8686,24 +9279,37 @@ struct Model::Impl {
         }
         if (best_in < 0) return;
         int best_out = -1;
-        bool out_is_borrow = false;
+        int out_tier = 0;   // 1 = ARENA/DFLY, 2 = KV_SHARED, 3 = permanent
         float best_out_sc = 1e30f;
         for (int e = 0; e < ne; ++e) {
             if (e < 1024 && in_win[e]) continue;
             const bool in_b = l.borrow_active && (size_t) e < l.borrow_slot_of.size() && l.borrow_slot_of[(size_t) e] >= 0;
+            const bool in_kv = l.borrow_active && (size_t) e < l.kv_sh_slot_of.size() && l.kv_sh_slot_of[(size_t) e] >= 0;
             const bool in_p = allow_perm && l.slot_of[(size_t) e] >= 0;
-            if (!in_b && !in_p) continue;
-            const float prior = hs ? (in_p ? 0.9f : 0.4f) * hs[e] * inv_h : 0.0f;
+            if (!in_b && !in_kv && !in_p) continue;
+            const int tier = in_b ? 1 : in_kv ? 2 : 3;
+            const float prior = hs ? (tier == 3 ? 2.5f : tier == 2 ? 1.2f : 0.6f) * hs[e] * inv_h : 0.0f;
             const float sc = rs[e] + prior;
             if (sc < best_out_sc) {
                 best_out_sc = sc;
                 best_out = e;
-                out_is_borrow = in_b;
+                out_tier = tier;
             }
         }
-        if (best_out < 0 || best_in_sc < best_out_sc + min_margin) return;
-        const int slot = out_is_borrow ? l.borrow_slot_of[(size_t) best_out] : l.slot_of[(size_t) best_out];
+        if (best_out < 0 || out_tier == 0 || best_in_sc < best_out_sc + min_margin) return;
+        const int slot = out_tier == 1 ? l.borrow_slot_of[(size_t) best_out]
+                         : out_tier == 2 ? l.kv_sh_slot_of[(size_t) best_out]
+                                         : l.slot_of[(size_t) best_out];
         if (slot < 0) return;
+        uint8_t* dst = nullptr;
+        if (out_tier == 1)
+            dst = slot < (int) l.borrow_slot_ptrs.size() ? l.borrow_slot_ptrs[(size_t) slot]
+                                                         : (l.borrow_base ? l.borrow_base + (size_t) slot * l.blob : nullptr);
+        else if (out_tier == 2)
+            dst = slot < (int) l.kv_sh_ptrs.size() ? l.kv_sh_ptrs[(size_t) slot] : nullptr;
+        else
+            dst = l.experts + (size_t) slot * l.blob;
+        if (!dst) return;
         const size_t ein = (size_t) best_in;
         uint8_t* stage = gp.ab_stage;
         if (!l.ram_dma) {
@@ -8715,26 +9321,34 @@ struct Model::Impl {
                 const size_t sz = half == 0 ? len / 2 : len - len / 2;
                 std::memcpy(stage + l.tr[role] + s0, src + s0, sz);
             };
-            if (lane) lane->parallel_for(6, cp);
-            else
+            if (lane) {
+                const int nd = expert_numa_node((int) ein, lane->nodes());
+                const uint8_t mask = (uint8_t) (1u << nd);
+                lane->parallel_for_cfg(6, cp, nullptr, mask, 6, nd == lane->caller_node());
+            } else {
                 for (int ti = 0; ti < 6; ++ti) cp(ti);
+            }
         }
         bool touched_perm = false;
-        if (out_is_borrow) {
+        if (out_tier == 1) {
             l.borrow_slot_of[(size_t) best_out] = -1;
             l.borrow_slot_of[ein] = slot;
-            if (!l.borrow_eptr_h.empty()) {
-                l.borrow_eptr_h[(size_t) best_out] = 0ull;
-                l.borrow_eptr_h[ein] = (unsigned long long) (l.borrow_base + (size_t) slot * l.blob);
+        } else if (out_tier == 2) {
+            l.kv_sh_slot_of[(size_t) best_out] = -1;
+            l.kv_sh_slot_of[ein] = slot;
+            if ((size_t) slot < l.kv_sh_owner.size()) l.kv_sh_owner[(size_t) slot] = best_in;
+            if ((size_t) slot < l.kv_sh_gidx.size()) {
+                const int gidx = l.kv_sh_gidx[(size_t) slot];
+                if (gidx >= 0 && (size_t) gidx < kv_sh_slots.size()) kv_sh_slots[(size_t) gidx].expert = best_in;
             }
         } else {
             l.slot_of[(size_t) best_out] = -1;
             l.slot_of[ein] = slot;
             touched_perm = true;
-            if (!l.borrow_eptr_h.empty()) {
-                l.borrow_eptr_h[(size_t) best_out] = 0ull;
-                l.borrow_eptr_h[ein] = (unsigned long long) (l.experts + (size_t) slot * l.blob);
-            }
+        }
+        if (!l.borrow_eptr_h.empty()) {
+            l.borrow_eptr_h[(size_t) best_out] = 0ull;
+            l.borrow_eptr_h[ein] = (unsigned long long) dst;
         }
         uint8_t* meta = stage + l.blob;
         const size_t eb = sizeof(unsigned long long) * (size_t) ne;
@@ -8745,7 +9359,6 @@ struct Model::Impl {
             std::memcpy(meta + eb, l.slot_of.data(), sb);
         if (cudaSetDevice(gp.dev) != cudaSuccess) return;
         if (gp.ev_ab_rdy) (void) cudaStreamWaitEvent(gp.s_ab, gp.ev_ab_rdy, 0);
-        uint8_t* dst = (out_is_borrow ? l.borrow_base : l.experts) + (size_t) slot * l.blob;
         const void* h2d_src = l.ram_dma ? (const void*) l.cex.blobp[ein] : (const void*) stage;
         (void) cudaMemcpyAsync(dst, h2d_src, l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s_ab);
         if (l.borrow_active && l.borrow_eptr != nullptr && !l.borrow_eptr_h.empty())
@@ -8765,26 +9378,49 @@ struct Model::Impl {
             int il, e;
             float val;
         };
-        std::vector<std::vector<int>> picks((size_t) g.n_layer);
+        struct DynExt {
+            uint8_t* base;
+            size_t cap, used;
+            bool is_dfly;
+        };
+        std::vector<std::vector<std::pair<int, uint8_t*>>> picks((size_t) g.n_layer);
         std::vector<size_t> gpu_bytes(G.size(), 0);
-        int tot_slots = 0;
-        size_t tot_bytes = 0;
+        int tot_slots = 0, df_slots = 0;
+        size_t tot_bytes = 0, df_bytes = 0;
         const bool have_hot = hot.score.size() >= (size_t) g.n_layer * ne;
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
-            const size_t avail = gp.arena_b > gp.decode_b ? gp.arena_b - gp.decode_b : 0;
-            if (avail == 0 || !gp.ab_stage) continue;
+            if (!gp.ab_stage) continue;
+            std::vector<DynExt> exts;
+            if (gp.arena_b > gp.decode_b)
+                exts.push_back({gp.arena + gp.decode_b, gp.arena_b - gp.decode_b, 0, false});
+            if (df.on && df.lent && gi < df.g.size() && df.g[gi].w_arena != nullptr && df.g[gi].w_arena_b > 0)
+                exts.push_back({df.g[gi].w_arena, df.g[gi].w_arena_b, 0, true});
+            if (exts.empty()) continue;
             std::vector<int> moes;
             for (int il = 0; il < g.n_layer; ++il)
                 if (L[(size_t) il].gpu == (int) gi && L[(size_t) il].partial() && L[(size_t) il].borrow_eptr)
                     moes.push_back(il);
             if (moes.empty()) continue;
-            size_t used = 0;
+            auto alloc_slot = [&](size_t b, bool& out_df) -> uint8_t* {
+                for (DynExt& ex : exts) {
+                    if (ex.used + b <= ex.cap) {
+                        uint8_t* p = ex.base + ex.used;
+                        ex.used += b;
+                        out_df = ex.is_dfly;
+                        return p;
+                    }
+                }
+                return nullptr;
+            };
+            auto already_resident = [&](const Layer& l, int e) -> bool {
+                if (l.slot_of[(size_t) e] >= 0) return true;
+                if ((size_t) e < l.kv_sh_slot_of.size() && l.kv_sh_slot_of[(size_t) e] >= 0) return true;
+                return false;
+            };
             const bool have_req = ab_adapt_on && ab_req_tok > 0 && ab_req_score.size() >= (size_t) g.n_layer * ne;
             if (have_hot || have_req) {
-                // Empirical-Bayes blend of current prompt/request routing with global expert-hot.bin prior,
-                // weighted by CPU latency per VRAM byte (mixed BF16 layers run slightly slower per byte on CPU).
-                const double alpha = have_req ? (have_hot ? (double) ab_req_tok / ((double) ab_req_tok + 24.0) : 1.0) : 0.0;
+                const double alpha = have_req ? (have_hot ? std::min(0.75, (double) ab_req_tok / ((double) ab_req_tok + 64.0)) : 1.0) : 0.0;
                 std::vector<Pick> cands;
                 for (int il : moes) {
                     const Layer& l = L[(size_t) il];
@@ -8795,9 +9431,9 @@ struct Model::Impl {
                     if (rs) for (int e = 0; e < ne; ++e) rsum += rs[e];
                     const double ginv = gsum > 0.0 ? 1.0 / gsum : 0.0;
                     const double rinv = rsum > 0.0 ? 1.0 / rsum : 0.0;
-                    const double roi = l.mixed_exp() ? 1.08 : 1.0;
+                    const double roi = l.mixed_exp() ? 1.03 : 1.0;
                     for (int e = 0; e < ne; ++e) {
-                        if (l.slot_of[(size_t) e] >= 0) continue;
+                        if (already_resident(l, e)) continue;
                         const double pg = sc && ginv > 0.0 ? (double) sc[e] * ginv : 0.0;
                         const double pr = rs && rinv > 0.0 ? (double) rs[e] * rinv : 0.0;
                         const double p = rinv > 0.0 ? (alpha * pr + (1.0 - alpha) * pg) : pg;
@@ -8807,21 +9443,23 @@ struct Model::Impl {
                 std::stable_sort(cands.begin(), cands.end(), [](const Pick& a, const Pick& b) { return a.val > b.val; });
                 for (const Pick& pk_i : cands) {
                     const Layer& l = L[(size_t) pk_i.il];
-                    if (used + l.blob <= avail) {
-                        picks[(size_t) pk_i.il].push_back(pk_i.e);
-                        used += l.blob;
+                    bool is_df = false;
+                    if (uint8_t* ptr = alloc_slot(l.blob, is_df)) {
+                        picks[(size_t) pk_i.il].push_back({pk_i.e, ptr});
+                        if (is_df) ++df_slots, df_bytes += l.blob;
                     }
                 }
             } else {
-                // No hot scores yet: prioritize SWA layers first, then round-robin all MoE layers on this GPU
                 std::vector<int> next_e((size_t) g.n_layer, 0);
                 auto take_one = [&](int il) -> bool {
                     const Layer& l = L[(size_t) il];
-                    if (used + l.blob > avail) return false;
-                    while (next_e[(size_t) il] < ne && l.slot_of[(size_t) next_e[(size_t) il]] >= 0) ++next_e[(size_t) il];
+                    while (next_e[(size_t) il] < ne && already_resident(l, next_e[(size_t) il])) ++next_e[(size_t) il];
                     if (next_e[(size_t) il] >= ne) return false;
-                    picks[(size_t) il].push_back(next_e[(size_t) il]++);
-                    used += l.blob;
+                    bool is_df = false;
+                    uint8_t* ptr = alloc_slot(l.blob, is_df);
+                    if (!ptr) return false;
+                    picks[(size_t) il].push_back({next_e[(size_t) il]++, ptr});
+                    if (is_df) ++df_slots, df_bytes += l.blob;
                     return true;
                 };
                 bool added = true;
@@ -8837,25 +9475,18 @@ struct Model::Impl {
                         if (take_one(il)) added = true;
                 }
             }
-            size_t off = gp.decode_b;
+            for (const DynExt& ex : exts) gpu_bytes[gi] += ex.used;
             for (int il : moes) {
                 Layer& l = L[(size_t) il];
                 const int nb = (int) picks[(size_t) il].size();
-                l.borrow_base = nb > 0 ? gp.arena + off : nullptr;
+                l.borrow_base = nullptr;
                 l.borrow_cap = nb;
                 l.borrow_n = nb;
-                off += (size_t) nb * l.blob;
                 tot_slots += nb;
             }
-            gpu_bytes[gi] = off - gp.decode_b;
             tot_bytes += gpu_bytes[gi];
         }
-        // Double-buffered 28-core CPU memcpy overlapped with simultaneous 4-GPU PCIe H2D DMA (~140 ms for 4 GB!)
-        struct CopyItem {
-            int gi, il, e, slot;
-        };
-        std::vector<std::vector<CopyItem>> gitems(G.size());
-        size_t max_items = 0;
+        std::vector<std::vector<BorrowCopyItem>> gitems(G.size());
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
             CK(cudaSetDevice(gp.dev));
@@ -8867,107 +9498,19 @@ struct Model::Impl {
                 if (l.gpu != (int) gi || !l.borrow_eptr) continue;
                 std::fill(l.borrow_slot_of.begin(), l.borrow_slot_of.end(), -1);
                 const auto& pk_l = picks[(size_t) il];
+                l.borrow_slot_ptrs.resize(pk_l.size());
                 for (int i = 0; i < (int) pk_l.size(); ++i) {
-                    l.borrow_slot_of[(size_t) pk_l[(size_t) i]] = i;
-                    gitems[gi].push_back({(int) gi, il, pk_l[(size_t) i], i});
+                    l.borrow_slot_of[(size_t) pk_l[(size_t) i].first] = i;
+                    l.borrow_slot_ptrs[(size_t) i] = pk_l[(size_t) i].second;
+                    gitems[gi].push_back({(int) gi, il, pk_l[(size_t) i].first, pk_l[(size_t) i].second});
                 }
             }
-            max_items = std::max(max_items, gitems[gi].size());
         }
-        constexpr int kAbBatch = 4;
-        std::vector<std::array<cudaEvent_t, 2>> evs(G.size(), {nullptr, nullptr});
-        for (size_t gi = 0; gi < G.size(); ++gi) {
-            if (gitems[gi].empty()) continue;
-            CK(cudaSetDevice(G[gi].dev));
-            CK(cudaEventCreateWithFlags(&evs[gi][0], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&evs[gi][1], cudaEventDisableTiming));
-        }
-        auto free_evs = [&]() {
-            for (size_t gi = 0; gi < G.size(); ++gi)
-                for (int h = 0; h < 2; ++h)
-                    if (evs[gi][h]) {
-                        cudaSetDevice(G[gi].dev);
-                        cudaEventDestroy(evs[gi][h]);
-                    }
-        };
-        struct Task {
-            int gi, il, e, slot, idx;
-            uint8_t* stage_ptr;
-            int role;
-        };
-        std::vector<Task> tasks;
-        tasks.reserve(G.size() * kAbBatch * 3);
-        int rnd = 0;
-        for (size_t off = 0; off < max_items; off += kAbBatch, ++rnd) {
-            const int h = rnd & 1;
-            tasks.clear();
-            for (size_t gi = 0; gi < G.size(); ++gi) {
-                if (off >= gitems[gi].size() || !G[gi].ab_stage) continue;
-                const size_t half_b = G[gi].ab_stage_b / 2;
-                if (rnd >= 2 && evs[gi][h]) {
-                    if (cudaSetDevice(G[gi].dev) != cudaSuccess || cudaEventSynchronize(evs[gi][h]) != cudaSuccess) {
-                        free_evs();
-                        err = "arena borrow event sync failed";
-                        std::string ig;
-                        ab_borrowed = true;
-                        arena_borrow_release(ig);
-                        return false;
-                    }
-                }
-                const int nc = (int) std::min<size_t>(kAbBatch, gitems[gi].size() - off);
-                size_t pos_b = 0;
-                for (int i = 0; i < nc; ++i) {
-                    const CopyItem& ci_it = gitems[gi][off + (size_t) i];
-                    const Layer& l = L[(size_t) ci_it.il];
-                    uint8_t* dst = G[gi].ab_stage + (size_t) h * half_b + pos_b;
-                    pos_b += l.blob;
-                    if (l.ram_dma) continue;   // zero-copy DMA directly from l.cex.blobp[e]
-                    for (int role = 0; role < 3; ++role)
-                        tasks.push_back({(int) gi, ci_it.il, ci_it.e, ci_it.slot, i, dst, role});
-                }
-            }
-            if (!tasks.empty()) {
-                auto run_task = [&](int ti) {
-                    const Task& tk = tasks[(size_t) ti];
-                    const Layer& l = L[(size_t) tk.il];
-                    const size_t e = (size_t) tk.e;
-                    if (tk.role == 0) std::memcpy(tk.stage_ptr + l.tr[0], l.cex.G(e), l.cex.g_stride);
-                    else if (tk.role == 1) std::memcpy(tk.stage_ptr + l.tr[1], l.cex.U(e), l.cex.u_stride);
-                    else std::memcpy(tk.stage_ptr + l.tr[2], l.cex.D(e), l.cex.d_stride);
-                };
-                if (lane && tasks.size() >= 4) lane->parallel_for((int) tasks.size(), run_task);
-                else
-                    for (int ti = 0; ti < (int) tasks.size(); ++ti) run_task(ti);
-            }
-            for (size_t gi = 0; gi < G.size(); ++gi) {
-                if (off >= gitems[gi].size() || !G[gi].ab_stage) continue;
-                Gpu& gp = G[gi];
-                const size_t half_b = gp.ab_stage_b / 2;
-                if (cudaSetDevice(gp.dev) != cudaSuccess) {
-                    free_evs();
-                    err = "cudaSetDevice failed";
-                    return false;
-                }
-                const int nc = (int) std::min<size_t>(kAbBatch, gitems[gi].size() - off);
-                size_t pos_b = 0;
-                for (int i = 0; i < nc; ++i) {
-                    const CopyItem& ci_it = gitems[gi][off + (size_t) i];
-                    const Layer& l = L[(size_t) ci_it.il];
-                    const void* src = l.ram_dma ? (const void*) l.cex.blobp[(size_t) ci_it.e]
-                                                : (const void*) (gp.ab_stage + (size_t) h * half_b + pos_b);
-                    pos_b += l.blob;
-                    if (cudaMemcpyAsync(l.borrow_base + (size_t) ci_it.slot * l.blob, src,
-                                        l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s) != cudaSuccess) {
-                        free_evs();
-                        err = "arena borrow H2D failed";
-                        std::string ig;
-                        ab_borrowed = true;
-                        arena_borrow_release(ig);
-                        return false;
-                    }
-                }
-                if (evs[gi][h]) cudaEventRecord(evs[gi][h], gp.s);
-            }
+        if (!copy_borrow_items(gitems, err)) {
+            std::string ig;
+            ab_borrowed = true;
+            arena_borrow_release(ig);
+            return false;
         }
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
@@ -8975,29 +9518,77 @@ struct Model::Impl {
             for (int il = 0; il < g.n_layer; ++il) {
                 Layer& l = L[(size_t) il];
                 if (l.gpu != (int) gi || !l.borrow_eptr) continue;
-                for (int e = 0; e < ne; ++e) {
-                    if (l.slot_of[(size_t) e] >= 0)
-                        l.borrow_eptr_h[(size_t) e] = (unsigned long long) (l.experts + (size_t) l.slot_of[(size_t) e] * l.blob);
-                    else if (l.borrow_slot_of[(size_t) e] >= 0)
-                        l.borrow_eptr_h[(size_t) e] = (unsigned long long) (l.borrow_base + (size_t) l.borrow_slot_of[(size_t) e] * l.blob);
-                    else
-                        l.borrow_eptr_h[(size_t) e] = 0ull;
-                }
+                rebuild_layer_eptr_h(l);
                 CK(cudaMemcpyAsync(l.borrow_eptr, l.borrow_eptr_h.data(), sizeof(unsigned long long) * ne,
                                    cudaMemcpyHostToDevice, gp.s));
-                l.borrow_active = (l.borrow_n > 0);
+                l.borrow_active = (l.kv_sh_n > 0 || l.borrow_n > 0);
             }
         }
         for (size_t gi = 0; gi < G.size(); ++gi) {
             CK(cudaSetDevice(G[gi].dev));
             if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
         }
-        free_evs();
         ab_total_slots = tot_slots;
         ab_total_bytes = tot_bytes;
+        ab_dfly_slots = df_slots;
+        ab_dfly_bytes = df_bytes;
         ab_borrowed = true;
         ++ab_acquires;
         ab_acquire_s += now_s() - t0;
+        if (df.lent && df_slots > 0) {
+            std::fprintf(stderr, "maya-hy4: HY4_DFLY_LEND: +%d extra routed expert slots (%.2f GB) lent from idle "
+                         "DFly2.1 weights (%d total VRAM slots)\n",
+                         df_slots, (double) df_bytes / 1e9, st.experts_vram + kv_sh_total_slots + ab_total_slots);
+        }
+        return true;
+    }
+    bool dfly_lend(std::string& err) {
+        if (!df.on || df.lent || !ab_on) return true;
+        static const bool allow = !(std::getenv("HY4_DFLY_LEND") && std::atoi(std::getenv("HY4_DFLY_LEND")) == 0);
+        if (!allow) return true;
+        bool any = false;
+        for (const DflyGpu& dg : df.g) any |= (dg.w_arena != nullptr && dg.w_arena_b > 0);
+        if (!any) return true;
+        if (!arena_borrow_release(err)) return false;
+        // Lazily snapshot DFly2.1 weights to host RAM on the first spec=0 request (0 B RAM when spec=1!)
+        for (size_t gi = 0; gi < G.size() && gi < df.g.size(); ++gi) {
+            DflyGpu& dg = df.g[gi];
+            if (!dg.w_arena || dg.w_arena_b == 0 || !dg.w_host.empty()) continue;
+            dg.w_host.resize(dg.w_arena_b);
+            CK(cudaSetDevice(G[gi].dev));
+            if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
+            CK(cudaMemcpyAsync(dg.w_host.data(), dg.w_arena, dg.w_arena_b, cudaMemcpyDeviceToHost, G[gi].s));
+        }
+        for (size_t gi = 0; gi < G.size() && gi < df.g.size(); ++gi) {
+            if (!df.g[gi].w_arena || df.g[gi].w_host.empty()) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
+        }
+        df.lent = true;
+        return true;
+    }
+    bool dfly_restore(std::string& err) {
+        if (!df.on || !df.lent) return true;
+        if (!arena_borrow_release(err)) return false;
+        for (size_t gi = 0; gi < G.size() && gi < df.g.size(); ++gi) {
+            DflyGpu& dg = df.g[gi];
+            if (!dg.w_arena || dg.w_host.empty()) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            CK(cudaMemcpyAsync(dg.w_arena, dg.w_host.data(), dg.w_arena_b, cudaMemcpyHostToDevice, G[gi].s));
+        }
+        for (size_t gi = 0; gi < G.size() && gi < df.g.size(); ++gi) {
+            if (!df.g[gi].w_arena || df.g[gi].w_host.empty()) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            if (G[gi].s) CK(cudaStreamSynchronize(G[gi].s));
+        }
+        df.lent = false;
+        return true;
+    }
+    bool set_spec_active(bool on, std::string& err) {
+        df.spec_wanted = on;
+        if (!df.on || !ab_on) return true;
+        if (!on && !df.lent) return dfly_lend(err);
+        if (on && df.lent) return dfly_restore(err);
         return true;
     }
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
@@ -9242,6 +9833,28 @@ struct Model::Impl {
                         const int slot = l.slot_of[(size_t) s.out];
                         l.slot_of[(size_t) s.out] = -1;
                         l.slot_of[e] = slot;
+                        // Keep 100% of persistent KV_SHARED slots alive: if promoted expert e was in KV_SHARED slot ks,
+                        // D2D-swap demoted permanent expert s.out into slot ks (~0.02 ms) before overwriting permanent slot.
+                        if (e < l.kv_sh_slot_of.size() && l.kv_sh_slot_of[e] >= 0) {
+                            const int ks = l.kv_sh_slot_of[e];
+                            if ((size_t) ks < l.kv_sh_ptrs.size() && l.kv_sh_ptrs[(size_t) ks] != nullptr) {
+                                CK(cudaMemcpyAsync(l.kv_sh_ptrs[(size_t) ks], l.experts + (size_t) slot * l.blob,
+                                                   l.tr[2] + l.cex.d_stride, cudaMemcpyDeviceToDevice, gp.s));
+                                l.kv_sh_slot_of[e] = -1;
+                                l.kv_sh_slot_of[(size_t) s.out] = ks;
+                                if ((size_t) ks < l.kv_sh_owner.size()) l.kv_sh_owner[(size_t) ks] = (int) s.out;
+                                if ((size_t) ks < l.kv_sh_gidx.size()) {
+                                    const int gidx = l.kv_sh_gidx[(size_t) ks];
+                                    if (gidx >= 0 && (size_t) gidx < kv_sh_slots.size())
+                                        kv_sh_slots[(size_t) gidx].expert = (int) s.out;
+                                }
+                            } else {
+                                l.kv_sh_slot_of[e] = -1;
+                                --l.kv_sh_n;
+                                --kv_sh_total_slots;
+                                kv_sh_total_bytes -= l.blob;
+                            }
+                        }
                         if (hs_on && l.hs_peer) {
                             Layer& pl = HSL[(size_t) s.il];
                             if (hs_peer_all) {
@@ -9783,7 +10396,7 @@ struct Model::Impl {
         std::unique_ptr<Crew> crew;         // persistent worker threads (one per active GPU)
         int64_t layers = 0, cpu_exps = 0, gpu_exps = 0;
         double sum_cpu_ms = 0.0, sum_gpu_ms = 0.0;
-        double owner_bias = 0.0;            // adaptive owning-GPU load offset
+        std::vector<double> owner_bias;     // per-GPU adaptive owning-GPU load offset
         double sum_owner_ms = 0.0, sum_peer_ms = 0.0;
         // HY4_DECODE_PEERS: zero-copy cold-expert offload to idle peer GPUs during T >= dec_min_T decode windows
         bool dec_on = false;
@@ -9828,6 +10441,7 @@ struct Model::Impl {
         pfs.agg_h2d_gbs = 0.0;
         const size_t ng = G.size();
         pfs.gpu_numa.assign(ng, -1);
+        pfs.owner_bias.assign(ng, 0.0);
         pfs.stage.assign(ng, nullptr);
         pfs.pmap0.assign(ng, nullptr);
         pfs.pmap1.assign(ng, nullptr);
@@ -9913,9 +10527,12 @@ struct Model::Impl {
     void pfs_release() {
         if (std::getenv("HY4_PREFILL_SPLIT_LOG") != nullptr) {
             if (pfs.layers > 0) {
+                double avg_ob = 0.0;
+                for (double b : pfs.owner_bias) avg_ob += b;
+                if (!pfs.owner_bias.empty()) avg_ob /= (double) pfs.owner_bias.size();
                 std::fprintf(stderr,
                              "maya-hy4: HY4_PREFILL_SPLIT: %lld layers, avg cpu_exps=%.1f (%.1f ms) || gpu_exps=%.1f "
-                             "(%.1f ms; owner=%.1f ms, max_peer=%.1f ms), gpu_scale=%.3f, owner_bias=%.1f\n",
+                             "(%.1f ms; owner=%.1f ms, max_peer=%.1f ms), gpu_scale=%.3f, avg_owner_bias=%.1f\n",
                              (long long) pfs.layers,
                              (double) pfs.cpu_exps / (double) pfs.layers,
                              pfs.sum_cpu_ms / (double) pfs.layers,
@@ -9923,7 +10540,7 @@ struct Model::Impl {
                              pfs.sum_gpu_ms / (double) pfs.layers,
                              pfs.sum_owner_ms / (double) pfs.layers,
                              pfs.sum_peer_ms / (double) pfs.layers,
-                             pfs.gpu_scale, pfs.owner_bias);
+                             pfs.gpu_scale, avg_ob);
             }
             if (pfs.dec_layers > 0) {
                 std::fprintf(stderr,
@@ -10047,7 +10664,8 @@ struct Model::Impl {
         std::vector<double> gpu_load((size_t) ng, 0.0);
         for (int w = 0; w < ng; ++w) {
             const int gi = use_gpus[(size_t) w];
-            if (gi == l.gpu && ng > 1) gpu_load[(size_t) w] = pfs.owner_bias / std::max(1.0, G[(size_t) gi].h2d_gbs);
+            if (gi == l.gpu && ng > 1 && (size_t) gi < pfs.owner_bias.size())
+                gpu_load[(size_t) w] = pfs.owner_bias[(size_t) gi] / std::max(1.0, G[(size_t) gi].h2d_gbs);
         }
         for (int i = N - 1; i >= split; --i) {
             const int e = cold[(size_t) i].e;
@@ -10216,11 +10834,16 @@ struct Model::Impl {
         }
         if (!peer_outs.empty()) {
             const int np = (int) peer_outs.size();
-            lane->parallel_for(T, [&](int t) {
-                float* dst = S.h_cpu + (size_t) t * (size_t) lat;
-                for (int p = 0; p < np; ++p) {
-                    const float* src = peer_outs[(size_t) p] + (size_t) t * (size_t) lat;
-                    for (int d = 0; d < lat; ++d) dst[d] += src[d];
+            const int blk = 64;
+            const int nb = (T + blk - 1) / blk;
+            lane->parallel_for(nb, [&](int bi) {
+                const int t0 = bi * blk, t1 = std::min(T, t0 + blk);
+                for (int t = t0; t < t1; ++t) {
+                    float* dst = S.h_cpu + (size_t) t * (size_t) lat;
+                    for (int p = 0; p < np; ++p) {
+                        const float* src = peer_outs[(size_t) p] + (size_t) t * (size_t) lat;
+                        for (int d = 0; d < lat; ++d) dst[d] += src[d];
+                    }
                 }
             });
         }
@@ -10246,9 +10869,11 @@ struct Model::Impl {
             if (ratio > 1.08) pfs.gpu_scale = std::min(3.0, pfs.gpu_scale * 1.04);
             else if (ratio < 0.92) pfs.gpu_scale = std::max(0.30, pfs.gpu_scale * 0.96);
         }
-        if (any_gpu && ng > 1 && owner_ms > 1.0 && max_peer_ms > 1.0) {
-            if (owner_ms > max_peer_ms * 1.06) pfs.owner_bias = std::min(60.0, pfs.owner_bias + 2.0);
-            else if (owner_ms < max_peer_ms * 0.94) pfs.owner_bias = std::max(0.0, pfs.owner_bias - 2.0);
+        if (any_gpu && ng > 1 && owner_ms > 1.0 && max_peer_ms > 1.0 && l.gpu >= 0 &&
+            (size_t) l.gpu < pfs.owner_bias.size()) {
+            double& ob = pfs.owner_bias[(size_t) l.gpu];
+            if (owner_ms > max_peer_ms * 1.06) ob = std::min(60.0, ob + 2.0);
+            else if (owner_ms < max_peer_ms * 0.94) ob = std::max(0.0, ob - 2.0);
         }
         return true;
     }
@@ -10459,7 +11084,7 @@ struct Model::Impl {
                 mark(l.tpm, gp, l.il, 5);
             }
         } else {
-            const int lat = g.n_lat, ffe = l.ffe, nu = g.n_used;
+            const int lat = g.n_lat, nu = g.n_used;
             const bool lead = l.tpm <= 0;   // (the stats and the profile: one member's count)
             const int sf0 = l.sh_gate.n;
             const bool forked = xf_pre && ffn_forks(l, gp, T);
@@ -10611,10 +11236,12 @@ struct Model::Impl {
                 if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
                                                                                 (size_t) sf}}, gp.xf, E, T, xf_pre);
-                if (tp_ffn0_sh_early(tp_ffn0_fast, T <= W, forked, pforked, l.tpm >= 0, model_sum)) {   // (its down as well, beside the lane: off the GPU's path after the lane's
+                if (tp_ffn0_sh_early(tp_ffn0_fast, T <= W, forked, pforked, l.tpm >= 0, model_sum) ||
+                    (T <= W && !forked && !pforked && l.tpm < 0 && !hs_l && lane_on)) {   // (its down as well, beside the lane: off the GPU's path after the lane's
                     //  sum - the same kernels on the same rows, gp.cur added after the up-projection as before)
+                    const bool q_sh = f8 && l.sh_down.k == sf && l.sh_down.type != kBF16 && l.sh_down.type != kF32;
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
-                                                  q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
+                                                  q8o(q_sh, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                     sh_early = true;
                 }
@@ -10637,6 +11264,16 @@ struct Model::Impl {
                     routed_early = true;
                 }
                 k::submit(s);   // (AMD under Windows: the copies and the shared expert started now, not at the wait)
+                if (ab_defer_il >= 0 && T <= W && cudaEventQuery(gp.ev) == cudaErrorNotReady) {
+                    // Drain previous layer's deferred HY4_AB_LIVE promotion ONLY while GPU is genuinely busy with
+                    // this layer's attention+routes (zero CPU stall: never delays cpu_experts when gp.ev is ready!).
+                    const int dil = ab_defer_il, dT = ab_defer_T;
+                    ab_defer_il = -1;
+                    Layer& dl = L[(size_t) dil];
+                    Gpu& dgp = G[(size_t) dl.gpu];
+                    arena_borrow_adapt(dl, dgp, dT, ab_defer_ids.data());
+                    CK(cudaSetDevice(gp.dev));
+                }
                 const double tw = now_s();
                 // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
                 //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
@@ -10836,8 +11473,11 @@ struct Model::Impl {
             if (inject) ref_cmp("ffn_shexp", l.il, gp, gp.cur, (size_t) T * E, T);
             k::add(gp.y, gp.cur, (size_t) T * E, s);
             if (T <= W && lane_on && !streamed && ab_adapt_on && !S.lane_entries.empty()) {
-                k::submit(s);   // GPU runs rup + sh_down + add while host stages any high-ROI async promotion
-                arena_borrow_adapt(l, gp, T);
+                // Defer live promotion staging into next layer's dead route-wait window so hc_post + attention(l+1)
+                // launch immediately with zero host bubble!
+                ab_defer_il = l.il;
+                ab_defer_T = T;
+                ab_defer_ids.assign(S.h_ids, S.h_ids + (size_t) T * (size_t) nu);
             }
         }
         if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
@@ -12102,6 +12742,54 @@ struct Model::Impl {
         df.g.assign(G.size(), DflyGpu{});
         std::vector<size_t> used0(G.size(), 0);
         for (size_t gi = 0; gi < G.size(); ++gi) used0[gi] = G[gi].used;
+        // Allocate one contiguous lendable weight arena (df.g[gi].w_arena) per DFly GPU so spec=0 can lend
+        // 100% of DFly2.1 weights (~0.91 GB = +105 slots on GPU 2/3) to routed experts and restore on spec=1.
+        std::vector<size_t> w_est(G.size(), 0);
+        const char* dh_pre = std::getenv("HY4_DRAFT_HEAD");
+        const std::string dhs_pre = dh_pre ? dh_pre : "";
+        for (const auto& [tname, tt] : pk.t) {
+            if (tname.compare(0, top.size(), top) != 0) continue;
+            size_t tgi = (size_t) head_gpu;
+            bool is_layer = false;
+            if (tname.size() > top.size() && tname[top.size()] >= '0' && tname[top.size()] <= '9') {
+                const size_t dot = tname.find('.', top.size());
+                if (dot != std::string::npos) {
+                    const int li = std::atoi(tname.substr(top.size(), dot - top.size()).c_str());
+                    if (li >= 0 && li < df.n) {
+                        tgi = (size_t) L[(size_t) df.tgt[(size_t) li]].gpu;
+                        is_layer = true;
+                    }
+                }
+            }
+            if (is_layer && tname.size() >= 16 && tname.compare(tname.size() - 16, 16, "kv_b_proj.weight") == 0) {
+                const int ttype = type_id(tt.type);
+                const size_t tld = row_bytes(ttype, KL);
+                const size_t tvld = ttype == kBF16 ? row_bytes(8, KL) : tld;
+                w_est[tgi] += align256((size_t) df.H * vm * tvld) + align256((size_t) df.H * KL * row_bytes(8, nope));
+            } else {
+                w_est[tgi] += align256(tt.bytes) + 512;
+            }
+        }
+        if ((out.type == kBF16 || out.type == kF32) && !dfly_reuse_head()) {
+            const int htype = dhs_pre == "q8" ? 8 : iq::kQ4_K;
+            w_est[(size_t) head_gpu] += align256((size_t) g.n_vocab * row_bytes(htype, g.n_embd)) + 512;
+        }
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (w_est[gi] == 0) continue;
+            Gpu& gp = G[gi];
+            CK(cudaSetDevice(gp.dev));
+            const size_t wb = align256(w_est[gi] + (64u << 10));
+            if (!gp.alloc(df.g[gi].w_arena, wb, err)) return false;
+            gp.sub_arena = df.g[gi].w_arena;
+            gp.sub_at = 0;
+            gp.sub_cap = wb;
+        }
+        struct ClearSubArena {
+            std::vector<Gpu>& Gs;
+            ~ClearSubArena() {
+                for (Gpu& gp : Gs) gp.sub_arena = nullptr;
+            }
+        } clear_sub{G};
         for (int i = 0; i < df.n; ++i) {
             Layer& l = df.L[(size_t) i];
             const int gi = L[(size_t) df.tgt[(size_t) i]].gpu;
@@ -12268,6 +12956,15 @@ struct Model::Impl {
             }
         }
         if (!out_draft) out_draft = out;
+        // Close DFly weight sub-arenas before allocating persistent scratch/snap buffers
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (G[gi].sub_arena != nullptr) {
+                df.g[gi].w_arena_b = G[gi].sub_cap;
+                G[gi].sub_arena = nullptr;
+                G[gi].sub_at = 0;
+                G[gi].sub_cap = 0;
+            }
+        }
         df.ldk = (int) maxk + W;
         const size_t e = (size_t) E, w = (size_t) W;
         if (!hg.alloc(df.e0, e, err) || !hg.alloc(df.in, 2 * e, err) || !hg.alloc(df.t, e, err) ||
@@ -12291,8 +12988,10 @@ struct Model::Impl {
                     !gp.alloc(dg.keys, (size_t) dg.n_layers * w * df.ldk, err) ||
                     !gp.alloc(dg.nk, (size_t) dg.n_layers * w, err))
                     return false;
-                if (k::attn_ws_floats(W, df.H, KL, df.ldk) > k::attn_ws_floats(kSub, gp.sH, KL, (int) maxk) &&
-                    !gp.alloc(dg.ws, k::attn_ws_floats(W, df.H, KL, df.ldk), err))
+                const size_t df_ws_need = (size_t) W * (size_t) df.H * (((size_t) df.ldk + 31) / 32) * (size_t) (KL + 2);
+                const size_t gp_ws_have = gp.dec_ws_floats > 0 ? gp.dec_ws_floats
+                                                               : k::attn_ws_floats(kSub, gp.sH, KL, (int) maxk);
+                if (df_ws_need > gp_ws_have && !gp.alloc(dg.ws, df_ws_need, err))
                     return false;
             }
             dg.vram = gp.used - used0[gi];
@@ -12300,6 +12999,7 @@ struct Model::Impl {
         }
         CK(cudaSetDevice(hg.dev));
         CK(cudaMallocHost(&df.h_emb, sizeof(float) * w * e));
+        CK(cudaMallocHost(&df.h_top, sizeof(float) * 2));
         df.on = true;
         std::string gdesc;
         for (size_t gi = 0; gi < G.size(); ++gi) {
@@ -12360,6 +13060,7 @@ struct Model::Impl {
         d.clear();
         conf.clear();
         if (!df.on || n <= 0 || pos < 1) return true;
+        if (df.lent && !dfly_restore(err)) return false;
         n = std::min(n, W - 1);
         if (df.logit_corr && df.lc_slots > 0) n = std::min(n, df.lc_slots);
         if (pos + n >= o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos - 1);
@@ -12573,16 +13274,15 @@ struct Model::Impl {
                 k::top1(lrow, g.n_vocab, df.top, s);
                 if (df.has_conf && !conf_softmax)
                     k::dfly21_conf_sigmoid(hrow, df.lc_low, df.conf_w, df.conf_b, E, df.lc_rank, df.top + 1, s);
-                float r[2];
-                CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(df.h_top, df.top, sizeof(float) * 2, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 if (dmp) dfly_file("lc_" + std::to_string(i) + ".f32", df.lc_low, sizeof(float) * (size_t) df.lc_rank, true, s);
                 int id;
-                std::memcpy(&id, &r[0], 4);
+                std::memcpy(&id, &df.h_top[0], 4);
                 if (!draft_id_ok(id)) break;
                 d.push_back(id);
-                conf.push_back(r[1]);
-                if (r[1] < floor) break;
+                conf.push_back(df.h_top[1]);
+                if (df.h_top[1] < floor) break;
             }
             if (dp_on) {
                 const double dp3 = now_s();
@@ -12611,16 +13311,15 @@ struct Model::Impl {
                     return false;
                 }
                 k::top1(hg.logits, g.n_vocab, df.top, s);
-                float r[2];
-                CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(df.h_top, df.top, sizeof(float) * 2, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
                 int id;
-                std::memcpy(&id, &r[0], 4);
+                std::memcpy(&id, &df.h_top[0], 4);
                 if (!draft_id_ok(id)) break;
                 d.push_back(id);
-                conf.push_back(r[1]);
-                if (r[1] < floor) break;
+                conf.push_back(df.h_top[1]);
+                if (df.h_top[1] < floor) break;
             }
         }
         if (dmp) {
@@ -13541,6 +14240,14 @@ struct Model::Impl {
         if (!head_tail(ids, T, p0, want, logits_out, err)) {
             hs_stop(false);
             return false;
+        }
+        if (ab_defer_il >= 0) {
+            const int dil = ab_defer_il, dT = ab_defer_T;
+            ab_defer_il = -1;
+            Layer& dl = L[(size_t) dil];
+            Gpu& dgp = G[(size_t) dl.gpu];
+            arena_borrow_adapt(dl, dgp, dT, ab_defer_ids.data());
+            CK(cudaSetDevice(hg.dev));
         }
         if (do_hs_prof) cudaEventRecord(hs_ev_end, hg.s);
         const double hsp_tq = do_hs_prof ? (now_s() - hsp_t0) * 1e3 : 0.0;
@@ -15834,6 +16541,7 @@ bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d,
 }
 bool Model::has_mtp() const { return m->M.mtp; }
 bool Model::has_dfly2() const { return m->df.on; }
+bool Model::set_spec_active(bool on, std::string& err) { return m->set_spec_active(on, err); }
 int Model::pack_drafters() const {
     return (m->g.n_mtp > 0 ? 1 : 0) | (m->pk.num("dfly_layers") >= 1 ? 2 : 0);
 }
