@@ -26,5 +26,5 @@
   "top_p": 0.95
  },
  "fit_max_tokens": true,
- "log": "/path/to/fast-multi-gpu-cpu-maya/maya-ds4.log"
+ "log": "/path/to/fast-multi-gpu-cpu-maya/logs/maya-ds4.log"
 }

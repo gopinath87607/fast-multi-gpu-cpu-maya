@@ -9,16 +9,16 @@
 #   tools/nc/start-nemochonk-flash-fast.sh [config.json|lowcpu]
 # Env overrides:
 #   NC_PORT=8080        HTTP port
-#   NC_CONFIG=/path     Config path (default: nemochonk-flash-422b-1m.json)
+#   NC_CONFIG=/path     Config path (default: configs/nemochonk/nemochonk-flash-422b-1m.json)
 #   NC_DRY_RUN=1        Print launch command without executing
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 set -euo pipefail
 
 ROOT=/home/gopi/strata-deepseek4
-CONFIG_ARG="${1:-${NC_CONFIG:-$ROOT/nemochonk-flash-422b-1m.json}}"
+CONFIG_ARG="${1:-${NC_CONFIG:-$ROOT/configs/nemochonk/nemochonk-flash-422b-1m.json}}"
 case "$CONFIG_ARG" in
-  lowcpu|low-cpu) CONFIG="$ROOT/nemochonk-flash-422b-1m-lowcpu.json" ;;
+  lowcpu|low-cpu) CONFIG="$ROOT/configs/nemochonk/nemochonk-flash-422b-1m-lowcpu.json" ;;
   *) CONFIG="$CONFIG_ARG" ;;
 esac
 PORT="${NC_PORT:-8080}"

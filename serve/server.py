@@ -1277,6 +1277,8 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
+        if log:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
@@ -4098,8 +4100,8 @@ class Service:
 
     # -------------------------------------------------------------- the Models page (serve/models.py)
     def models_root(self) -> Path:
-        """Where the configs are: beside this server's own (maya.py's folder)."""
-        return Path(self.config_path).parent if self.config_path else ROOT
+        """Where the configs are: beside this server's own (or repo root when configs live under configs/)."""
+        return models.workspace_root(Path(self.config_path)) if self.config_path else ROOT
 
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
@@ -4117,11 +4119,16 @@ class Service:
 
     def _model_path(self, name) -> Path:
         name = str(name or "")
-        p = self.models_root() / name
         if (not models.CONFIG_NAME_RE.fullmatch(name) or name.endswith(".shared-settings.json")
-                or name.endswith(".example.json") or not p.is_file()):
+                or name.endswith(".example.json")):
             raise ValueError(f"no model config named {name!r} here")
-        return p
+        for p in models.config_paths(self.models_root()):
+            if p.name == name and p.is_file():
+                return p
+        p = self.models_root() / name
+        if p.is_file():
+            return p
+        raise ValueError(f"no model config named {name!r} here")
 
     def _is_running(self, p: Path) -> bool:
         return bool(self.config_path) and p.resolve() == Path(self.config_path).resolve()
@@ -4263,7 +4270,7 @@ class Service:
         except (OSError, ValueError):
             return
         p = Path(str(note.get("config") or ""))
-        if time.time() - float(note.get("time") or 0) > 900 or not p.is_file() or p.parent != self.models_root():
+        if time.time() - float(note.get("time") or 0) > 900 or not p.is_file() or models.workspace_root(p) != self.models_root().resolve():
             return                                       # (stale, gone already, or not one of these configs)
         if self._is_running(p):                          # (the switch did not happen: it runs again)
             self.deleted = {"file": p.name, "error": "it is the model running now", "time": time.time()}
@@ -9058,6 +9065,7 @@ def tee_server_log(path: str) -> None:
     if not path or isinstance(sys.stdout, ServerLogTee):
         return
     try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         handle = open(path, "a", encoding="utf-8", buffering=1)
     except OSError as e:
         print(f"[maya] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
@@ -9256,6 +9264,8 @@ def main() -> int:
             print(f"[maya] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg_in = cfg.get("vision") or None
+        if vcfg_in and cfg.get("log"):
+            Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg_in else None
         # pictures: the encoder's environment, whether it runs on demand, and the engine's environment (one function,
         # also the bench's: tools/maya_bench.py start_command)
@@ -9434,7 +9444,7 @@ def main() -> int:
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
         svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
-        kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
+        kept = jobs_load(models.workspace_root(p) / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
             print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
     args = [str(x) for x in cfg.get("args") or []]

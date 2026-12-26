@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import json,urllib.request,time,os,re
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m-fast.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m-fast.log')
 P=[('code','Write a detailed explanation of how RAII works in C++, with examples.'),('ocean','List ten interesting facts about the ocean and explain each in one sentence.')]
 def ask(p,mt,seed):
  b={'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':p}],'max_tokens':mt,'stream':False,'seed':seed,'temperature':0.0,'top_p':1.0}

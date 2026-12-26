@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import json,urllib.request,time,os,re
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m.log')
 TEMP=float(os.environ.get('TEMP','1.0')); TOK=int(os.environ.get('TOK','512')); WARM=int(os.environ.get('WARM','256'))
 P=os.environ.get('PROMPT','Write a detailed explanation of how RAII works in C++, with examples.')
 def ask(p,mt,seed):

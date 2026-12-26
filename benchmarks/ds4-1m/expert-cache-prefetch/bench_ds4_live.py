@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 URL = "http://127.0.0.1:8080/v1/chat/completions"
-LOG_PATH = "/home/gopi/strata-deepseek4/maya-ds4-1214-1m-rampin.log"
+LOG_PATH = "/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m-rampin.log"
 
 
 def call_chat(messages, max_tokens=128, temperature=0.0, top_p=1.0, reasoning_effort="none"):

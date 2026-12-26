@@ -34,12 +34,22 @@ PERIODS = {"today": 1, "7": 7, "30": 30, "all": None}
 
 
 def ledger_path(config: Path, env=None) -> Path | None:
-    """Where the count is kept: beside the run config, or MAYA_SAVINGS_PATH (a file; its folder must be writable, the
-    temporary file is written next to it).  "off" (or "none", "0") keeps no file: the count lives only until the stop."""
+    """Where the count is kept: beside the run config (or repo root when config lives in configs/[<family>/]), or
+    MAYA_SAVINGS_PATH (a file; its folder must be writable, the temporary file is written next to it).  "off" (or
+    "none", "0") keeps no file: the count lives only until the stop."""
     v = ((os.environ if env is None else env).get("MAYA_SAVINGS_PATH") or "").strip()
     if v.lower() in ("off", "none", "0"):
         return None
-    return Path(v).expanduser() if v else Path(config).parent / FILE
+    if v:
+        return Path(v).expanduser()
+    parent = Path(config).resolve().parent
+    if parent.name == "configs":
+        base = parent.parent
+    elif parent.parent.name == "configs":
+        base = parent.parent.parent
+    else:
+        base = parent
+    return base / FILE
 PRICES_AS_OF = "2026-10"
 # per 1M tokens, in US dollars; "peak": the factor at DeepSeek's peak hours
 REFERENCES = [

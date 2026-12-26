@@ -15,7 +15,7 @@ import urllib.request
 import urllib.error
 
 ROOT = "/home/gopi/strata-deepseek4"
-BASE_CONFIG = os.path.join(ROOT, "maya-ds4-1214-1m-rampin.json")
+BASE_CONFIG = os.path.join(ROOT, "configs/ds4/maya-ds4-1214-1m-rampin.json")
 PACKDIR = "/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw"
 VENV_PY = "/home/gopi/project-maya/.venv/bin/python"
 SERVER_PY = os.path.join(ROOT, "serve/server.py")

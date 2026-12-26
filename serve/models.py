@@ -1358,15 +1358,36 @@ def command(cfg: dict) -> dict:
 
 
 # ------------------------------------------------------------------ the list
+def workspace_root(config: Path) -> Path:
+    """Resolve the repository/workspace root for a config located either at root, under configs/, or under configs/<family>/."""
+    p = Path(config).resolve()
+    parent = p.parent
+    if parent.name == "configs":
+        return parent.parent
+    if parent.parent.name == "configs":
+        return parent.parent.parent
+    return parent
+
+
 def config_paths(root: Path) -> list:
-    """The installed models' configs, the most recently used first (maya.py's configs())."""
+    """The installed models' configs, the most recently used first (maya.py's configs()).
+    Scans `root`, `root/configs/`, and `root/configs/*/` (skipping example templates)."""
     try:
+        root = Path(root)
+        dirs = [root]
+        cfg_dir = root / "configs"
+        if cfg_dir.is_dir():
+            dirs.append(cfg_dir)
+            for sub in sorted(cfg_dir.iterdir()):
+                if sub.is_dir() and sub.name != "examples":
+                    dirs.append(sub)
         seen = {}
-        for pat in CONFIG_GLOBS:
-            for p in Path(root).glob(pat):
-                if p.name.endswith(".shared-settings.json") or p.name.endswith(".example.json"):
-                    continue
-                seen[p.name] = p
+        for d in dirs:
+            for pat in CONFIG_GLOBS:
+                for p in d.glob(pat):
+                    if p.name.endswith(".shared-settings.json") or p.name.endswith(".example.json"):
+                        continue
+                    seen.setdefault(p.name, p)
         return sorted(seen.values(), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []

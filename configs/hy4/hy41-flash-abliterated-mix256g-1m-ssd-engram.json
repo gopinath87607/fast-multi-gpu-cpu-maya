@@ -97,6 +97,6 @@
     "/usr/local/cuda-13.2/targets/x86_64-linux/lib"
   ],
   "port": 8080,
-  "log": "/home/gopi/strata-deepseek4/hy41-flash-abliterated-mix256g-1m-ssd-engram.log",
+  "log": "/home/gopi/strata-deepseek4/logs/hy41-flash-abliterated-mix256g-1m-ssd-engram.log",
   "credit": "Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya"
 }

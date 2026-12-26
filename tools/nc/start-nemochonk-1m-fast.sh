@@ -5,19 +5,22 @@
 #   mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision, 8 HTTP slots.
 #
 # Usage:
-#   tools/nc/start-nemochonk-1m-fast.sh [config.json|lowram]
+#   tools/nc/start-nemochonk-1m-fast.sh [config.json|lowram|dflash2|ternary|ternary-mtp]
 # Env overrides:
 #   NC_PORT=8080        HTTP port
-#   NC_CONFIG=/path     Config path (default: nemochonk-nano-1m.json)
+#   NC_CONFIG=/path     Config path (default: configs/nemochonk/nemochonk-nano-1m.json)
 #   NC_DRY_RUN=1        Print launch command without executing
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 set -euo pipefail
 
 ROOT=/home/gopi/strata-deepseek4
-CONFIG_ARG="${1:-${NC_CONFIG:-$ROOT/nemochonk-nano-1m.json}}"
+CONFIG_ARG="${1:-${NC_CONFIG:-$ROOT/configs/nemochonk/nemochonk-nano-1m.json}}"
 case "$CONFIG_ARG" in
-  lowram|low-ram) CONFIG="$ROOT/nemochonk-nano-1m-lowram.json" ;;
+  lowram|low-ram) CONFIG="$ROOT/configs/nemochonk/nemochonk-nano-1m-lowram.json" ;;
+  dflash2) CONFIG="$ROOT/configs/nemochonk/nemochonk-nano-1m-dflash2.json" ;;
+  ternary) CONFIG="$ROOT/configs/nemochonk/nemochonk-ternary-flash-422b-1m.json" ;;
+  ternary-mtp) CONFIG="$ROOT/configs/nemochonk/nemochonk-ternary-flash-422b-1m-mtp.json" ;;
   *) CONFIG="$CONFIG_ARG" ;;
 esac
 PORT="${NC_PORT:-8080}"

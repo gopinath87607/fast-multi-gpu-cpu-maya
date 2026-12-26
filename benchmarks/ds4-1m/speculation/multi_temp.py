@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import json,urllib.request,time,os,re
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m.log')
 TEMP=float(os.environ.get('TEMP','1.0')); TOK=int(os.environ.get('TOK','384'))
 P=[('code','Write a detailed explanation of how RAII works in C++, with examples.'),('ocean','List ten interesting facts about the ocean and explain each in one sentence.')]
 def ask(p,mt,seed):

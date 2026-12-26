@@ -16,9 +16,17 @@ __pycache__/
 *.pyc
 .venv/
 
-# Runtime files: logs, settings backups, the engine's profiles
+# Runtime files: logs, settings backups, chat state, local configs, engine profiles & helpers
+logs/
+answers/
+token-savings.json
+configs/local/
+data/hy4-measure-ids-*.txt
+tools/ds4/pin_experts
+tools/ds4/pin_scales
 *.log
 *.bak-*
+*.prev
 expert-profile*.bin
 
 # NemoSand adapter bundle (download via release; 144 MiB bin exceeds GitHub file limit)

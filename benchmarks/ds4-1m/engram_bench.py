@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import json,urllib.request,time,os,re
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m-fast.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m-fast.log')
 LONG=('In a distant valley, engineers built a bridge across a wide river. '*700)+'\nWhat did the engineers build, and where?'
 CODE='Write a detailed explanation of how RAII works in C++, with examples.'
 def ask(p,mt,seed):

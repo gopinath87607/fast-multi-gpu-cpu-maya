@@ -9,9 +9,10 @@
 set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
 PACKDIR=/mnt/nvme/DeepSeek-V4.1-Flash-1214-2.9bpw
-CONFIG=$ROOT/maya-ds4-1214-1m-rampin.json
+CONFIG=$ROOT/configs/ds4/maya-ds4-1214-1m-rampin.json
 SCALE_BIN=$ROOT/tools/ds4/pin_scales
-SCALE_LOG=$ROOT/pin_scales.log
+mkdir -p "$ROOT/logs"
+SCALE_LOG=$ROOT/logs/pin_scales.log
 # Both Engram FP8 scale tensors are ~6.0 GB total when locked.
 MIN_SCALE_MLOCKED_KB=5500000
 # Anonymous expert copy is ~200 GB (~204M kB); leave room for scales + OS so no swap is used.

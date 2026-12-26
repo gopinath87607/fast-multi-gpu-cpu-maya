@@ -29,8 +29,9 @@ for arg in "$@"; do
   esac
 done
 
+mkdir -p "$ROOT/logs"
 if [ "$ENGRAM_SSD" -eq 1 ]; then
-  CONFIG=$ROOT/hy41-flash-abliterated-mix256g-1m-ssd-engram.json
+  CONFIG=$ROOT/configs/hy4/hy41-flash-abliterated-mix256g-1m-ssd-engram.json
   # ~164.6 GiB locked anon RAM (all 20,992 experts + token_embd), Engram kept on NVMe SSD (~75 GiB RAM free).
   MIN_AVAILABLE_KB=175000000
   ULIM_MIN_KB=175000000
@@ -41,7 +42,7 @@ if [ "$ENGRAM_SSD" -eq 1 ]; then
     echo "[hy4] Engram mode: NVMe SSD (demand-paged MADV_RANDOM+WILLNEED, 0s Engram load; experts 100% RAM-pinned)"
   fi
 else
-  CONFIG=$ROOT/hy41-flash-abliterated-mix256g-1m.json
+  CONFIG=$ROOT/configs/hy4/hy41-flash-abliterated-mix256g-1m.json
   # ~208.8 GiB locked anon RAM (163.9 GiB experts + 44.3 GiB full Engram + 0.7 GiB token_embd) + ~4 GiB runtime;
   # require >= 220,000,000 kB (~210 GiB) available so zero swap is ever used.
   MIN_AVAILABLE_KB=220000000

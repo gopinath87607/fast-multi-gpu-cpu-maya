@@ -72,8 +72,12 @@ Deep per-component profiling (`HY4_PROF=1`, `HY4_DFLY_PROF=1`, `HY4_PREFILL_SPLI
    - Added single-pass `bf16_rows_avx2_1row_nt<5, 6, 7, 8>` (eliminating `2×` DRAM reads on all 16 BF16 layers when `gr.c ∈ {5, 6, 7}`), 2-row `bf16_rows_avx2_2row_nt<2, 3>`, AVX-2 minimax `SiLU` (`< 3e-7` rel err), zero-alloc `O(n)` 512-bucket counting sort replacing `std::stable_sort`, and adaptive `choose_row_chunk` (`ng <= 4 -> 32`, `ng <= 12 -> 64`, else `128`) across ALL `T <= 16`. Verified `1.1e-7–4.1e-7` in `hy4_mix256g_cpu_test` and `105–127 GB/s` (~95% dual-Xeon DDR4 peak).
 5. **Pipelined NUMA-Local 4-GPU + CPU Hybrid Parallel Prefill (`HY4_PREFILL_SPLIT=1`, `HY4_ATTN_SUB=512`, `--chunk 4096`)**:
    - Per-GPU adaptive `pfs.owner_bias[gi]` balances RTX 3060 (`x16`) vs RTX 5060 (`x8`) resident-VRAM overhead independently (`85.5 ms` CPU || `86.4 ms` GPU), with chunked 64-token `peer_outs` reduction eliminating `4,096` cross-socket atomic increments per layer.
-6. **Optimal-Stopping Multi-GPU DFly2.1 + Fast O(V) Penalized Sampling + Bounded Reasoning (`src/hy4/hy4_main.cpp`, `hy41-flash-abliterated-mix256g-1m.json`)**:
-   - `HY4_DRAFT_OPT=1` (`HY4_DRAFT_ALPHA=0.30`) + sparse-cleared O(V) penalized sampling + `temperature=0.7, top_p=0.95, min_p=0.05, presence_penalty=1.0, thinking_budget=4096`.
+6. **Optimal-Stopping Multi-GPU DFly2.1 + Fast O(V) Penalized Sampling + Official Defaults (`src/hy4/hy4_main.cpp`, `configs/hy4/hy41-flash-abliterated-mix256g-1m*.json`)**:
+   - `HY4_DRAFT_OPT=1` (`HY4_DRAFT_ALPHA=0.30`) + sparse-cleared O(V) penalized sampling + Tencent's official `tencent/Hy4.1-flash` defaults (`temperature=0.9, top_p=1.0, reasoning_effort=high`, no custom thinking-budget cutoff).
+7. **SSD-Engram `io_uring` Pipeline, 2-Stage GPU-Stealing Prefill & Zero-Copy Decode Peers (`src/hy4/hy4_engram_io.hpp`, `configs/hy4/hy41-flash-abliterated-mix256g-1m-ssd-engram.json`)**:
+   - Async sorted/dedup bounded-QD `io_uring` SSD-Engram pipeline (`HY4_EG_FAST=1`, `HY4_EG_QD=64`, `POSIX_FADV_RANDOM`) cuts cold NVMe avg await **84×** (`56.16 -> 0.67 ms`) and hides `91%` of cold `16K` SSD-Engram I/O (`4.93 s -> 0.45 s` gap) while freeing `~44.3 GiB` host RAM (`~165 GiB` VmLck vs `~209 GiB`).
+   - 2-stage ping-pong pipeline with dynamic idle-GPU stealing (`HY4_PP_NUMA=1`) + slim prompt arena (`HY4_SLIM_ARENA=1`, reclaiming `~327 MB/GPU` to unlock `HY4_RAM_CUDA_REG=1` 41/41-layer zero-copy DMA at `2,602` VRAM slots) + persistent `KV_SHARED` active during prefill + `HY4_PFS_WIRE16=1` + `HY4_SWA_FLASH=1` lifts prefill **1.93×** (`677.3 tok/s` cold `16K`, **`728.8–730.9 tok/s`** warm `32K`).
+   - Cost-balanced zero-copy peer-GPU decode (`HY4_DECODE_PEERS=1`) + in-place D2D `hot_rebalance()` (`504.2 -> 77.0 ms`, **6.55×** faster 1-token continuations) + `HY4_SHORT_WIN_MAX=64` lifts decode to **`20.76–28.15 tok/s`** (`100%` lossless `HY4_Q4X=0`, `VmSwap: 0 kB`, bit-for-bit greedy parity).
 
 ---
 
@@ -89,6 +93,18 @@ Deep per-component profiling (`HY4_PROF=1`, `HY4_DFLY_PROF=1`, `HY4_PREFILL_SPLI
 | Prior Production Staged 4-GPU (`2,534` slots, no Flash) | 160.1 tok/s | 323.3 tok/s | 427.4 tok/s | 414.0 tok/s | 389.3 tok/s (`61.9 s`) | 4.02× |
 | **Final Production Staged 4-GPU + `HY4_ATTN_FLASH=1` (`2,750` slots, `HY4_RAM_CUDA_REG=0`)** | 158.4 tok/s | 317.2 tok/s | **431.5 tok/s** (`9.49 s`) | **442.3 tok/s** (`18.52 s`) | **442.6 tok/s (`54.4 s`, +13.7%!)** | **4.06× (`4.2×` @ `24K`)** |
 | Optional Zero-Copy 4-GPU (`HY4_RAM_CUDA_REG=1`, `2,349` slots) | **225.2 tok/s** | **407.9 tok/s** | **495.1 tok/s** | **479.8 tok/s** | — | **4.66×** |
+| **SSD-Engram `io_uring` + 2-Stage `HY4_PP_NUMA=1` + `HY4_SLIM_ARENA=1` + `HY4_RAM_CUDA_REG=1` (`2,602` slots)** | — | — | **445.7 tok/s** (cold `4K`) | **677.3 tok/s** cold `16K` (**690.3** warm `16K`) | **728.8–730.9 tok/s** (`32K` warm, `8×4K`) | **6.88× (`32K`)** |
+
+### SSD-Engram `io_uring` + Zero-Copy Decode Peers Validation (`configs/hy4/hy41-flash-abliterated-mix256g-1m-ssd-engram.json`)
+
+| Workload (`--serve`, `1M` ctx, `--kv q8`, `HY4_Q4X=0`, `VmSwap: 0 kB`) | Baseline SSD-Engram | **Tuned (`HY4_EG_FAST=1`, `HY4_PP_NUMA=1`, `HY4_SLIM_ARENA=1`, `HY4_DECODE_PEERS=1`)** | Gain |
+| --- | ---: | ---: | ---: |
+| **Cold `4K` Prefill / Decode** | `320.3 tok/s` / `16.72 tok/s` | **`445.7 tok/s` / `19.95 tok/s`** | **+39.2% pp / +19.3% tg** |
+| **Cold `16K` (`4×4K`) Prefill / Decode** | `351.1 tok/s` / `23.27 tok/s` | **`677.3 tok/s`** (`687.5` body) / **`24.78–24.88 tok/s`** | **1.93× pp** |
+| **Warm `16K` Prefill** | `392.6 tok/s` | **`690.3 tok/s`** (`700.9` body) | **1.76× pp** |
+| **Warm `32K` (`8×4K`) Prefill / Decode** | — | **`728.8–730.9 tok/s` / `28.15 tok/s`** | Peak SSD-Engram |
+| **Short 42-tok Decode** | `19.22 tok/s` | **`20.76–21.09 tok/s`** | **+9.7%** |
+| **1-tok Continuation Rebalance / Decode** | `504.2 ms` / `21.74 tok/s` | **`77.0 ms` / `24.21 tok/s`** | **6.55× faster** |
 
 ### Decode Optimization Progression (4-Prompt Suite, Greedy, `1M` Context, `parse_special=True`)
 
@@ -101,7 +117,7 @@ Deep per-component profiling (`HY4_PROF=1`, `HY4_DFLY_PROF=1`, `HY4_PREFILL_SPLI
 | + Wave 2: `sh_down` overlap, 5->2 CPU barriers, `hot_rebalance` D2D-swap | 19.08 | 21.62 | 14.88 | 29.38 | **21.24 tok/s** | **12.88 tok/s** | 19.85 tok/s (bit-exact) |
 | **Final Wave 3/3.5: + `HY4_ATTN_TC=1`, `HY4_ATTN_FLASH=1`, BF16 `NT=5..7`, AVX2 `SiLU`, zero-stall `AB_LIVE`** | **19.04–19.22** | **21.60–23.15** | **14.97–15.09** | **29.66–29.72** | **21.33–21.78 tok/s (+12.3–14.7%)** | **12.51–12.86 tok/s (`2,850` slots)** | **20.30–21.94 tok/s (`bit_exact=True`)** |
 
-### Live HTTP `serve/server.py` Production E2E Validation (`tools/hy4/start-hy4-1m-rampin.sh`, `hy41-flash-abliterated-mix256g-1m.json`)
+### Live HTTP `serve/server.py` Production E2E Validation (`tools/hy4/start-hy4-1m-rampin.sh`, `configs/hy4/hy41-flash-abliterated-mix256g-1m.json`)
 
 | Live HTTP Test (`1M` ctx, `HY4_Q4X=0`, Direct Anon RAM-Pin) | Prior HEAD (`2,534` slots) | **Final Production (`2,750` slots, `HY4_ATTN_TC=1`, `HY4_ATTN_FLASH=1`, Wave 1–3.5)** | Gain |
 | --- | --- | --- | --- |
@@ -130,18 +146,25 @@ math, and sustained generation. Reaching `40+ tok/s` on this 40 GB GPU + DDR4 ri
 
 ---
 
-## 4. Launch Commands (Clean Direct RAM-Pin Server)
+## 4. Launch Commands (Clean Direct RAM-Pin & SSD-Engram Servers)
 
-Recommended clean launcher (stops any running engine/DS4 pin helper, flushes stale swap to `0`, drops model shard page cache, and starts direct anonymous RAM-pinned `1M` Hy4.1-Flash on port `8080`):
+Recommended fastest prefill launcher (`configs/hy4/hy41-flash-abliterated-mix256g-1m-ssd-engram.json` — `~165 GiB` VmLck RAM-pinned experts + `io_uring` SSD-Engram, `677–731 tok/s` prefill, `20.8–28.15 tok/s` decode):
+
+```bash
+/home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-ssd-engram.sh
+```
+
+Or 100% RAM-pinned experts + 100% RAM-pinned Engram (`configs/hy4/hy41-flash-abliterated-mix256g-1m.json` — `~208.8 GiB` VmLck, `0` NVMe reads during inference):
 
 ```bash
 /home/gopi/strata-deepseek4/tools/hy4/restart-hy4-1m-clean.sh
 ```
 
-Or launch directly (without sudo swap flush; still drops all model shard page cache before allocating THP slabs):
+Or launch directly without sudo swap flush:
 
 ```bash
-/home/gopi/strata-deepseek4/tools/hy4/start-hy4-1m-rampin.sh
+/home/gopi/strata-deepseek4/tools/hy4/start-hy4-1m-rampin.sh --engram-ssd   # SSD-Engram preset
+/home/gopi/strata-deepseek4/tools/hy4/start-hy4-1m-rampin.sh                # 100% RAM-Engram preset
 ```
 
 *(Note: cold load reads `224 GB` once from NVMe into direct anonymous 2 MiB THP RAM in `~5.8–6.0 min` on Crucial P3 Plus QLC NVMe, after which inference runs 100% from RAM + VRAM with `0` NVMe reads and `0 kB` swap.)*

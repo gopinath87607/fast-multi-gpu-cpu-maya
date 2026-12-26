@@ -1,5 +1,5 @@
 import json,urllib.request,os,re,time
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m.log')
 p=("Repeat the following code exactly, preserving comments and indentation:\n\n"
    "```python\ndef compute_total(items):\n    total = 0\n    for item in items:\n        if item is not None:\n            total += item\n    return total\n```\n\n"
    "Now write the same function exactly again, twice, and end with DONE.")

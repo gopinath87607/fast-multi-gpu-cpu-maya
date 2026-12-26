@@ -1,5 +1,5 @@
 import json,urllib.request,os,re,time
-PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/maya-ds4-1214-1m.log')
+PORT=8080; LOG=os.environ.get('PERF_LOG','/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m.log')
 p=('The quick brown fox jumps over the lazy dog. '*40)+'\nNow repeat the paragraph above exactly twice, then say DONE.'
 b={'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':p}],'max_tokens':256,'stream':False,'seed':61,'temperature':0.0,'top_p':1.0,'reasoning_effort':'none'}
 req=urllib.request.Request(f'http://127.0.0.1:{PORT}/v1/chat/completions',data=json.dumps(b).encode(),headers={'Content-Type':'application/json'})

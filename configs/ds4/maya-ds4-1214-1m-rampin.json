@@ -128,7 +128,7 @@
     "/usr/local/cuda-13.2/targets/x86_64-linux/lib"
   ],
   "port": 8080,
-  "log": "/home/gopi/strata-deepseek4/maya-ds4-1214-1m-rampin.log",
+  "log": "/home/gopi/strata-deepseek4/logs/maya-ds4-1214-1m-rampin.log",
   "installer": {
     "thinking_budget_set": true,
     "as_set_up": {
