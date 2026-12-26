@@ -235,8 +235,8 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `--gpus CSV` | `0,1,2,3` | CUDA device order |
 | `--max-context N` | `1048576` | Max KV context length (up to `1M`) |
 | `--reserve-mib N` / `--reserve-pct CSV` | `300` (`1.60bpw`) / `450` (`2.9bpw`) | Free VRAM margin kept on each GPU |
-| `--prefill-chunk N` | `8384` | Max prompt prefill chunk size |
-| `--mmap-experts on\|off\|auto` | `off` (RAM-pin) | `off` copies experts into anonymous RAM for `0`-stall decode & prefill |
+| `--prefill-chunk N`, `--prefill-chunk-max CSV` | `8384` | Max prompt prefill chunk size (scalar or per-GPU max list) |
+| `--mmap-experts on\|off\|auto`, `--ram-resident` | `off` (RAM-pin) | `off` copies experts into anonymous RAM for `0`-stall decode & prefill; `--ram-resident` keeps full model in RAM |
 | `--cpu-threads N` | `38` | AVX-2 / `ggml-cpu` cold-expert worker threads |
 | `--tp N` | `1` | Tensor-parallel group size (`1` = layer split) |
 | `--expert-profile FILE\|none`, `--profile-readonly` | `data/expert-profile-*.bin` | Preload hot experts and optionally keep profile read-only |
@@ -251,17 +251,20 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | Env Variable | Typical (`1.60bpw` / `2.9bpw`) | Purpose |
 | --- | --- | --- |
 | `DS4_SPLIT` | `4,6,6,5,8@0,2@1,1@2,8@3` / `5,5,5,6,5@0,3@1,3@2,8@3` | Asymmetric YOCO Pass-1 + Pass-2 layer placement across mixed GPUs |
-| `DS4_EXL3_STREAM` | `2` / `2` | `1`: owner pull only; `2`: owner + lock-free peer GPU EXL3 streaming |
-| `DS4_EXL3_STREAM_AUTO` / `DS4_EXL3_STREAM_CE` | `1` / `0` | `%globaltimer` EMA auto-scheduler (`1`); `CE=0` SM warp pull (recommended for long-run stability) |
-| `DS4_EXL3_STREAM_PEER_MAX` | `2,2,2,2` / `2,1,1,2` | Max streamed experts per peer GPU per window (scalar or per-GPU CSV, up to 4) |
-| `DS4_EXL3_PREFETCH`, `DS4_EXL3_LEND` | `2,1,1,2`, `3` | Ping-pong Copy Engine expert prefetch and unified `Dev::tail` lending (`2`/`3`) |
+| `DS4_EXL3_STREAM` | `2` / `2` | `1`: owner pull only; `2`: owner + lock-free peer GPU EXL3 streaming (upstream [`#1780`](https://github.com/mw00/project-maya/pull/1780)) |
+| `DS4_EXL3_STREAM_AUTO` / `DS4_EXL3_STREAM_CE` | `1` / `0` | `%globaltimer` EMA auto-scheduler (`1`); `CE=0` SM warp pull (recommended for stability) or `CE=1` async Copy Engine DMA |
+| `DS4_EXL3_STREAM_PEER_MAX` | `2,2,2,2` / `2,1,1,2` | Max streamed experts per peer GPU per window (scalar or per-GPU CSV, up to `kPeerSlots=4`) |
+| `DS4_EXL3_STREAM_OWNER_OVH_MS`, `DS4_EXL3_STREAM_PEER_OVH_MS`, `DS4_EXL3_STREAM_CPU_MS` | `0.25`, `0.10–0.15`, `0.38–0.41` | Cost-model per-owner / per-peer dispatch overhead bias & initial CPU expert-unit hint (ms) before EMA warms up |
+| `DS4_EXL3_PREFETCH`, `DS4_EXL3_LEND`, `DS4_EXL3_LEND_AUTO` | `2,1,1,2`, `3`, `1` | Ping-pong Copy Engine prefetch, unified `Dev::tail` lending (`2`/`3`), and auto per-GPU recent floor ([`#1736`](https://github.com/mw00/project-maya/pull/1736)) |
 | `DS4_RING_MB`, `DS4_ATTN_SLAB_MB`, `DS4_W16_MB` | `512,512,384,512` / `320,384,384,320` | Per-GPU H2D staging ring, attention slab, and FP16 weight workspace MiB |
-| `DS4_X3_FAT_ROWS`, `DS4_STREAM_COALESCE` | `64`, `1` | Fat-batch `cublasGemmEx` EXL3 prefill threshold & coalesced `NH==1` H2D DMA |
-| `DS4_ENGRAM_CACHE_MB`, `DS4_ENGRAM_PREFETCH` | `20480`, `1` | Lazy Engram row cache MiB + multi-GPU async Engram prefetch workers |
-| `MAYA_DS4_PREFILL_CPU`, `DS4_PREFILL_CPU_CHEAP`, `DS4_CHUNK_MIN` | `1`, `1`, `64` | Adaptive CPU+GPU prompt expert offload for short/medium chunks |
-| `DS4_PACKED_INTERLEAVE`, `DS4_MBIND_BIND`, `DS4_COPY_NUMA` | `1` or `3`, `1`, `1` | Dual-socket NUMA interleaving / strict `MPOL_BIND` placement |
-| `MAYA_EXL3_AVX2_SHUF`, `DS4_CPU_W16` | `1`, `1` | Bit-exact AVX-2 `half_span` fold + Broadwell `W16` CPU tile (`-20%` to `-24%` latency) |
-| `MAYA_DS4_KV_GROW`, `DS4_RECENT` | `1`, `32` | Growable KV cache and recent expert floor |
+| `DS4_X3_FAT_ROWS`, `DS4_STREAM_COALESCE`, `DS4_TAIL_PREFILL` | `64`, `1`, `1` | Fat-batch `cublasGemmEx` EXL3 prefill threshold, coalesced `NH==1` H2D DMA, and decoder-tail prompt lending |
+| `DS4_ENGRAM_CACHE_MB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_RAM`, `DS4_REQUIRE_ALL_RAM` | `20480`, `1`, `0`/`1`, `0`/`1` | Lazy Engram row cache MiB, multi-GPU async Engram prefetch, full RAM Engram, and strict all-RAM guard |
+| `MAYA_DS4_PREFILL_CPU`, `DS4_PREFILL_CPU_SORT`, `DS4_PREFILL_CPU_CHEAP`, `DS4_PREFILL_CPU_MAX_T`, `DS4_CHUNK_MIN` | `1`, `1`, `1`, `4096`, `64` | Adaptive CPU+GPU prompt expert offload, profile-sorted / lowest-row selection, chunk cap (`4096` default), and short-prompt routing (`64–511` tok) |
+| `DS4_YOCO_MIN`, `DS4_YOCO_CUT_ROWS`, `DS4_SPLIT_CYCLIC` | `1`, `1`, `1` | Intra-chunk YOCO cut below 1152 tokens and cyclic wrap-back layer split ([`#1739`](https://github.com/mw00/project-maya/pull/1739)) |
+| `DS4_PACKED_INTERLEAVE`, `DS4_MBIND_BIND`, `DS4_COPY_NUMA` | `1` or `3`, `1`, `1` | Dual-socket NUMA interleaving / strict `MPOL_BIND` ([`#1738`](https://github.com/mw00/project-maya/pull/1738)) & NUMA-aware copy pinning |
+| `MAYA_EXL3_AVX2_SHUF`, `DS4_CPU_W16` | `1`, `1` | Bit-exact AVX-2 `half_span` fold ([`#1799`](https://github.com/mw00/project-maya/pull/1799)) + Broadwell `W16` CPU tile (`-20%` to `-24%` latency) |
+| `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS`, `MAYA_DS4_TPS_VRAM_OVERLAP` | optional | Uneven 128-aligned EXL3 TP slicing, cross-node CPU lanes, and `TP=4` TPS with VRAM overlap |
+| `MAYA_DS4_KV_GROW`, `MAYA_DS4_DRAFT_VRAM`, `DS4_RECENT` | `1`, `64` / `32`, `32` | Growable KV cache (port [`#1615`](https://github.com/mw00/project-maya/pull/1615)), drafter VRAM reserve tuning, and recent expert floor |
 
 ---
 
@@ -293,7 +296,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `HY4_PP_NUMA`, `HY4_PREFILL_SPLIT`, `HY4_PREFILL_PEERS`, `HY4_PFS_WIRE16` | `0, 1, 1, 0` / `1, 1, 1, 1` | 2-stage ping-pong GPU-stealing NUMA prefill (`677–731 tok/s`) with 16-bit peer wire |
 | `HY4_DECODE_PEERS`, `HY4_SHORT_WIN_MAX` | `0, -` / `1, 64` | Cost-balanced zero-copy peer-GPU decode offload + continuation-scoped micro-windows |
 | `HY4_KV_GROW`, `HY4_ARENA_BORROW`, `HY4_AB_LIVE` | `1, 1, 2` / `1, 1, 2` | 100% unified lending/borrowing (prompt arena + 12 KV & `l.pooled` tails + DFly2.1 `w_arena`) |
-| `HY4_ATTN_TC`, `HY4_ATTN_FLASH`, `HY4_SWA_FLASH`, `HY4_ATTN_SUB` | `1, 1, 0, 512` / `1, 1, 1, 512` | Tensor-Core Q8 KV decode (`1.4×`) + single-pass Flash prompt attention (`O(1)` vs ctx) |
+| `HY4_ATTN_TC`, `HY4_ATTN_FLASH`, `HY4_SWA_FLASH`, `HY4_ATTN_SUB`, `HY4_FAT_ROWS` | `1, 1, 0, 512, 32` / `1, 1, 1, 512, 32` | Tensor-Core Q8 KV decode (`1.4×`), single-pass Flash prompt attention (`O(1)` vs ctx), sub-batch size, and fat-batch `cuBLAS` threshold |
 | `HY4_DRAFT_OPT`, `HY4_DRAFT_ALPHA` | `1, 0.30` | Optimal-stopping multi-GPU DFly2.1 |
 | `HY4_RESERVE_GB` | `0.35,0.25,0.22,0.22` / `0.55,0.50,0.50,0.50` | Fine-grained per-GPU VRAM reserve in GiB |
 | `HY4_HOT`, `HY4_HOT_FILE`, `HY4_PIN_REQUIRE`, `HY4_DROP_DENSE_CACHE` | `1`, path, `1`, `1` | Persistent hot-expert profile, strict THP `mlock`, and dense file-cache eviction |
@@ -319,17 +322,22 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `--engram-ds-dir DIR`, `--engram-adapter DIR`, `--engram-tokenizer DIR`, `--engram-file PATH`, `--engram-tekken PATH`, `--engram-self-test` | off (experimental) | **NemoSand** experimental cross-model DeepSeek-V4.1 Engram n-gram graft for Nano-95B (see [Experimental Features](#experimental-features-nemosand-nano-95b--deepseek-engram-n-gram-graft)) |
 | `--reasoning low\|high\|max\|none`, `--temp F`, `--top-p F`, `--min-p F`, `--top-k N` | `max`, `1.0`, `1.0`, `0.005`, `0` | Official Mistral 5 reasoning & sampling defaults |
 | `--port N`, `--host ADDR`, `--web-dir PATH`, `--open`, `--served-model-name S` | `8080`, `serve/web` | Built-in zero-dependency OpenAI HTTP+SSE & FastMaya Web UI server |
+| `--bench`, `--pp CSV`, `--tg N`, `--repeats N` | `--pp 512,2048 --tg 128` | Built-in prefill/decode benchmark sweep mode |
 
 #### Key Environment Variables (`STRATA_NC_*`)
 | Env Variable | Typical Value | Purpose |
 | --- | --- | --- |
-| `STRATA_NC_SCHED`, `STRATA_NC_MIX_T`, `STRATA_NC_PIPE_CHUNK` | `mix`, `4096`, `4096` (Flash) | Mixed prefill+decode scheduler (`-21%` to `-37%` mixed walls) |
+| `STRATA_NC_SCHED`, `STRATA_NC_MIX_T`, `STRATA_NC_PIPE_CHUNK` | `mix`, `4096`, `4096` (Flash) | Mixed prefill+decode scheduler (`-21%` to `-37%` mixed walls); `separate` and `burst` also supported |
+| `STRATA_NC_PREFILL_Q`, `STRATA_NC_DECODE_BURST` | `1024`, `8` | Burst-scheduler prefill chunk quota and decode burst size (used by `burst` scheduler) |
 | `STRATA_NC_GRAPHS`, `STRATA_NC_DF2_GRAPHS` | `1`, `1` | `T=1..4` CUDA graphs for target decode/verify and 2-part DFlash2 |
 | `STRATA_NC_DF2_TAP_MODE`, `STRATA_NC_DF2_SHORTLIST_K`, `STRATA_NC_DF2_W_Q4`, `STRATA_NC_DRAFT_HEAD_Q4` | `next_read_rms`, `65536`, `1`, `1` | Wide-residual unit-RMS taps (`60%` accept), 64K Tekken shortlist, `MXFP4` draft weights & `102 MiB` draft head |
-| `STRATA_NC_BATCH_DF2`, `STRATA_NC_BATCH_DF2_MAX_N`, `STRATA_NC_BATCH_DF2_DEPTH`, `STRATA_NC_BATCH_DF2_ADAPT` | `1`, `3`, `1`, `1` | Single-pass batched DFlash2 with EMA adaptive fallback |
+| `STRATA_NC_BATCH_DF2`, `STRATA_NC_BATCH_DF2_MAX_N`, `STRATA_NC_BATCH_DF2_DEPTH`, `STRATA_NC_BATCH_DF2_ADAPT`, `STRATA_NC_BATCH_DF2_PROBE` | `1`, `3`, `1`, `1`, `64` | Single-pass batched DFlash2 with EMA adaptive fallback & re-probe cadence |
+| `STRATA_NC_DF2_BATCH_L4_CTX`, `STRATA_NC_DF2_NO_PREFIX_MAX` | `8192`, `1024` | Batched DFlash2 L4 KV ring cap and short-prefix re-prefill threshold to keep DFlash2 active |
+| `STRATA_NC_BATCH_MTP`, `STRATA_NC_BATCH_MTP_MAX_N` | `0` (or `1` with `--mtp 1`), `3` | Concurrent greedy + lossless Leviathan stochastic MTP verify (switches to plain batch at `N >= 4`) |
 | `STRATA_NC_CPU_MXFP4_Q8` | `0` (Nano BF16) / `1` (FP8) | `0`: exact FP32 AVX-2 CPU dots; `1`: fast AVX2-Q8 CPU cold-expert dots |
 | `STRATA_NC_CPU_HT`, `STRATA_NC_CPU_SPIN_US` | `0`, `0` | Park HT sibling workers & disable spin burn (`0.0–0.5%` idle CPU) |
 | `STRATA_NC_NUMA_INTERLEAVE`, `STRATA_NC_PIN_HOST`, `STRATA_NC_MOE_TASK_CAP` | `2`, `0` (`1` Ternary), `8192` | Both-socket interleaved host arenas + global/wavefront CPU pools (Flash/Ternary) |
+| `STRATA_NC_PROMO_BUDGET`, `STRATA_NC_SPLIT_MODE`, `STRATA_NC_W2_FUSED` | `2`, `cost`, `0` | `T<32` decode promo rate cap/step, auto-splitter mode (`cost\|exp\|het4`), and opt-in fused `T=1` W2 |
 | `STRATA_NC_VISION_LAZY`, `STRATA_NC_GRP_OPT`, `STRATA_NC_TC_MODE` | `1`, `1`, `2` | Lazy ViT (`-4.6 GiB` startup RSS), shared-mem grouped MoE, `m128` TC prefill |
 | `STRATA_NC_API_KEY` | unset | Optional Bearer token auth for built-in HTTP server |
 
@@ -412,6 +420,7 @@ This repository pushes **mixed consumer GPUs** (`RTX 3060 12 GB Gen3 x16 + RTX 5
 | **NemoChonk `1M` BF16/FP8 Waves 1–7 & TernaryNet** | Zero-smem FP8 + shift-to-FP16 MXFP4 + exact-M BF16/U27_5/Q6_K GEMV (`93–95%` GDDR peak), `T=1..4` CUDA graphs, `M_tile=64` WMMA + BF16-TC DSA Indexer, `MIX_T=4096` scheduler, `next_read_rms` DFlash2 taps, two-pool `T3_2_D`/`U9_2_D` cache, and native external MTP | **`65.4–74.9 tok/s`** Nano FP8 / **`60.0 tok/s`** full BF16 / **`3,342.5 tok/s`** `300K` PF / **`31.4–34.3 tok/s`** Ternary-422B HTTP |
 | **True Per-NUMA RAM & Zero-Spin Pools** | `MPOL_BIND` per PCIe NUMA node, `ScopedNumaBind` DMA buffers, direct 2 MiB THP `mlock`, Core 0 reservation, HT parking (`CPU_HT=0`), and zero-spin CV idle sleep | **`0.0–0.5%` idle CPU**, **`VmSwap: 0 kB`** across 1M runs |
 | **Muse-Glimmer 1–8 GPU DP Partition** | Extends upstream Strata 1–2 GPU engine to `--gpus 1..8` with exact DP minimax fill-ratio layer splitting, all-pairs P2P + pinned bounce fallback, and cross-GPU DFlash-2 taps | **`27.3–29.3 GiB`** VRAM on 4 mixed GPUs, up to **`56.5 tok/s`** decode / **`471.9 tok/s`** PF |
+| **FastMaya Web UI, Accurate Telemetry & Live Monitor** | Wired across all 4 engines (`DS4`, `Hy4.1`, `NemoChonk`, `Muse-Glimmer`): accurate decode/prefill rates (excluding prefill-generated token #1), live Hy4 PP progress & `HY4_KV_GROW` VRAM bucket accounting (`9.04 GiB` 1M Q8 KV vs `5.17 GiB` base pool), official model sampling defaults (incl. `tencent/Hy4.1-flash` `temp=0.9, top_p=1.0, reasoning_effort=high`), OpenAI/Anthropic/Responses APIs, MCP tools, concurrent multi-chat streaming (`S0..SN`), and **Aurora / Ember / Midnight** + Light themes | Live 1-Hz prefill + decode sparklines, exact per-GPU VRAM maps, unlimited thinking headroom |
 
 ---
 
@@ -432,7 +441,7 @@ fast-multi-gpu-cpu-maya/
 │   ├── nemochonk/          #   Mistral 5 NemoChonk engine (strata-nemochonk)
 │   ├── glimmer/            #   Meta Muse-Glimmer 1.5 30B engine (strata-glimmer)
 │   ├── kernels/            #   Shared CUDA (EXL3, MMQ, GLM) & CPU (AVX-2/AVX-512) kernels
-│   └── core/, platform/, ngram/, spec/   # Runtime, memory pinning, n-gram & speculative policy
+│   └── core/, mm3/, platform/, ngram/, spec/   # Runtime, shared OS/sampler helpers, memory pinning, n-gram & speculative policy
 ├── serve/                  # OpenAI / Anthropic / Responses API HTTP server, telemetry & FastMaya Web UI
 ├── tools/
 │   ├── ds4/                #   DS4 packers (EXL3/GGUF/DSpark/DFly2/vision), pin_scales & 1M launchers
@@ -455,7 +464,7 @@ Requires **CMake >= 3.24**, **Ninja**, **CUDA Toolkit** (GCC `<= 13` as host com
 
 ```bash
 # 1. DeepSeek-V4.1-Flash (maya-ds4) and Hy4.1-Flash (maya-hy4)
-#    (Optional: -DMAYA_GGML_DIR=/path/to/llama.cpp to skip FetchContent; -DMAYA_BUILD_HY4_TESTS=ON for tests)
+#    (Optional: point MAYA_GGML_DIR at an existing llama.cpp checkout to skip FetchContent; add -DMAYA_BUILD_HY4_TESTS=ON for tests)
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-13 \
@@ -535,13 +544,13 @@ tools/hy4/start-hy4-1m-rampin.sh                # RAM-Engram
 ### Mistral 5 NemoChonk (`Nano-95B`, `Flash-422B`, `TernaryNet 422B`)
 
 ```bash
-# Nano-95B 1M (default: full native BF16 + DFlash2; presets: lowram | dflash2 | ternary | ternary-mtp)
+# Nano-95B 1M (default: full native BF16 + DFlash2; symlink: tools/nc/restart-nemochonk-1m.sh; presets: lowram | dflash2 | ternary | ternary-mtp)
 tools/nc/restart-nemochonk-1m-clean.sh
 tools/nc/start-nemochonk-1m-fast.sh dflash2       # FP8 + DFlash2 high-speed preset
 tools/nc/start-nemochonk-1m-fast.sh lowram        # ~29.5 GiB RSS preset
 tools/nc/start-nemochonk-1m-fast.sh ternary-mtp   # TernaryNet 422B GGUF + Wave 7 MTP
 
-# Flash-422B 1M (TTGAI pruned MXFP4/FP8; pass `lowcpu` for per-NUMA local pools)
+# Flash-422B 1M (TTGAI pruned MXFP4/FP8; symlink: tools/nc/restart-nemochonk-flash.sh; direct: tools/nc/start-nemochonk-flash-fast.sh [lowcpu])
 tools/nc/restart-nemochonk-flash-clean.sh
 tools/nc/restart-nemochonk-flash-clean.sh lowcpu
 ```
@@ -572,7 +581,8 @@ LLAMA_MIRROR_OUTPUT_WEIGHT=1 CUDA_DEVICE_ORDER=PCI_BUS_ID numactl --interleave=0
 
 1. **Unrolled streaming loads / stabilized CE DMA in `ds4_exl3_stream.cuh`**: live `2.9bpw` PCIe Gen3 x16 cards reach `3.7–4.8 GB/s` (vs ~12 GB/s theoretical) under 1×-unrolled `uint4` mapped-host loops; vectorizing/unrolling will unlock higher peer-stream bandwidth.
 2. **Keep DSpark drafter experts resident in VRAM (`DS4_DRAFT_VRAM`)**: eliminate the ~18.4% drafter expert picks currently falling back to the CPU lane on `2.9bpw`.
-3. **Multi-GPU CUDA Graphs & FP8 prefill on mixed-SM `strata-glimmer`**: extend single-GPU conditional loops and per-GPU SM-aware FP8/BF16 dispatch across heterogeneous `--gpus 2..8` rigs.
+3. **Upstream `v1.2.21` cherry-picks** (`c3ca271b` cache `DS4_IQ_AVX2` once, `1e5b51f9` multi-indexer key rows, `cbf1f90f` per-layer `ExpertStore` size classes / `DS4_STORE_PIN`).
+4. **Multi-GPU CUDA Graphs & FP8 prefill on mixed-SM `strata-glimmer`**: extend single-GPU conditional loops and per-GPU SM-aware FP8/BF16 dispatch across heterogeneous `--gpus 2..8` rigs.
 
 ---
 
