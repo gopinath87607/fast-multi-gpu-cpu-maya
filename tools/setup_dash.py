@@ -183,7 +183,7 @@ def speed(m: dict, width: int):
         badge += f" · {live['queued']} queued"
     lines.append(Text.assemble(("● ", tone), (badge, f"bold {tone}"), ("  " + what, MUTED)))
     lines.append(bar(frac, width))
-    ms = tn.get("ms_tok") if gen and tn else 1000 / rate if rate else None
+    ms = 1000 / rate if rate else (tn.get("ms_tok") if gen and tn and tn.get("ms_tok") else None)
     fresh = tn and tn.get("time") and time.time() - tn["time"] <= 30
     hit = tn.get("vram_hit") if fresh else last and last.get("hit_rate")
     used = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0) if state != "idle" else \

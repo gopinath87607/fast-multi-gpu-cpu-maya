@@ -303,7 +303,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
             std::printf("DONE %d %zu %.1f %.1f %s 0 0 %d 0 0\n", gen_cnt, ids.size(), pp_ms, tg_ms,
-                        eos_hit ? "eos" : "stop", reused);
+                        eos_hit ? "stop" : "length", reused);
             std::fflush(stdout);
         }
     }

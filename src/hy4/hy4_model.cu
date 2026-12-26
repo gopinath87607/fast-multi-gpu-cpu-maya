@@ -10697,7 +10697,8 @@ struct Model::Impl {
         double sum_owner_ms = 0.0, sum_peer_ms = 0.0;
         // HY4_DECODE_PEERS: zero-copy cold-expert offload to idle peer GPUs during T >= dec_min_T decode windows
         bool dec_on = false;
-        int dec_min_T = 2, dec_min_exps = 12, dec_min_cnt = 1, dec_x16 = 4, dec_x8 = 2;
+        int dec_min_T = 4, dec_min_exps = 16, dec_min_cnt = 1, dec_x16 = 4, dec_x8 = 2;
+        double dec_cpu_scale = 1.0;   // online EMA calibration of CPU lane speed vs analytical model
         int64_t dec_layers = 0, dec_gpu_exps = 0;
         double dec_cpu_ms = 0.0, dec_gpu_ms = 0.0;
     } pfs;
@@ -11381,21 +11382,21 @@ struct Model::Impl {
             const int gi = peers[(size_t) w];
             exp_peer_ms[(size_t) w] = ((double) l.blob / (std::max(1.0, G[(size_t) gi].h2d_gbs) * 1e6)) * 1.05;
         }
-        // Dynamic cost-balanced offload: only assign another expert to a peer GPU if its projected wall time
-        // stays <= 98% of the remaining CPU lane wall time (balances max_peer ~= cpu_ms without overshooting!).
+        // Dynamic cost-balanced offload: calibrate CPU lane speed online so max_peer stays strictly <= 92% of
+        // remaining CPU wall time (zero peer-overshoot stalls on small T or fast dual-socket AVX2 CPUs).
         const int n_bf16 = (l.tg == kBF16 ? 1 : 0) + (l.tu == kBF16 ? 1 : 0) + (l.td == kBF16 ? 1 : 0);
-        const double cpu_exp_ms = (double) l.blob / (85.0 * 1e6);
-        const double cpu_row_ms = n_bf16 >= 2 ? 0.025 : n_bf16 == 1 ? 0.016 : 0.007;
+        const double cpu_exp_ms = ((double) l.blob / (130.0 * 1e6)) * pfs.dec_cpu_scale;
+        const double cpu_row_ms = (n_bf16 >= 2 ? 0.022 : n_bf16 == 1 ? 0.014 : 0.006) * pfs.dec_cpu_scale;
         double est_cpu_ms = (double) cold.size() * cpu_exp_ms + (double) S.lane_entries.size() * cpu_row_ms;
-        constexpr double kPeerBaseMs = 0.30;
+        constexpr double kPeerBaseMs = 0.40;
         uint8_t on_peer[1024] = {};
         int assigned = 0;
-        const int max_offload = std::max(0, (int) cold.size() - std::max(6, pfs.dec_min_exps / 2));
+        const int max_offload = std::max(0, (int) cold.size() - std::max(8, pfs.dec_min_exps / 2));
         for (const ExpCnt& ec : cold) {
             if (ec.c < pfs.dec_min_cnt || assigned >= max_offload) break;
             const double ec_cpu_ms = cpu_exp_ms + (double) ec.c * cpu_row_ms;
             const double cpu_after = est_cpu_ms - ec_cpu_ms;
-            const double budget = cpu_after * 0.98;
+            const double budget = cpu_after * 0.92;
             const int enode = expert_numa_node(ec.e, nodes);
             int best_local = -1, best_any = -1;
             double best_local_t = 1e30, best_any_t = 1e30;
@@ -11517,6 +11518,10 @@ struct Model::Impl {
         pfs.dec_gpu_exps += assigned;
         pfs.dec_cpu_ms += cpu_ms;
         pfs.dec_gpu_ms += max_gpu_ms;
+        if (est_cpu_ms > 0.25 && cpu_ms > 0.1) {
+            const double ratio = std::max(0.4, std::min(2.5, (cpu_ms / est_cpu_ms) * pfs.dec_cpu_scale));
+            pfs.dec_cpu_scale = 0.90 * pfs.dec_cpu_scale + 0.10 * ratio;
+        }
         return 1;
     }
 
@@ -15686,7 +15691,8 @@ struct Model::Impl {
     // (HY4_PP) Model::forward's chunks pipelined: thread A's side - for chunk k its host part (win_begin), stage 0,
     // then the head of chunk k - 1; the last chunk's head after the loop, then the head's stream drained.  end and
     // st.tokens moved at the end past the chunks whose heads were seen done (ok_n)
-    bool pp_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+    bool pp_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                    const Model::ProgressFn& on_progress = {}) {
         const int E = g.n_embd, hc = g.hc;
         (void) hc;
         std::vector<int> cT, off;
@@ -15698,6 +15704,7 @@ struct Model::Impl {
         }
         const int N = (int) cT.size();
         int ok_n = 0;
+        bool cancelled = false;
         const double t_pp = now_s();
         {
             // (thread B made and published in one critical section with the quit check)
@@ -15768,6 +15775,10 @@ struct Model::Impl {
                     return false;
                 }
                 ok_n = k;
+                if (on_progress && !on_progress(off[(size_t) (k - 1)] + cT[(size_t) (k - 1)])) {
+                    cancelled = true;
+                    return false;
+                }
             }
             CK(cudaStreamWaitEvent(hg.s, pp.ev_out[k & 1], 0));
             int* const hp = pp.pos[k % 3];
@@ -15798,24 +15809,25 @@ struct Model::Impl {
                 return false;
             }
             ok_n = N;
+            if (on_progress && !on_progress(n)) cancelled = true;
             return true;
         };
         bool ok = run();
-        if (!ok) pp_failed(err);
+        if (!ok) pp_failed(cancelled ? "cancelled" : err);
         {
             std::unique_lock<std::mutex> lk(pp.mu);
             pp.cv.wait(lk, [&] { return pp.job_done == pp.job || !pp.b_live; });
-            if (pp.fail || pp.job_done != pp.job) ok = false;
-            if (!ok && !pp.err.empty()) err = pp.err;
+            if (!cancelled && (pp.fail || pp.job_done != pp.job)) ok = false;
+            if (!ok && !cancelled && !pp.err.empty()) err = pp.err;
         }
-        if (!ok) {
+        if (!ok || cancelled) {
             for (int gi : {pp.g0, pp.g1}) {
                 Gpu& gq = G[(size_t) gi];
                 cudaSetDevice(gq.dev);
                 cudaStreamSynchronize(gq.s);
             }
             cudaSetDevice(hg.dev);
-            if (err.empty()) err = "PP: stopped";
+            if (!cancelled && err.empty()) err = "PP: stopped";
         }
         pp_live.store(false);
         eg_wslot = 0;
@@ -15833,6 +15845,7 @@ struct Model::Impl {
             end = cp0[(size_t) k] + cT[(size_t) k];
             st.tokens += cT[(size_t) k];
         }
+        if (cancelled) return true;
         // (HY4_PP: the serial path hashes a window's logits in window(), the wrapper this forward does not go
         //  through - the last chunk's `want` rows (the only chunk with want > 0, as the serial loop's last window)
         //  fed to the same HY4_LOGIT_HASH hook, the same rows in the same order, so PP0 and PP1 print the same hash
@@ -16066,7 +16079,8 @@ struct Model::Impl {
         });
     }
 
-    bool pp_numa_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+    bool pp_numa_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                         const Model::ProgressFn& on_progress = {}) {
         if (!arena_borrow_release(err)) return false;
         if (grow_cap < o.max_ctx && !grow_fit(pos0 + n, err)) return false;
         eg_pipe_cancel_and_drain();
@@ -16293,6 +16307,8 @@ struct Model::Impl {
         };
 
         // Stage 1 thread (Socket n1, GPUs g1_list + head)
+        std::atomic<bool> cancelled{false};
+        std::atomic<int> s1_done_cnt{0};
         std::thread s1_th([&] {
             t_pp_stage = 1;
             unpin_this_thread();
@@ -16305,6 +16321,12 @@ struct Model::Impl {
                     pp_numa_failed(e1);
                     break;
                 }
+                s1_done_cnt.store(k + 1, std::memory_order_release);
+                if (on_progress && !on_progress(off[(size_t) k] + cT[(size_t) k])) {
+                    cancelled.store(true, std::memory_order_release);
+                    pp_numa_failed("cancelled");
+                    break;
+                }
             }
         });
 
@@ -16312,11 +16334,12 @@ struct Model::Impl {
         t_pp_stage = 0;
         std::string e0;
         bool ok = true;
-        for (int k = 0; k < N && ok; ++k) {
+        for (int k = 0; k < N && ok && !cancelled.load(std::memory_order_acquire); ++k) {
             if (k >= 3 && !pp_numa_wait(ppn.s1_done, k - 3)) {
                 ok = false;
                 break;
             }
+            if (cancelled.load(std::memory_order_acquire)) break;
             const int T = cT[(size_t) k];
             const int64_t p0 = cp0[(size_t) k];
             const int* cids = ids + off[(size_t) k];
@@ -16345,14 +16368,16 @@ struct Model::Impl {
                 break;
             }
         }
-        if (ok) ppn.s0_all_done.store(true, std::memory_order_release);
-        if (!ok) pp_numa_failed(e0);
+        const bool was_cancelled = cancelled.load(std::memory_order_acquire);
+        if (ok && !was_cancelled) ppn.s0_all_done.store(true, std::memory_order_release);
+        if (!ok && !was_cancelled) pp_numa_failed(e0);
         if (s1_th.joinable()) s1_th.join();
         if (eg_th.joinable()) eg_th.join();
         ppn.live.store(false, std::memory_order_release);
         sh[0].eg_slot = sh[0].eg_chunk = 0;
         sh[1].eg_slot = sh[1].eg_chunk = 0;
-        if (ppn.fail) {
+        const bool final_cancelled = cancelled.load(std::memory_order_acquire);
+        if (!final_cancelled && ppn.fail) {
             ok = false;
             err = !ppn.err.empty() ? ppn.err : (!e0.empty() ? e0 : "HY4_PP_NUMA failed");
         }
@@ -16365,6 +16390,18 @@ struct Model::Impl {
         st.streamed += s1.streamed;
         st.stream_ms += s1.stream_ms;
         s1 = Stats();
+        if (final_cancelled) {
+            for (Gpu& gq : G) {
+                cudaSetDevice(gq.dev);
+                cudaStreamSynchronize(gq.s);
+            }
+            cudaSetDevice(G[(size_t) head_gpu].dev);
+            const int dc = s1_done_cnt.load(std::memory_order_acquire);
+            const int done_n = dc > 0 ? off[(size_t) (dc - 1)] + cT[(size_t) (dc - 1)] : 0;
+            end = pos0 + done_n;
+            st.tokens += done_n;
+            return true;
+        }
         if (!ok) {
             for (Gpu& gq : G) {
                 cudaSetDevice(gq.dev);
@@ -17921,7 +17958,8 @@ void Model::prefetch_engram(const int* all_ids, size_t total_len, int64_t next_p
     m->eg_pipe_set_hint(all_ids, total_len, next_pos0, next_n);
 }
 
-bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                    const ProgressFn& on_progress) {
     if (n <= 0) {
         err = "an empty forward";
         return false;
@@ -17968,17 +18006,25 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
         m->eg_pipe_cancel_and_drain();
-        if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
+        if (!m->pp_forward(ids, n, pos0, want, logits_out, err, on_progress)) {
             m->name_fault(err);
             return false;
         }
-        done = n;
+        done = (int) std::max<int64_t>(0, m->end - pos0);
+        if (done < n) {
+            m->hot.rec = false;
+            return true;
+        }
     } else if (m->pp_numa_would(n)) {
-        if (!m->pp_numa_forward(ids, n, pos0, want, logits_out, err)) {
+        if (!m->pp_numa_forward(ids, n, pos0, want, logits_out, err, on_progress)) {
             m->name_fault(err);
             return false;
         }
-        done = n;
+        done = (int) std::max<int64_t>(0, m->end - pos0);
+        if (done < n) {
+            m->hot.rec = false;
+            return true;
+        }
     } else {
         // Short-prompt warm micro-windows (17 <= n <= HY4_SHORT_WIN_MAX, default 64): process in <= W token windows
         // for continuations (pos0 > 0) or tiny prompts (n <= 24) when HY4_ARENA_BORROW is already warm, avoiding an

@@ -1534,7 +1534,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::string out = "STAT";
         char b[160];
         std::snprintf(b, sizeof b, " tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f ram=%.3f promo=%.3f engram_ms=%.3f",
-                      ms > 0 ? 1000.0 * (double) produced / ms : 0.0, produced > 0 ? ms / (double) produced : 0.0,
+                      (produced > 0 && ms > 0) ? 1000.0 * (double) produced / ms : 0.0,
+                      produced > 0 ? ms / (double) produced : 0.0,
                       ex > 0 ? 1.0 - (cx + sx + hx) / ex : 1.0, cx / fed, (double) (s.ram_experts - s_dec.ram_experts) / fed,
                       (double) (s.swaps - s_dec.swaps) / fed, (s.engram_ms - s_dec.engram_ms) / fed);
         out += b;
@@ -2176,8 +2177,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const maya::ds4::Stats s0 = P.s0;
         const size_t from = P.from;
         std::string err;
-        const double t1 = now_ms();
-        const maya::ds4::Stats sd = m.stats();   // (the decode's own counters: STAT lines, DONE's hit fields)
         long long produced = 0;
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
@@ -2200,6 +2199,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         maya::ds4::LogprobRow tok_lp;
         std::vector<maya::ds4::LogprobRow> got_lp;
         if (r.logprobs >= 0) tok_lp = lp_take(m, 1).back();
+        const double t1 = now_ms();
+        const maya::ds4::Stats sd = m.stats();   // (the decode's own counters: STAT lines, DONE's hit fields)
         if (lk) lk->start(m.tokens());
         const long long lk_w0 = lk ? lk->windows : 0, lk_o0 = lk ? lk->offered : 0, lk_a0 = lk ? lk->accepted : 0,
                         lk_t0 = lk ? lk->trusted : 0;
@@ -2209,7 +2210,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const maya::ds4::Stats s_dec = m.stats();
         const long long io_dec = io_read_bytes();
         auto stat_line = [&]() {
-            std::printf("%s\n", stat_text(t1, s_dec, io_dec, produced, d_off, d_acc).c_str());
+            std::printf("%s\n", stat_text(t1, s_dec, io_dec, std::max(0LL, produced - 1), d_off, d_acc).c_str());
         };
         // (#363: the budget was the GLM engine's only - DeepSeek reasoned past it to max_tokens.  A round never runs
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
@@ -2310,7 +2311,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts\n",
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
-                     t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
+                     (produced > 1 && t2 > t1) ? 1000.0 * (double) (produced - 1) / (t2 - t1) : 0.0,
                      s.experts > s0.experts ? 100.0 * (double) (s.cpu_experts - s0.cpu_experts) / (double) (s.experts - s0.experts)
                                             : 0.0);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept (DSpark %lld of %lld); %s\n",
@@ -2435,7 +2436,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         long long lk_owner = -1;           // the request the prompt lookup's history follows (its rounds alone)
         // the Monitor's counters: over everything written since the engine was last idle
         double busy_t1 = 0;
-        long long busy_n = 0, busy_io = -1;
+        long long busy_n = 0, busy_dec_n = 0, busy_io = -1;
         maya::ds4::Stats busy_s;
         // the turns' totals since the start (#1352), by how many answers shared them: a round's tokens and time by
         // the answers in it as it starts (dec_*_<n>), a piece of a prompt's tokens and time by the answers running
@@ -2524,7 +2525,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          "DSpark %lld of %lld)\n",
                          a.r.rid, a.r.ids.size(), a.P.from, a.r.ids.size() - a.P.from, a.t1 - a.P.t0,
                          a.t1 > a.P.t0 ? 1000.0 * (double) (a.r.ids.size() - a.P.from) / (a.t1 - a.P.t0) : 0.0,
-                         a.produced, t2 - a.t1, t2 > a.t1 ? 1000.0 * (double) a.produced / (t2 - a.t1) : 0.0, acts.size(),
+                         a.produced, t2 - a.t1,
+                         (a.produced > 1 && t2 > a.t1) ? 1000.0 * (double) (a.produced - 1) / (t2 - a.t1) : 0.0,
+                         acts.size(),
                          a.d_acc, a.d_off, a.d_acc - a.lk_acc, a.d_off - a.lk_off);
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
@@ -2536,14 +2539,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
             a.reading = false;
-            a.t1 = now_ms();
-            a.sd = m.stats();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
             penalties(a.r);
             m.set_logprobs(a.r.logprobs);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
+            a.t1 = now_ms();
+            a.sd = m.stats();
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
@@ -2670,6 +2673,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (acts.empty()) {
                 busy_t1 = now_ms();
                 busy_n = 0;
+                busy_dec_n = 0;
                 busy_s = m.stats();
                 busy_io = io_read_bytes();
             }
@@ -2807,6 +2811,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     beat();
                     ++a.produced;
                     ++busy_n;
+                    if (a.produced > 1) ++busy_dec_n;
                     if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
@@ -2831,7 +2836,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
             }
             if (busy_n / 8 != n0 / 8) {   // the Monitor's line, every 8 tokens of all of them
-                std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
+                std::string st = stat_text(busy_t1, busy_s, busy_io, busy_dec_n, 0, 0);
                 st += " active=" + std::to_string(acts.size()) + turns_text();
                 std::printf("%s\n", st.c_str());
             }
@@ -3213,7 +3218,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return;
             }
             if (busy_t1 > 0) {   // (idle again: the totals as they end, #1352 - the last STAT can be up to 7 tokens old)
-                std::printf("%s active=0%s\n", stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0).c_str(),
+                std::printf("%s active=0%s\n", stat_text(busy_t1, busy_s, busy_io, busy_dec_n, 0, 0).c_str(),
                             turns_text().c_str());
                 std::fflush(stdout);
                 busy_t1 = 0;

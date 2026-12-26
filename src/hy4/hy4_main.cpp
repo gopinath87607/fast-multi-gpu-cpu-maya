@@ -1465,37 +1465,56 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         }();
         const bool alone = r.ids.size() - from > 1 && last_alone;
         const size_t body = alone ? r.ids.size() - 1 : r.ids.size();
-        // (HY4_PP: a body of more than a chunk that Model::forward would pipeline reads in one forward, its chunks
-        //  overlapped over the two GPUs, then the last token alone as before; cancel looked at before and after it -
-        //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
+        // (HY4_PP / HY4_PP_NUMA: a body of more than a chunk that Model::forward pipelines runs in one forward,
+        //  streaming live per-chunk PP progress and checking STOP between chunks cleanly)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
         for (size_t a = from; !cancel && a < r.ids.size();) {
-            const int T = pp_body && a == from ? (int) (body - from)
-                                               : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
+            const bool run_pp = pp_body && a == from;
+            const int T = run_pp ? (int) (body - from)
+                                 : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
             const bool last = a + (size_t) T == r.ids.size();
             if (!pp_body && T > hy4::k::kMaxWin && a + (size_t) T < body) {
                 const size_t next_a = a + (size_t) T;
                 const int next_T = (int) std::min<size_t>((size_t) C, body - next_a);
                 if (next_T > 0) m.prefetch_engram(r.ids.data(), body, (int64_t) next_a, next_T);
             }
-            if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
+            size_t pp_done = 0;
+            hy4::Model::ProgressFn on_pp;
+            if (run_pp) {
+                on_pp = [&](int done_toks) -> bool {
+                    pp_done = (size_t) done_toks;
+                    const size_t cur_a = a + pp_done;
+                    const double ms = now() * 1e3 - t0;
+                    std::printf("PP %zu %zu %.1f %.1f %zu\n", cur_a, r.ids.size(), ms,
+                                ms > 0 ? 1000.0 * (double) (cur_a - from) / ms : 0.0, from);
+                    std::fflush(stdout);
+                    if (in.stop.load()) {
+                        cancel = true;
+                        return false;
+                    }
+                    return true;
+                };
+            }
+            if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err, on_pp)) {
                 ok = false;
                 break;
             }
-            state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) a + T);
-            a += (size_t) T;
-            const double ms = now() * 1e3 - t0;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0,
-                        from);
-            std::fflush(stdout);
+            const size_t step_n = run_pp ? pp_done : (size_t) T;
+            state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) (a + step_n));
+            a += step_n;
+            if (!run_pp) {
+                const double ms = now() * 1e3 - t0;
+                std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms,
+                            ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from);
+                std::fflush(stdout);
+            }
             if (in.stop.load() && !last) {
                 cancel = true;
                 break;
             }
         }
         dirty = true;   // (the caches' conversation is a new one now)
-        const double t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
             done_cancel(r.ids.size());
@@ -1505,7 +1524,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         if (cancel) {
-            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), t1 - t0, from);
+            const double t_cancel = now() * 1e3;
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), t_cancel - t0, from);
             std::fflush(stdout);
             m.set_images({});
             continue;
@@ -1516,6 +1536,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const char* finish = "length";
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
         int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+        // Decode clock starts right after token #1 (from prefill logits) is sampled, so t2 - t1 measures tokens 2..N.
+        const double t1 = now() * 1e3;
         long long d_off = 0, d_acc = 0;
         // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
         // experts run, those of them on the CPU lane, the host's n-gram gathers
@@ -1526,17 +1548,19 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         extra.need = need;
         auto stat_line = [&]() {
             const double ms = now() * 1e3 - t1;
+            const long long dec_n = std::max(0LL, produced - 1);
             const long long d_ex = (long long) m.stats().experts - ex0;
             const long long d_cpu = (long long) m.stats().cpu_experts - cpu0;
             const double d_eg = m.stats().engram_ms - eg0;
-            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f vram_used=%d", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
-                        produced > 0 ? ms / (double) produced : 0.0,
+            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f vram_used=%d",
+                        (dec_n > 0 && ms > 0) ? 1000.0 * (double) dec_n / ms : 0.0,
+                        dec_n > 0 ? ms / (double) dec_n : 0.0,
                         d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
-                        produced > 0 ? (double) d_cpu / (double) produced : 0.0,
+                        dec_n > 0 ? (double) d_cpu / (double) dec_n : 0.0,
                         m.active_vram_experts());
             if (d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) d_acc / (double) d_off, d_acc,
                                        d_off);
-            std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
+            std::printf(" engram_ms=%.3f\n", dec_n > 0 ? d_eg / (double) dec_n : 0.0);
         };
         const float floor = r.conf >= 0.0f ? r.conf : floor0;
         std::vector<int> drafts;
@@ -1759,7 +1783,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const double t2 = now() * 1e3;
         // (its last two: the routed experts the answer ran in VRAM, of all it ran - the web app's VRAM hit)
         const long long d_ex = (long long) m.stats().experts - ex0, d_cpu = (long long) m.stats().cpu_experts - cpu0;
-        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
+        const double dec_ms = produced > 1 ? (t2 - t1) : 0.0;
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, dec_ms,
                     finish, d_acc, d_off, from, std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
         std::fflush(stdout);
         {
@@ -1774,8 +1799,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      "maya hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
                      "in %.0f ms (%.2f tok/s)\n",
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
-                     t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
-                     t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
+                     t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, dec_ms,
+                     (produced > 1 && dec_ms > 0.0) ? 1000.0 * (double) (produced - 1) / dec_ms : 0.0);
     }
     slots.finish(state, held, dirty);   // (QUIT: the kept conversations to the folder before the engine ends)
     return 0;

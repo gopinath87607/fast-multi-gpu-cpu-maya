@@ -72,8 +72,9 @@ function Throughput({m}) {
   const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
   const gen = live.state === "generating";
   const readingNow = live.state === "reading" || (!!live.prefilling && live.prompt_total > 0);
-  const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
-  const speed = many ? (live.tok_s != null ? live.tok_s : (h.tok_s || []).at(-1)) : gen ? live.tok_s : last ? last.decode_tok_s : null;
+  const many = (live.writing || 0) > 1;          // several answers decoding at once (--parallel): their total, the graph's newest point
+  const speed = many ? (live.tok_s != null ? live.tok_s : (h.tok_s || []).at(-1))
+    : gen ? live.tok_s : live.state === "reading" ? null : last && last.decode_tok_s > 0 ? last.decode_tok_s : null;
   // prefill: the engine's rate over the tokens it read (not the reused prefix): the peak of the reading this page saw
   // (prefillPeak), else live while a request runs, else the last request's final rate
   const pk = prefillPeak(m);
@@ -84,8 +85,8 @@ function Throughput({m}) {
   const pwhat = readingNow ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
-  //  step time: their total rate is not one answer's pace)
-  const ms = many && tn && tn.ms_tok ? tn.ms_tok : speed ? 1000 / speed : null;
+  //  fresh per-token pace: their total rate is not one answer's pace)
+  const ms = many && fresh && tn.ms_tok > 0 ? tn.ms_tok : speed > 0 ? 1000 / speed : null;
   const hit = fresh && tn.vram_hit != null ? 100 * tn.vram_hit : last && last.hit_rate != null ? 100 * last.hit_rate : null;
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
@@ -732,9 +733,10 @@ function totalsLine(t, lg = {}) {
               : tools ? ` · loop guard: ${tools}` : lg.on === false ? " · loop guard off" : "";
   const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
   const read = t.prompt_tokens - t.reused;
-  // (every request's tokens over all their time: a mean over the requests, not the last one's - Throughput's figures)
+  // (every request's decoded tokens over all their decode time: a mean over the requests, not the last one's - Throughput's figures)
   const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s overall` : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s overall` : "";
+  const decTok = t.decoded_tokens != null ? t.decoded_tokens : t.output_tokens;
+  const oSpeed = t.decode_ms > 0 && decTok > 0 ? ` at ${fmt(decTok / (t.decode_ms / 1000), 1)} tok/s overall` : "";
   // (the requests' count is the hero's Requests served)
   return `Since ${since}: ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ${fmt(t.output_tokens)} written${oSpeed}${loops}`;
 }
@@ -768,7 +770,7 @@ function Requests({m}) {
             ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
               ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}</td>
           <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
-          <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
+          <td class="strong">${r.decode_tok_s > 0 ? fmt(r.decode_tok_s, 1) : "–"}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
           <td title=${sTip}>${sOff > 0 ? `${Math.round((100 * sAcc) / sOff)}%` : "–"}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
       }) : html`<tr><td colspan="10" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")

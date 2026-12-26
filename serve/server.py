@@ -332,7 +332,7 @@ class MockEngine:
             if self.tok_s:
                 time.sleep((0.8 + 0.4 * ((t * 7919 + self._runs * 104729) % 101) / 100) / self.tok_s)   # (uneven)
                 if i == len(steps) - 1:                 # (its DONE, before the last token: the server stops there)
-                    self.last = {"generated": i + 1, "decode_ms": (time.time() - t0) * 1000,
+                    self.last = {"generated": i + 1, "decoded_tokens": i + 1, "decode_ms": (time.time() - t0) * 1000,
                                  "prompt_ms": len(ids) * 0.5, "reused": 0}
             if n_top is not None:
                 t = LpToken(t)
@@ -1642,8 +1642,9 @@ class StrataEngine:
 
     def _parse_done(self, line):
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        gen = int(f[1])
+        self.last = {"generated": gen, "decoded_tokens": max(0, gen - 1), "prompt_tokens": int(f[2]),
+                     "prompt_ms": float(f[3]), "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
@@ -3394,7 +3395,12 @@ class RequestStat:
 
     def __init__(self):
         self.first_token = None
+        self.generated = 0
         self.spec_off = False                           # it asked for no drafting (spec=1)
+        self.paused_at = None                           # non-None during continuation prefills or fair-slice waits
+        self.paused_s = 0.0                             # cumulative non-decode pause seconds since first_token
+        self.last_burst_t = None                        # timestamp of the previous distinct token burst
+        self.last_step_dt = 0.0                         # cadence between bursts (for stall detection)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -3402,27 +3408,65 @@ class RequestStat:
         self.base = None
         self.samples.clear()
 
+    def pause(self, now):
+        """Pause decode clocks while a continuation prefill or fair-slice queue wait runs."""
+        if self.first_token is not None and self.paused_at is None:
+            self.paused_at = now
+        self.clear()
+
+    def resume(self, now):
+        """Resume decode clocks when tokens start arriving again after a pause."""
+        if self.paused_at is not None:
+            self.paused_s += max(0.0, now - self.paused_at)
+            self.paused_at = None
+            self.last_burst_t = now
+
     def _slide(self, now):
         while self.samples and self.samples[0][0] <= now - RATE_WINDOW_S:
             self.base = self.samples.popleft()
 
     def note(self, now, n):
+        self.resume(now)
+        self.generated = n
+        if self.last_burst_t is None:
+            self.last_burst_t = now
+        elif now - self.last_burst_t >= 0.01:
+            dt = now - self.last_burst_t
+            self.last_step_dt = dt if self.last_step_dt <= 0.0 else (0.7 * self.last_step_dt + 0.3 * dt)
+            self.last_burst_t = now
         self.samples.append((now, n))
         self._slide(now)
 
     def tok_s(self, now) -> float:
-        """From `base` (the last sample at or before now - RATE_WINDOW_S) to the newest.  Measuring from the first
-        sample INSIDE the window read a burst after a long quiet stretch (tokens held up, then sent at once) as its size
-        over a fraction of a second - a 300-token burst and a token 0.3 s later read ~1000 tok/s.  Younger than
-        RATE_MIN_SPAN_S: the mean so far, span floored."""
-        self._slide(now)
-        start = self.base or (self.samples[0] if self.samples else None)
-        if start is None:
+        """Rolling decode rate over RATE_WINDOW_S, excluding the prefill-produced first token and decaying smoothly
+        if decoding stalls instead of freezing or spiking on old bursts."""
+        if self.paused_at is not None:
             return 0.0
-        t1, n1 = self.samples[-1] if self.samples else self.base
-        if t1 - start[0] >= RATE_MIN_SPAN_S:
-            return max(0.0, (n1 - start[1]) / (t1 - start[0]))
-        return (n1 - start[1] + 1) / max(RATE_MIN_SPAN_S, now - start[0])
+        self._slide(now)
+        if not self.samples:
+            return 0.0
+        start = self.base or self.samples[0]
+        t1, n1 = self.samples[-1]
+        dn = max(0, n1 - start[1])
+        if dn <= 0:
+            return 0.0
+        gap = max(0.0, now - t1)
+        grace = max(1.0, min(RATE_WINDOW_S, 2.0 * self.last_step_dt))
+        if gap <= grace and t1 - start[0] >= RATE_MIN_SPAN_S:
+            return dn / (t1 - start[0])
+        return dn / max(RATE_MIN_SPAN_S, now - start[0])
+
+    def active_decode_s(self, now) -> float:
+        if self.first_token is None:
+            return 0.0
+        end = self.paused_at if self.paused_at is not None else now
+        return max(0.0, end - self.first_token - self.paused_s)
+
+    def mean_tok_s(self, now) -> float:
+        """Whole-request mean decode speed (tokens 2..N over active decode time, excluding prefill token #1 & pauses)."""
+        if self.first_token is None or self.generated < 2:
+            return 0.0
+        return (self.generated - 1) / max(RATE_MIN_SPAN_S, self.active_decode_s(now))
 
 
 class Service:
@@ -3456,7 +3500,7 @@ class Service:
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
-                       "prompt_ms": 0.0, "decode_ms": 0.0,
+                       "decoded_tokens": 0, "prompt_ms": 0.0, "decode_ms": 0.0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -4421,13 +4465,11 @@ class Service:
             self.totals["peak_decode"] = {"tok_s": tok_s, "tokens": tokens, "time": when}
 
     def _tok_s_mean(self):
-        """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
+        """The whole-request mean since the first token (excluding prefill token #1 and continuation pauses)."""
         with self.status_lock:
-            s = dict(self.status)
+            busy = bool(self.status.get("busy"))
             r = self.latest_request if self.latest_request in self.current_requests else None
-        if not s.get("busy") or r is None:
-            return 0.0
-        return s["generated"] / max(1e-6, time.time() - r.first_token)
+            return r.mean_tok_s(time.time()) if busy and r is not None else 0.0
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
@@ -4565,7 +4607,7 @@ class Service:
             ("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt read throughput in tokens/s",
              prompt_n / prompt_s if prompt_s else 0),
             ("llamacpp:predicted_tokens_seconds", "gauge", "Average generation throughput in tokens/s",
-             t["output_tokens"] / decode_s if decode_s else 0),
+             t.get("decoded_tokens", t["output_tokens"]) / decode_s if decode_s else 0),
             ("llamacpp:requests_processing", "gauge", "Requests running", max(active, int(bool(s.get("busy"))))),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
             ("maya:requests_total", "counter", "Requests finished", t["requests"]),
@@ -5051,22 +5093,24 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0):
+    def _progress(self, last_print, every=1.0, stat=None, n=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
             s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
+            req = stat if stat is not None else self.latest_request
+            r = req if req in self.current_requests else None
+            rate = r.mean_tok_s(now) if r is not None else 0.0
         el = now - s.get("started", now)
         if r is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
-            rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            shown_n = n if n is not None else s["generated"]
+            print(f"[maya] {s['phase']}: {shown_n} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -5485,147 +5529,172 @@ class Service:
         # the server's own close is not made inside the call
         end_also = (sampling or {}).get("_think_end_also")
         tail_text = ""
-        while True:
-            last0 = getattr(self.engine, "last", None)
-            if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
-                smp = {**(smp or {}), "_starts": openings_left(starts0, produced)}
-            smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
-            gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
-                self.engine.generate(cur, n_call, smp_call, cancel)
-            slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
-            act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
-            try:
-                for t in gen:
-                    if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
-                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x / Hy4: the next history in these ids)
-                    if guard is None:
-                        yield t
-                    elif t is None:
-                        yield None
-                    if t is None:
-                        continue
-                    produced.append(t)
-                    if soft_text is not None:
-                        if t == think_end or (t == end_also and end_also is not None):
-                            soft_text = None            # (closed: by the model, the engine's budget, or a call)
-                        else:
-                            tail_text = (tail_text + (soft_text(t) or ""))[-16:]
-                            if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
-                                closed = True
+        first_prefill_rate = None
+        first_progress = None
+        try:
+            while True:
+                last0 = getattr(self.engine, "last", None)
+                is_cont = bool(segments)
+                if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
+                    smp = {**(smp or {}), "_starts": openings_left(starts0, produced)}
+                smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+                gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
+                    self.engine.generate(cur, n_call, smp_call, cancel)
+                slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+                act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+                try:
+                    for t in gen:
+                        if not is_cont:
+                            pr_rate = getattr(self.engine, "prefill_tok_s_mean", None)
+                            if pr_rate is not None:
+                                first_prefill_rate = pr_rate
+                            pr_cur = getattr(self.engine, "progress", None)
+                            if pr_cur is not None:
+                                first_progress = pr_cur
+                        elif first_prefill_rate is not None:
+                            # Continuation calls (thinking-budget close, loop guard, fair slice) only prefill a tiny
+                            # boundary token; keep the request's own prompt prefill rate & reuse visible in /metrics.
+                            self.engine.prefill_tok_s_mean = first_prefill_rate
+                            if first_progress is not None:
+                                self.engine.progress = first_progress
+                        if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
+                            self._note_written(ids, produced + [t], emb)   # (Qwen3.x / Hy4: the next history in these ids)
+                        if guard is None:
+                            yield t
+                        elif t is None:
+                            yield None
+                        if t is None:
+                            continue
+                        produced.append(t)
+                        if soft_text is not None:
+                            if t == think_end or (t == end_also and end_also is not None):
+                                soft_text = None            # (closed: by the model, the engine's budget, or a call)
+                            else:
+                                tail_text = (tail_text + (soft_text(t) or ""))[-16:]
+                                if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
+                                    closed = True
+                        if guard is not None:
+                            got += 1
+                            act = guard.push(t, len(produced)) if not closed else None
+                            if act is not None:
+                                break                       # (gen.close(): STOP + drain, still holding the FIFO)
+                            while sent < len(produced) - (guard.hold if not closed else 0):
+                                sent += 1
+                                yield produced[sent - 1]
+                        if closed:
+                            break                           # (gen.close(): STOP + drain, still holding the FIFO)
+                        if t0 is None:
+                            t0 = time.monotonic()
+                        if slice_s > 0 and not pausing and not emb and not self.stopping and len(produced) < max_new \
+                                and self.fifo.waiting() and time.monotonic() - t0 >= slice_s \
+                                and self.fifo.claim_yield(slice_s):     # (one runner a waiter, not every runner)
+                            claimed = True
+                            if getattr(self.engine, "can_pause", False):
+                                # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
+                                # before its DONE go to the client as usual, so the next prompt continues that state
+                                self.engine.pause(keep=len(cur) == len(ids))   # its first slice
+                                pausing = True
+                            else:
+                                cut = True
+                                break
+                    if pausing:
+                        done = getattr(self.engine, "last", None)
+                        cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
+                finally:
+                    gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
+                    if claimed and not (cut and not closed and act is None):
+                        self.fifo.unclaim_yield()           # (it ends, or goes on some other way: no place given up)
+                    fresh = getattr(self.engine, "last", None)
+                    if fresh is not None and fresh is not last0:
+                        segments.append(fresh)
+                if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
+                    later = len(produced) - soft
+                    canon = self._closed_as_rendered(ids, produced, think_end)
+                    if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
+                        produced[:] = canon
+                    else:
+                        produced.append(think_end)
+                    sent = len(produced)
+                    soft_text = None
+                    yield think_end
                     if guard is not None:
-                        got += 1
-                        act = guard.push(t, len(produced)) if not closed else None
-                        if act is not None:
-                            break                       # (gen.close(): STOP + drain, still holding the FIFO)
-                        while sent < len(produced) - (guard.hold if not closed else 0):
-                            sent += 1
-                            yield produced[sent - 1]
-                    if closed:
-                        break                           # (gen.close(): STOP + drain, still holding the FIFO)
-                    if t0 is None:
-                        t0 = time.monotonic()
-                    if slice_s > 0 and not pausing and not emb and not self.stopping and len(produced) < max_new \
-                            and self.fifo.waiting() and time.monotonic() - t0 >= slice_s \
-                            and self.fifo.claim_yield(slice_s):     # (one runner a waiter, not every runner)
-                        claimed = True
-                        if getattr(self.engine, "can_pause", False):
-                            # PAUSE: the engine keeps the state with what it wrote; the tokens it still writes
-                            # before its DONE go to the client as usual, so the next prompt continues that state
-                            self.engine.pause(keep=len(cur) == len(ids))   # its first slice
-                            pausing = True
-                        else:
-                            cut = True
-                            break
-                if pausing:
-                    done = getattr(self.engine, "last", None)
-                    cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
-            finally:
-                gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
-                if claimed and not (cut and not closed and act is None):
-                    self.fifo.unclaim_yield()           # (it ends, or goes on some other way: no place given up)
-                fresh = getattr(self.engine, "last", None)
-                if fresh is not None and fresh is not last0:
-                    segments.append(fresh)
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
-                canon = self._closed_as_rendered(ids, produced, think_end)
-                if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
-                    produced[:] = canon
-                else:
-                    produced.append(think_end)
-                sent = len(produced)
-                soft_text = None
-                yield think_end
-                if guard is not None:
-                    guard.thinking_closed(produced)
-                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{later} tokens later; answering", flush=True)
-                if cancel.is_set() or self.stopping:
-                    break
-                cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
-                continue
-            if act is not None:                         # a loop: what is kept, then on from there - or the end
-                del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
-                if act.kind == loop_guard.CLOSE_THINKING:
-                    produced.append(guard.think_end)
-                guard.resume(produced, act)
-                self._loop_noted(act, len(produced))
-                if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
-                    break
-                cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
-                continue
-            if not cut:
-                if guard is not None and n_call < left and got >= n_call and produced[-1] not in self.stop_ids \
-                        and not cancel.is_set() and not self.stopping:
-                    # the guard's penalty ended that call: on with the request's own sampling, still holding the FIFO
+                        guard.thinking_closed(produced)
+                    print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
+                          f"{later} tokens later; answering", flush=True)
+                    if cancel.is_set() or self.stopping:
+                        break
+                    with self.status_lock:
+                        stat.pause(time.time())
                     cur, left = list(ids) + produced, max_new - len(produced)
                     smp = self._resumed_sampling(sampling, produced)
                     continue
-                break
-            with self.status_lock:
-                mine = dict(self.status)
-                stat.clear()                            # queued again: not decoding, so no part of the live rate
-                self.active -= 1
-                hold[1] = False
-                self.status["busy"] = self.active > 0
-                self.status["queued"] += 1
-            waiting = self.fifo.waiting()
-            place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
-            hold[0] = False
-            print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
-                  f"({waiting} waiting); this one continues after it", flush=True)
-            try:
-                while not self.fifo.wait_turn(place, timeout=0.1):
-                    if cancel.is_set() or self.stopping:
-                        return
-                    yield None                          # keeps the client's watchdog calm while queued again
-                hold[0] = True
-            finally:
-                if not hold[0]:                         # the client went away while queued again
-                    self.fifo.leave(place)
+                if act is not None:                         # a loop: what is kept, then on from there - or the end
+                    del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
+                    if act.kind == loop_guard.CLOSE_THINKING:
+                        produced.append(guard.think_end)
+                    guard.resume(produced, act)
+                    self._loop_noted(act, len(produced))
+                    if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
+                        break
+                    with self.status_lock:
+                        stat.pause(time.time())
+                    cur, left = list(ids) + produced, max_new - len(produced)
+                    smp = self._resumed_sampling(sampling, produced)
+                    continue
+                if not cut:
+                    if guard is not None and n_call < left and got >= n_call and produced[-1] not in self.stop_ids \
+                            and not cancel.is_set() and not self.stopping:
+                        # the guard's penalty ended that call: on with the request's own sampling, still holding the FIFO
+                        with self.status_lock:
+                            stat.pause(time.time())
+                        cur, left = list(ids) + produced, max_new - len(produced)
+                        smp = self._resumed_sampling(sampling, produced)
+                        continue
+                    break
                 with self.status_lock:
-                    self.status["queued"] -= 1
-            with self.status_lock:
-                self.active += 1
-                self.touch_telemetry()
-                hold[1] = True
-                self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
-                                   generated=len(produced))
-            if self.stopping or cancel.is_set():
-                break
-            if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
-                self.engine.restart()
-            cur, left = list(ids) + produced, max_new - len(produced)
-            smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
-        if len(segments) > 1:                           # the request's figures, over all its slices
-            self.engine.last = merge_calls(segments)
-        lastd = getattr(self.engine, "last", None)
-        if isinstance(lastd, dict) and (lastd.get("prompt_tokens") or 0) > len(ids):
-            self.engine.last = own_prompt_figures(lastd, len(ids))   # (the first call's DONE was not seen)
+                    mine = dict(self.status)
+                    stat.pause(time.time())                 # queued again: not decoding, so no part of the live rate
+                    self.active -= 1
+                    hold[1] = False
+                    self.status["busy"] = self.active > 0
+                    self.status["queued"] += 1
+                waiting = self.fifo.waiting()
+                place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
+                hold[0] = False
+                print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
+                      f"({waiting} waiting); this one continues after it", flush=True)
+                try:
+                    while not self.fifo.wait_turn(place, timeout=0.1):
+                        if cancel.is_set() or self.stopping:
+                            return
+                        yield None                          # keeps the client's watchdog calm while queued again
+                    hold[0] = True
+                finally:
+                    if not hold[0]:                         # the client went away while queued again
+                        self.fifo.leave(place)
+                    with self.status_lock:
+                        self.status["queued"] -= 1
+                with self.status_lock:
+                    self.active += 1
+                    self.touch_telemetry()
+                    hold[1] = True
+                    self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
+                                                             "max_tokens") if k in mine},
+                                       generated=len(produced))
+                if self.stopping or cancel.is_set():
+                    break
+                if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
+                    print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
+                    self.engine.restart()
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
+        finally:
+            # Always merge all slices (even when closed early via GeneratorExit on EOS, stop string, or disconnect)
+            if len(segments) > 1:
+                self.engine.last = merge_calls(segments)
+            lastd = getattr(self.engine, "last", None)
+            if isinstance(lastd, dict) and (lastd.get("prompt_tokens") or 0) > len(ids):
+                self.engine.last = own_prompt_figures(lastd, len(ids))   # (the first call's DONE was not seen)
         if guard is not None and not cancel.is_set():   # the end: what the guard still held back
             while sent < len(produced):
                 sent += 1
@@ -5888,12 +5957,16 @@ class Service:
                         first = False
                         room = self.engine.max_context - CTX_SLACK - len(seg["prompt"])
                         l0 = getattr(self.engine, "last", None)
-                        yield from attempts(seg["prompt"], max(1, min(max_new - n, room)))
-                        got = getattr(self.engine, "last", None)
-                        if got is not None and got is not l0:   # (its DONE: the request's figures merge every call's)
-                            calls.append(got)
+                        try:
+                            yield from attempts(seg["prompt"], max(1, min(max_new - n, room)))
+                        finally:
+                            got = getattr(self.engine, "last", None)
+                            if got is not None and got is not l0:   # (its DONE: the request's figures merge every call's)
+                                calls.append(got)
                         if seg["next"] is None or cancel.is_set() or self.stopping:
                             return
+                        with self.status_lock:
+                            stat.pause(time.time())
                         seg["prompt"], seg["next"], seg["ids"] = seg["next"], None, []
 
                 def flush():
@@ -5924,7 +5997,7 @@ class Service:
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
-                            last_print = self._progress(last_print)
+                            last_print = self._progress(last_print, stat=stat, n=n)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
@@ -6118,7 +6191,7 @@ class Service:
                             reasoning_tokens += note_tokens if parser.noted else 0
                             note_tokens = 0
                         self._note(n, evs, stat)
-                        last_print = self._progress(last_print)
+                        last_print = self._progress(last_print, stat=stat, n=n)
                         for ev in evs:
                             if ev.kind == "content" and join is not None:
                                 # the continuation after a keep: in the client's text it starts a new paragraph (its
@@ -6265,6 +6338,8 @@ class Service:
                     started = my_started
                     loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                    dec_n = decoded_count(last)
+                    dec_ms = float(last.get("decode_ms") or 0.0)
                     row = {
                         "projection": (sampling or {}).get("experimental_speed_projection") is not False
                         if loaded else None,
@@ -6275,8 +6350,8 @@ class Service:
                         "prompt_tokens": len(ids), "reused": last.get("reused"), "output_tokens": n,
                         "engine_generated": last.get("generated"),
                         "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
-                        "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                        if n and last.get("generated") and last.get("decode_ms") else None,
+                        "decode_tok_s": round(dec_n / (dec_ms / 1000), 1)
+                        if n and dec_n > 0 and dec_ms > 0 else None,
                         "hit_rate": hit_rate,
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
@@ -6296,9 +6371,11 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
+                    if dec_n > 0 and dec_ms > 0:
+                        t["decoded_tokens"] = t.get("decoded_tokens", 0) + dec_n
                     book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
-                    t["decode_ms"] += last.get("decode_ms") or 0.0
+                    t["decode_ms"] += dec_ms if dec_n > 0 and dec_ms > 0 else 0.0
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
                     for k in ("drafts_accepted", "drafts_offered", "dspark_accepted", "dspark_offered",
                               "lookup_accepted", "lookup_offered", "lookup_rounds"):
@@ -6313,9 +6390,10 @@ class Service:
                     el = now - my_started
                     ft = my_first
                     # the engine's decode clock when there is one (the Monitor's row); else the tokens after the first
-                    # over the time since it - `n / span` read a one-token answer as thousands of tok/s
-                    rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
-                        last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
+                    # over the active decode time since it - `n / span` read a one-token answer as thousands of tok/s
+                    dec_span = stat.active_decode_s(now) if ft else 0.0
+                    rate = dec_n / (dec_ms / 1000) if n and dec_n > 0 and dec_ms > 0 \
+                        else (n - 1) / dec_span if ft and n > 1 and dec_span > 0 else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
                     print(f"[maya] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                           f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
@@ -6338,8 +6416,17 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups",
+CALL_SUMS = ("generated", "decoded_tokens", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups",
              "dspark_accepted", "dspark_offered", "lookup_accepted", "lookup_offered", "lookup_rounds")
+
+
+def decoded_count(last: dict) -> int:
+    """Tokens generated on the decode clock (excluding token #1 produced by prompt prefill, per engine call)."""
+    if not last:
+        return 0
+    if last.get("decoded_tokens") is not None:
+        return max(0, int(last["decoded_tokens"]))
+    return max(0, int(last.get("generated") or 0) - 1)
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -6359,9 +6446,13 @@ def merge_calls(calls: list[dict]) -> dict:
             merged.pop(k, None)
     if len(calls) > 1:
         for k in CALL_SUMS:
-            if all(k in c for c in calls):
+            if k == "decoded_tokens":
+                merged[k] = sum(decoded_count(c) for c in calls)
+            elif all(k in c for c in calls):
                 merged[k] = sum(c[k] for c in calls)
         merged.pop("draft_positions", None)   # per-slice arrays do not merge into one request's
+    elif "decoded_tokens" not in merged and "generated" in merged:
+        merged["decoded_tokens"] = decoded_count(merged)
     return merged
 
 
@@ -6383,16 +6474,53 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
         return None
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
-    decoded = int(last.get("generated") or generated)          # the engine's count gives its rate, as /metrics does
+    decoded = decoded_count(last) if last.get("generated") is not None else max(0, generated - 1)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
-            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
-            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded > 0 and decode_ms > 0 else None,
+            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded > 0 and decode_ms > 0 else None,
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
+
+
+def merge_timings(items: list[dict]) -> dict | None:
+    """Combine llama.cpp-style timings across multi-round MCP tool execution so final speed matches all rounds."""
+    valid = [t for t in items if isinstance(t, dict)]
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    first = valid[0]
+    prompt_n = sum(int(t.get("prompt_n") or 0) for t in valid)
+    prompt_ms = sum(float(t.get("prompt_ms") or 0.0) for t in valid)
+    pred_n = sum(int(t.get("predicted_n") or 0) for t in valid)
+    pred_ms = sum(float(t.get("predicted_ms") or 0.0) for t in valid)
+    dec_n = 0
+    for t in valid:
+        ms_i = float(t.get("predicted_ms") or 0.0)
+        tps_i = t.get("predicted_per_second")
+        if ms_i > 0 and tps_i:
+            dec_n += max(0, round(float(tps_i) * (ms_i / 1000.0)))
+        else:
+            dec_n += max(0, int(t.get("predicted_n") or 0) - 1)
+    out = {
+        "cache_n": int(first.get("cache_n") or 0),
+        "prompt_n": prompt_n,
+        "prompt_ms": round(prompt_ms, 1),
+        "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n and prompt_ms > 0 else None,
+        "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+        "predicted_n": pred_n,
+        "predicted_ms": round(pred_ms, 1),
+        "predicted_per_token_ms": round(pred_ms / dec_n, 3) if dec_n > 0 and pred_ms > 0 else None,
+        "predicted_per_second": round(dec_n / (pred_ms / 1000), 1) if dec_n > 0 and pred_ms > 0 else None,
+    }
+    if all(t.get("draft_n") is not None for t in valid):
+        out["draft_n"] = sum(int(t["draft_n"]) for t in valid)
+        out["draft_n_accepted"] = sum(int(t.get("draft_n_accepted") or 0) for t in valid)
+    return out
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
@@ -6422,13 +6550,15 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    total, rounds, done, round_timings = 0, 0, None, []
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
         for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel):
             if kind == "done":
                 done = x
+                if x.get("timings"):
+                    round_timings.append(x["timings"])
                 continue
             if kind == "event":
                 ev: Event = x
@@ -6505,7 +6635,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         sampling["_think_resume"] = kw.get("_think_resume")
         sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
         sampling["_think_after"] = kw.get("_think_after")      # (Inkling 2: what may follow a closed thinking)
-    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+    merged_t = merge_timings(round_timings) if round_timings else done.get("timings")
+    yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids), "timings": merged_t}
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI

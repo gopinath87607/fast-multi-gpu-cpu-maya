@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -122,8 +123,12 @@ public:
 
     bool load(const Options& o, std::string& err);
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
+    /// Optional per-chunk progress callback for multi-chunk/pipelined prefill: receives cumulative tokens completed
+    /// in this forward() call; returning false cancels cleanly at the chunk boundary while keeping completed KV state.
+    using ProgressFn = std::function<bool(int done_tokens)>;
     /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
-    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);
+    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                 const ProgressFn& on_progress = {});
     /// Hint upcoming prompt chunk [next_pos0, next_pos0 + next_n) (within full sequence `all_ids[0..total_len)`) so
     /// the background SSD-Engram io_uring worker prefetches it into the alternate buffer during the current chunk.
     void prefetch_engram(const int* all_ids, size_t total_len, int64_t next_pos0, int next_n);

@@ -372,7 +372,9 @@ function answerMeta(m, n, secs) {
   const parts = [];
   if (n) {
     const t = m.timings || {};
-    const r = t.predicted_per_second || (secs > 0.25 ? n / secs : null);
+    const hasServerTimings = m.timings != null && (t.predicted_per_second != null || t.predicted_ms != null);
+    const r = t.predicted_per_second != null && t.predicted_per_second > 0 ? t.predicted_per_second
+      : (!hasServerTimings && n > 1 && secs > 0.25 ? (n - 1) / secs : null);
     parts.push(`${fmt(n)} tokens${r ? ` · ${fmt(r, 1)} tok/s` : ""}`);
     if (t.prompt_n != null && t.prompt_ms) {
       parts.push(`read ${fmt(t.prompt_n)} new prompt tokens in ${fmt(t.prompt_ms / 1000, 1)} s` +

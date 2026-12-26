@@ -1509,6 +1509,7 @@ static inline bool extract_message_parts(const JVal& content_val,
 struct HttpReqRecord {
     double time_epoch_s = 0.0;
     int prompt_tokens = 0;
+    int reused = 0;
     int output_tokens = 0;
     double prompt_ms = 0.0;
     double decode_ms = 0.0;
@@ -1596,6 +1597,7 @@ struct NcServerMetrics {
     uint64_t total_prompt_tokens = 0;
     uint64_t total_reused_tokens = 0;
     uint64_t total_output_tokens = 0;
+    uint64_t total_decoded_tokens = 0;
     double total_prompt_ms = 0.0;
     double total_decode_ms = 0.0;
     double peak_decode_tok_s = 0.0;
@@ -1988,12 +1990,12 @@ inline int run_openai_http_server(NcEngine& eng,
             const double req_verify_ms = (as->slot_spec_steps > 0 && as->slot_verify_ms > 0.0)
                 ? (as->slot_verify_ms / (double)as->slot_spec_steps) : 0.0;
             const double end_ep = NcServerMetrics::now_epoch_s();
-            const double tg_ms = as->prefilling ? 0.0 :
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - as->t_tg0).count();
             const int pp_n = (int)job->prompt_ids.size();
             const int pred_n = std::max(0, as->gen_cnt - 1);
+            const double tg_ms = (as->prefilling || pred_n <= 0) ? 0.0 :
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - as->t_tg0).count();
             const double pp_tps = as->rem > 0 ? ((double)as->rem / std::max(as->pp_ms / 1000.0, 1e-9)) : 0.0;
-            const double tg_tps = pred_n > 0 ? ((double)pred_n / std::max(tg_ms / 1000.0, 1e-9)) : 0.0;
+            const double tg_tps = (pred_n > 0 && tg_ms > 0.0) ? ((double)pred_n / (tg_ms / 1000.0)) : 0.0;
 
             {
                 std::lock_guard<std::mutex> lk(job->mu);
@@ -2019,7 +2021,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 metrics.total_reused_tokens += (uint64_t)as->reused;
                 metrics.total_output_tokens += (uint64_t)as->gen_cnt;
                 metrics.total_prompt_ms += as->pp_ms;
-                metrics.total_decode_ms += tg_ms;
+                if (pred_n > 0 && tg_ms > 0.0) {
+                    metrics.total_decoded_tokens += (uint64_t)pred_n;
+                    metrics.total_decode_ms += tg_ms;
+                }
                 if (as->gen_cnt >= 32 && tg_tps > metrics.peak_decode_tok_s) {
                     metrics.peak_decode_tok_s = tg_tps;
                     metrics.peak_decode_tokens = as->gen_cnt;
@@ -2028,6 +2033,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 HttpReqRecord rec;
                 rec.time_epoch_s = end_ep;
                 rec.prompt_tokens = pp_n;
+                rec.reused = as->reused;
                 rec.output_tokens = as->gen_cnt;
                 rec.prompt_ms = as->pp_ms;
                 rec.decode_ms = tg_ms;
@@ -2042,7 +2048,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 rec.draft_tok_s = req_draft_tps;
                 rec.draft_ms = req_draft_ms;
                 rec.verify_ms = req_verify_ms;
-                rec.finish = (as->gen_cnt >= job->max_tokens) ? "length" : "stop";
+                rec.finish = cancelled ? "cancel" : ((as->gen_cnt >= job->max_tokens) ? "length" : "stop");
                 metrics.recent.push_back(std::move(rec));
                 if (metrics.recent.size() > 32) metrics.recent.pop_front();
             }
@@ -2183,6 +2189,10 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             const double display_tok_s = (wrt_cnt > 0) ? ((last_tok_s > 0.0) ? last_tok_s : sum_slot_tps) : 0.0;
+            int total_active_gen = 0;
+            for (const auto& sp : slot_snaps) {
+                if (!sp.prefilling) total_active_gen += sp.generated;
+            }
             const std::string agg_spec_kind = any_df2 ? "dflash2" : (any_mtp ? "mtp" : (any_lookup ? "lookup" : "off"));
             const double agg_avg_len = agg_steps > 0 ? (1.0 + (double)agg_accepted / (double)agg_steps) : 0.0;
             const double agg_draft_ms = n_draft_ms > 0 ? (sum_draft_ms / (double)n_draft_ms) : 0.0;
@@ -2216,6 +2226,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 metrics.writing = wrt_cnt;
                 metrics.live_state = (wrt_cnt > 0) ? "generating" : (pf_cnt > 0 ? "reading" : "idle");
                 metrics.live_tok_s = display_tok_s;
+                if (wrt_cnt > 0 && total_active_gen >= 32 && display_tok_s > metrics.peak_decode_tok_s) {
+                    metrics.peak_decode_tok_s = display_tok_s;
+                    metrics.peak_decode_tokens = total_active_gen;
+                    metrics.peak_decode_time = NcServerMetrics::now_epoch_s();
+                }
                 metrics.live_ms_tok = (wrt_cnt > 0) ? last_ms_tok : 0.0;
                 metrics.live_vram_hit = hit_now;
                 if (cpu_per_tok >= 0.0) {
@@ -2848,6 +2863,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     }
                 }
                 auto ts0 = std::chrono::steady_clock::now();
+                int step_toks_emitted = 0;
                 if (dec_slots.size() == 1) {
                     const int s = dec_slots[0];
                     auto& as = *slots[(size_t)s];
@@ -2862,6 +2878,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     } else if (!step_toks.empty()) {
                         const auto t_step = std::chrono::steady_clock::now();
                         const double s_ms = std::chrono::duration<double, std::milli>(t_step - ts0).count();
+                        step_toks_emitted += (int)step_toks.size();
                         if (sinfo.used_spec && sinfo.drafted > 0) {
                             const char* sk = sinfo.from_lookup ? "lookup" : (sinfo.from_dflash2 ? "dflash2" : "mtp");
                             record_slot_spec(s, sk,
@@ -2906,6 +2923,7 @@ inline int run_openai_http_server(NcEngine& eng,
                                 }
                                 const auto& tv = nxts[i];
                                 if (!tv.empty()) {
+                                    step_toks_emitted += (int)tv.size();
                                     commit_decode_step(batch_sids[i], tv.data(), (int)tv.size(), t_step, true, b_ms);
                                 }
                             }
@@ -2914,7 +2932,11 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 const auto ts1 = std::chrono::steady_clock::now();
                 const double step_ms_tot = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-                last_ms_tok = ema_upd(last_ms_tok, step_ms_tot, 0.25);
+                // Per-answer ms/token (divides out speculative multi-token emissions, not raw step latency).
+                if (step_toks_emitted > 0) {
+                    const double per_ans_ms_tok = (step_ms_tot * (double)dec_slots.size()) / (double)step_toks_emitted;
+                    last_ms_tok = ema_upd(last_ms_tok, per_ans_ms_tok, 0.25);
+                }
                 win_dec_ms += step_ms_tot;
             }
             if (sched_mode == 2 && burst_decoding && burst_dec_left > 0) --burst_dec_left;
@@ -3346,6 +3368,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"prompt_tokens\":" << metrics.total_prompt_tokens
                 << ",\"reused\":" << metrics.total_reused_tokens
                 << ",\"output_tokens\":" << metrics.total_output_tokens
+                << ",\"decoded_tokens\":" << metrics.total_decoded_tokens
                 << ",\"prompt_ms\":" << metrics.total_prompt_ms
                 << ",\"decode_ms\":" << metrics.total_decode_ms
                 << ",\"draft_accepted\":" << metrics.total_draft_acc
@@ -3389,11 +3412,12 @@ inline int run_openai_http_server(NcEngine& eng,
                 if (rcnt++) oss << ',';
                 oss << "{\"time\":" << it->time_epoch_s
                     << ",\"prompt_tokens\":" << it->prompt_tokens
+                    << ",\"reused\":" << it->reused
                     << ",\"output_tokens\":" << it->output_tokens
                     << ",\"prompt_ms\":" << it->prompt_ms
                     << ",\"decode_ms\":" << it->decode_ms
-                    << ",\"prefill_tok_s\":" << it->prefill_tok_s
-                    << ",\"decode_tok_s\":" << it->decode_tok_s
+                    << ",\"prefill_tok_s\":" << (it->prefill_tok_s > 0.0 ? std::to_string(it->prefill_tok_s) : std::string("null"))
+                    << ",\"decode_tok_s\":" << (it->decode_tok_s > 0.0 ? std::to_string(it->decode_tok_s) : std::string("null"))
                     << ",\"hit_rate\":" << it->hit_rate
                     << ",\"duration_s\":" << it->duration_s
                     << ",\"drafts_accepted\":" << it->drafts_accepted
@@ -4208,8 +4232,8 @@ inline int run_openai_http_server(NcEngine& eng,
             mtp_pct = job->mtp_pct;
         }
         const int pred_n = std::max(0, gen_cnt - 1);
-        const double pp_tps = rem > 0 ? ((double)rem / std::max(pp_ms / 1000.0, 1e-9)) : 0.0;
-        const double tg_tps = pred_n > 0 ? ((double)pred_n / std::max(tg_ms / 1000.0, 1e-9)) : 0.0;
+        const double pp_tps = (rem > 0 && pp_ms > 0.0) ? ((double)rem / (pp_ms / 1000.0)) : 0.0;
+        const double tg_tps = (pred_n > 0 && tg_ms > 0.0) ? ((double)pred_n / (tg_ms / 1000.0)) : 0.0;
 
         std::ostringstream tail;
         tail << "\"usage\":{\"prompt_tokens\":" << pp_n
@@ -4218,10 +4242,12 @@ inline int run_openai_http_server(NcEngine& eng,
              << ",\"prompt_tokens_details\":{\"cached_tokens\":" << reused << "}}"
              << ",\"timings\":{\"cache_n\":" << reused << ",\"prompt_n\":" << rem
              << ",\"prompt_ms\":" << pp_ms
-             << ",\"prompt_per_second\":" << pp_tps
-             << ",\"predicted_n\":" << pred_n
+             << ",\"prompt_per_token_ms\":" << ((rem > 0 && pp_ms > 0.0) ? std::to_string(pp_ms / (double)rem) : std::string("null"))
+             << ",\"prompt_per_second\":" << (pp_tps > 0.0 ? std::to_string(pp_tps) : std::string("null"))
+             << ",\"predicted_n\":" << gen_cnt
              << ",\"predicted_ms\":" << tg_ms
-             << ",\"predicted_per_second\":" << tg_tps
+             << ",\"predicted_per_token_ms\":" << ((pred_n > 0 && tg_ms > 0.0) ? std::to_string(tg_ms / (double)pred_n) : std::string("null"))
+             << ",\"predicted_per_second\":" << (tg_tps > 0.0 ? std::to_string(tg_tps) : std::string("null"))
              << ",\"vram_hit_pct\":" << hit_pct
              << ",\"mtp_accept_pct\":" << mtp_pct << "}";
 

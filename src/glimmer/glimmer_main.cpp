@@ -841,7 +841,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             const double elapsed_ms = req_elapsed_ms();
             const int worked = std::max(0, done - cached_n);
             const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
-            std::printf("PP %d %d %.1f %.1f\n", done, total, elapsed_ms, tok_s);
+            std::printf("PP %d %d %.1f %.1f %d\n", done, total, elapsed_ms, tok_s, cached_n);
             std::fflush(stdout);
         };
         auto finish_img_cancel = [&]() {
@@ -1401,8 +1401,8 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
         const double pp_tok_s = (stats.pp_s > 0.0) ? (static_cast<double>(stats.prompt_tokens) / stats.pp_s) : 0.0;
         const double decode_tok_s = (stats.tok_s > 0.0)
                                         ? stats.tok_s
-                                        : ((stats.decode_s > 0.0)
-                                               ? (static_cast<double>(stats.generated_tokens) / stats.decode_s)
+                                        : ((stats.generated_tokens > 1 && stats.decode_s > 0.0)
+                                               ? (static_cast<double>(stats.generated_tokens - 1) / stats.decode_s)
                                                : 0.0);
 
         std::ostringstream js;
