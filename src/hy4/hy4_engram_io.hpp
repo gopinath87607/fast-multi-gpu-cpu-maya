@@ -4,6 +4,7 @@
 #pragma once
 
 #include "hy4_pack.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -297,7 +298,8 @@ inline bool eg_gather_module_fast(
     uint64_t eg_file_off, int eg_fd, const uint8_t* eg_table, const uint8_t* eg_scale,
     const std::vector<uint8_t>& eg_col_pinned, bool eg_all_pinned,
     uint8_t* dst_mod, float* dst_valid, float* dst_scale_mod,
-    EgIoRing* ring, EgGatherScratch& sc, const std::atomic<bool>* cancel = nullptr)
+    EgIoRing* ring, EgGatherScratch& sc, const std::atomic<bool>* cancel = nullptr,
+    maya::opt::EgRowLru* lru = nullptr, bool fg_hush = true)
 {
     const int n = eg.ngram, cols = eg.cols();
     const uint64_t* mult = eg.mult.data() + (size_t) e * (size_t) n;
@@ -344,6 +346,8 @@ inline bool eg_gather_module_fast(
                                                        eg_col_pinned[(size_t) e * (size_t) cols + (size_t) col] != 0);
                 if (!can_fd || col_pin) {
                     std::memcpy(dst_mod + (size_t) slot * rb, eg_table + row * (uint64_t) rb, rb);
+                } else if (lru && lru->enabled() && lru->get(row, dst_mod + (size_t) slot * rb)) {
+                    // Fixed-RAM 4-way sharded LRU hit (HY4_EG_LRU_MB): zero NVMe I/O!
                 } else {
                     sc.reqs.push_back({row, slot});
                 }
@@ -385,12 +389,23 @@ inline bool eg_gather_module_fast(
 
     auto scatter = [&](int si, const uint8_t* data) {
         const EgIoRing::Span& sp = sc.spans[(size_t) si];
+        uint64_t prev_row = UINT64_MAX;
         for (uint32_t k = sp.r0; k < sp.r1; ++k) {
             const EgGatherScratch::Req& rq = sc.reqs[k];
             const size_t rel = (size_t) ((eg_file_off + rq.row * (uint64_t) rb) - sp.off);
-            std::memcpy(dst_mod + (size_t) rq.slot * rb, data + rel, rb);
+            const uint8_t* src_p = data + rel;
+            std::memcpy(dst_mod + (size_t) rq.slot * rb, src_p, rb);
+            if (lru && lru->enabled() && rq.row != prev_row) {
+                lru->put(rq.row, src_p);
+                prev_row = rq.row;
+            }
         }
     };
+
+    // HUSH gate (HY4_HUSH=1): foreground reads signal background prefetchers to yield;
+    // background prefetchers pause briefly while foreground NVMe reads are in flight.
+    if (!fg_hush) maya::opt::hush_yield_bg(cancel, 200);
+    maya::opt::HushGuard hush_fg(fg_hush);
 
     // 3. Issue bounded-QD io_uring reads (fast path) or sorted pread fallback.
     if (ring && ring->ready()) {

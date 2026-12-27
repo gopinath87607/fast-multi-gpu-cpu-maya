@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "ds4_pdl.cuh"
@@ -362,6 +363,37 @@ __global__ void __launch_bounds__(256) peer_push_ring_kernel(PeerPull* ring, int
         for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n4;
              j += (size_t) gridDim.x * blockDim.x) {
             d4[j] = s4[j];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1) {
+            *cnt = 0u;
+            vp->t_end = clk_ns();
+            __threadfence_system();
+            *(volatile unsigned*) hdone = seq;
+            __threadfence_system();
+        }
+    }
+}
+
+// FP16 peer writeback variant (DS4_EXL3_STREAM_FP16=1): packs FP32 expert outputs into FP16 (half PCIe writeback bytes).
+__global__ void __launch_bounds__(256) peer_push_ring_f16_kernel(PeerPull* ring, int ring_n, unsigned seq,
+                                                                 const float* out_dev, uint16_t* out_pin_f16,
+                                                                 int D, unsigned* hdone, unsigned* cnt) {
+    const int tid = threadIdx.x;
+    PeerPull* p = ring + (seq % (unsigned) ring_n);
+    volatile PeerPull* vp = (volatile PeerPull*) p;
+    const unsigned n_ex = vp->n_ex;
+    const unsigned T = vp->T;
+    if (n_ex > 0u) {
+        const size_t n2 = ((size_t) T * (size_t) D) >> 1;
+        const float2* s2 = (const float2*) out_dev;
+        __half2* d2 = (__half2*) out_pin_f16;
+        for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n2;
+             j += (size_t) gridDim.x * blockDim.x) {
+            d2[j] = __float22half2_rn(s2[j]);
         }
     }
     __syncthreads();

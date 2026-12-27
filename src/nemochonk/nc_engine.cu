@@ -1295,6 +1295,127 @@ struct NcEngine::Impl {
     int  df2_pending_pos = -1;
     int  df2_pending_rows = 0;
     std::vector<uint16_t> df2_block_emb;
+
+    // STRATA_NC_CAPTURE_TAPS=<path.ltd> (opt-in, default off; LocalMaxxer MIT-inspired):
+    // Export quantized hidden-state tap datasets (.ltd) for training custom DFlash-2 drafters (nc_dflash2_trainer).
+    struct LtdTapCapture {
+        bool active = false;
+        std::string path;
+        FILE* fp = nullptr;
+        int hidden_size = 0;
+        int vocab_size = 0;
+        int num_blocks = 0;
+        std::vector<int32_t> layer_ids;
+        std::vector<std::vector<uint16_t>> chunk_bf16;
+        std::mutex mu;
+
+        int tap_index(int b) const noexcept {
+            for (size_t i = 0; i < layer_ids.size(); ++i)
+                if (layer_ids[i] == b) return (int)i;
+            return -1;
+        }
+        void close() {
+            std::lock_guard<std::mutex> lk(mu);
+            if (fp) { std::fclose(fp); fp = nullptr; }
+            active = false;
+            chunk_bf16.clear();
+        }
+        bool init_from_env(int H, int V, int n_blocks, const std::vector<int>* df2_layers) {
+            close();
+            const char* p = std::getenv("STRATA_NC_CAPTURE_TAPS");
+            if (!p || !*p) return false;
+            path = p;
+            hidden_size = H;
+            vocab_size = V;
+            num_blocks = n_blocks;
+            layer_ids.clear();
+            if (const char* ls = std::getenv("STRATA_NC_CAPTURE_LAYERS"); ls && *ls) {
+                const char* q = ls;
+                while (*q) {
+                    char* e = nullptr;
+                    long v = std::strtol(q, &e, 10);
+                    if (e == q) break;
+                    if (v >= 0 && v < n_blocks) layer_ids.push_back((int32_t)v);
+                    q = e;
+                    while (*q == ',' || *q == ' ') ++q;
+                }
+            }
+            if (layer_ids.empty() && df2_layers && !df2_layers->empty()) {
+                for (int id : *df2_layers) layer_ids.push_back((int32_t)id);
+            }
+            if (layer_ids.empty()) {
+                const int nt = std::min(5, std::max(1, n_blocks));
+                for (int i = 0; i < nt; ++i) {
+                    int b = (nt == 1) ? (n_blocks - 1) : (i * (n_blocks - 1)) / (nt - 1);
+                    layer_ids.push_back((int32_t)b);
+                }
+            }
+            fp = std::fopen(path.c_str(), "wb");
+            if (!fp) {
+                std::fprintf(stderr, "[nc] WARN STRATA_NC_CAPTURE_TAPS: failed to open %s for writing\n", path.c_str());
+                return false;
+            }
+            const char magic[4] = {'L', 'T', 'D', '1'};
+            const uint32_t hdr[5] = {
+                1u, (uint32_t)H, (uint32_t)layer_ids.size(), (uint32_t)V, (uint32_t)n_blocks
+            };
+            std::fwrite(magic, 1, 4, fp);
+            std::fwrite(hdr, sizeof(uint32_t), 5, fp);
+            std::fwrite(layer_ids.data(), sizeof(int32_t), layer_ids.size(), fp);
+            std::fflush(fp);
+            chunk_bf16.resize(layer_ids.size());
+            active = true;
+            std::fprintf(stderr, "[nc] STRATA_NC_CAPTURE_TAPS: recording %zu layers (H=%d, V=%d) to %s\n",
+                         layer_ids.size(), H, V, path.c_str());
+            return true;
+        }
+        void flush_chunk(const int* toks, int pos0, int chunk) {
+            if (!active || !fp || chunk <= 0) return;
+            std::lock_guard<std::mutex> lk(mu);
+            const int nt = (int)layer_ids.size();
+            const size_t need = (size_t)chunk * (size_t)hidden_size;
+            for (int ti = 0; ti < nt; ++ti) {
+                if (chunk_bf16[(size_t)ti].size() < need) return;
+            }
+            const uint32_t rmagic = 0x31434552u; // "REC1"
+            const uint32_t rT = (uint32_t)chunk;
+            const int32_t rp0 = (int32_t)pos0;
+            std::fwrite(&rmagic, sizeof(uint32_t), 1, fp);
+            std::fwrite(&rT, sizeof(uint32_t), 1, fp);
+            std::fwrite(&rp0, sizeof(int32_t), 1, fp);
+            std::vector<int32_t> t32((size_t)chunk);
+            for (int i = 0; i < chunk; ++i) t32[(size_t)i] = (int32_t)toks[i];
+            std::fwrite(t32.data(), sizeof(int32_t), (size_t)chunk, fp);
+            std::vector<float> scales((size_t)chunk);
+            std::vector<int8_t> qbuf(need);
+            for (int ti = 0; ti < nt; ++ti) {
+                const uint16_t* src = chunk_bf16[(size_t)ti].data();
+                for (int r = 0; r < chunk; ++r) {
+                    const uint16_t* row = src + (size_t)r * (size_t)hidden_size;
+                    float amax = 0.0f;
+                    for (int j = 0; j < hidden_size; ++j) {
+                        uint32_t u = (uint32_t)row[j] << 16;
+                        float f; std::memcpy(&f, &u, 4);
+                        float af = std::fabs(f);
+                        if (af > amax) amax = af;
+                    }
+                    const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+                    const float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+                    scales[(size_t)r] = sc;
+                    int8_t* dst = qbuf.data() + (size_t)r * (size_t)hidden_size;
+                    for (int j = 0; j < hidden_size; ++j) {
+                        uint32_t u = (uint32_t)row[j] << 16;
+                        float f; std::memcpy(&f, &u, 4);
+                        int qi = (int)std::lrint(f * inv_sc);
+                        dst[j] = (int8_t)std::clamp(qi, -127, 127);
+                    }
+                }
+                std::fwrite(scales.data(), sizeof(float), (size_t)chunk, fp);
+                std::fwrite(qbuf.data(), sizeof(int8_t), need, fp);
+            }
+            std::fflush(fp);
+        }
+    } ltd_cap;
     struct Bdf2AdaptState {
         double ema_plain_ms = 0.0;
         double ema_spec_ms = 0.0;
@@ -1628,6 +1749,7 @@ struct NcEngine::Impl {
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
     ~Impl() {
+        ltd_cap.close();
         node_cpu_pools.clear();
         cpu_pool.reset();
         for (auto& bw : blocks) bw.moe.host_arena.reset();
@@ -7700,6 +7822,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.act_gib[(size_t)(n_gpus - 1)]      += (double)last_act_bytes / (1024.0 * 1024.0 * 1024.0);
         placement_.kv_state_gib[(size_t)(n_gpus - 1)] += (double)last_kv_bytes  / (1024.0 * 1024.0 * 1024.0);
     }
+    impl_->ltd_cap.init_from_env(cfg_.dim, cfg_.vocab_size, cfg_.num_blocks(),
+                                 placement_.dflash2_loaded ? &impl_->dflash2.cfg().target_layer_ids : nullptr);
 
     // Allocate LRU promo ring (workspaces allocated right alongside expert pools below for exact Lend & Borrow sizing)
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -8621,7 +8745,7 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
     std::map<int, std::shared_ptr<PrefixCkptBuild>> prefix_builds;
     std::vector<uint64_t> prefix_base_hashes;
     std::vector<uint64_t> prefix_input_hashes;
-    const bool pipe_wavefront = (T > pipe_chunk && n_gpus > 1 && !do_dump);
+    const bool pipe_wavefront = (T > pipe_chunk && n_gpus > 1 && !do_dump && !impl_->ltd_cap.active);
     if (!prefix_ckpt_disabled && !impl_->record_gdp_hist && !do_dump && T > 1 &&
         (int)sl.kv_hashes.size() == orig_pos) {
         const int step = pipe_wavefront ? pipe_chunk : opts_.max_chunk;
@@ -9135,6 +9259,20 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                 }
             }
 
+            if (impl_->ltd_cap.active && chunk >= 1 && g.d_ffn_out != nullptr) {
+                const int lti = impl_->ltd_cap.tap_index(b);
+                if (lti >= 0) {
+                    nc_df2_tap_block_readout(g.d_streams, nullptr, nullptr, g.d_ffn_out,
+                                             chunk, H, R, cfg_.norm_eps,
+                                             NcDf2TapMode::MEAN, cfg_.wide_residual_prebaked, g.stream);
+                    auto& hbuf = impl_->ltd_cap.chunk_bf16[(size_t)lti];
+                    hbuf.resize((size_t)chunk * (size_t)H);
+                    cudaMemcpyAsync(hbuf.data(), g.d_ffn_out, (size_t)chunk * (size_t)H * 2u,
+                                    cudaMemcpyDeviceToHost, g.stream);
+                    cudaStreamSynchronize(g.stream);
+                }
+            }
+
             static const bool dump_all = (std::getenv("STRATA_NC_DUMP_ALL") != nullptr);
             if (allow_dump && (dump_all || b <= 5 || b == cfg_.num_blocks() - 1)) {
                 char fn[256];
@@ -9542,6 +9680,10 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                     return false;
                 }
             }
+        }
+
+        if (impl_->ltd_cap.active && chunk >= 1) {
+            impl_->ltd_cap.flush_chunk(token_ids + done, orig_pos + done, chunk);
         }
 
         done += chunk;

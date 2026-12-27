@@ -1,6 +1,7 @@
 // src/hy4/hy4_lane.cpp - maya-hy4's CPU lane (hy4_lane.hpp).
 #include "hy4_lane.hpp"
 #include "hy4_lane_plan.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
 
@@ -1197,6 +1198,13 @@ void cpu_experts_cfg(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntr
     const bool fuse_qh = !dn_bf16 && f.d_act == 8 && (gu_rc % 32 == 0) && (F % 32 == 0) &&
                          (f.h_bytes == (size_t) (F / 32) * 34);
     if (fuse_qh) sc.hq.resize((size_t) n * f.h_bytes);
+    // HY4_CPU_GATE_CUT=F (opt-in, default 0.0 = 100% lossless): skip/zero negligible SwiGLU rows before up/down.
+    static const float gate_cut = [] {
+        const char* s = std::getenv("HY4_CPU_GATE_CUT");
+        if (!s || !*s) return 0.0f;
+        const float v = (float) std::atof(s);
+        return v > 0.0f ? std::min(v, 0.5f) : 0.0f;
+    }();
     const double tp1 = clk();
     auto run_gu = [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];
@@ -1216,6 +1224,17 @@ void cpu_experts_cfg(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntr
             else
                 iqc::iq_cpu_gate_up(f, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act,
                                     gr.c, ff, r0, r1, ex.limit);
+            if (gate_cut > 0.0f) {
+                const int nr = r1 - r0;
+                for (int k = 0; k < gr.c; ++k) {
+                    float* p = ff[k] + r0;
+                    float ss = 0.0f;
+                    for (int j = 0; j < nr; ++j) ss += p[j] * p[j];
+                    const float thr = gate_cut * std::sqrt(ss / (float) std::max(1, nr) + 1e-12f);
+                    for (int j = 0; j < nr; ++j)
+                        if (std::fabs(p[j]) < thr) p[j] = 0.0f;
+                }
+            }
         } else {
             const void* act[kMaxNt];
             const float* xf[kMaxNt];
@@ -1234,15 +1253,42 @@ void cpu_experts_cfg(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntr
                 q8_0_cpu_rows(ex.G((size_t) gr.e), ex.g_row, E, act, gr.c, go, r0, r1);
             else
                 iqc::iq_cpu_rows(ex.tg, ex.G((size_t) gr.e), ex.g_row, E, act, gr.c, go, r0, r1);
-            if (ex.tu == kLaneBF16)
-                bf16_cpu_rows((const uint16_t*) ex.U((size_t) gr.e), E, xf, gr.c, uo, r0, r1);
-            else if (ex.tu == kLaneQ8_0 && q8_fast_on() && (E % 32 == 0))
-                q8_0_cpu_rows(ex.U((size_t) gr.e), ex.u_row, E, act, gr.c, uo, r0, r1);
-            else
-                iqc::iq_cpu_rows(ex.tu, ex.U((size_t) gr.e), ex.u_row, E, act, gr.c, uo, r0, r1);
             const float lim = ex.limit;
             const int nr = r1 - r0;
-            for (int k = 0; k < gr.c; ++k) silu_mul_rows(go[k] + r0, uo[k] + r0, nr, lim);
+            if (gate_cut > 0.0f && gr.c == 1) {
+                // Opt-in SwiGLU gate-sparsity band-skip: evaluate up only on non-pruned 16-row spans.
+                int active_idx[256];
+                for (int blk = 0; blk < nr; blk += 16) {
+                    const int bn = std::min(16, nr - blk);
+                    int n_act = 0;
+                    maya::opt::silu_gate_and_prune(go[0] + r0 + blk, bn, lim, gate_cut, active_idx, n_act);
+                    if (n_act == 0) continue;
+                    const int s0 = r0 + blk, s1 = s0 + bn;
+                    if (ex.tu == kLaneBF16)
+                        bf16_cpu_rows((const uint16_t*) ex.U((size_t) gr.e), E, xf, 1, uo, s0, s1);
+                    else if (ex.tu == kLaneQ8_0 && q8_fast_on() && (E % 32 == 0))
+                        q8_0_cpu_rows(ex.U((size_t) gr.e), ex.u_row, E, act, 1, uo, s0, s1);
+                    else
+                        iqc::iq_cpu_rows(ex.tu, ex.U((size_t) gr.e), ex.u_row, E, act, 1, uo, s0, s1);
+                    float* gp = go[0] + s0;
+                    const float* up = uo[0] + s0;
+                    for (int j = 0; j < bn; ++j) {
+                        if (gp[j] != 0.0f) {
+                            float u = up[j];
+                            if (lim > 0.0f) u = u < -lim ? -lim : (u > lim ? lim : u);
+                            gp[j] *= u;
+                        }
+                    }
+                }
+            } else {
+                if (ex.tu == kLaneBF16)
+                    bf16_cpu_rows((const uint16_t*) ex.U((size_t) gr.e), E, xf, gr.c, uo, r0, r1);
+                else if (ex.tu == kLaneQ8_0 && q8_fast_on() && (E % 32 == 0))
+                    q8_0_cpu_rows(ex.U((size_t) gr.e), ex.u_row, E, act, gr.c, uo, r0, r1);
+                else
+                    iqc::iq_cpu_rows(ex.tu, ex.U((size_t) gr.e), ex.u_row, E, act, gr.c, uo, r0, r1);
+                for (int k = 0; k < gr.c; ++k) silu_mul_rows(go[k] + r0, uo[k] + r0, nr, lim);
+            }
         }
         // Fused L1-hot Q8_0 quantization of h[r0..r1) -> hq: eliminates an entire 28-core cross-socket barrier & QPI bounce!
         if (fuse_qh) {

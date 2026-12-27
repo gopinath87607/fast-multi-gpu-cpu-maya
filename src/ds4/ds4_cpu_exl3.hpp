@@ -18,10 +18,24 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 
 namespace maya::ds4 {
+
+// Opt-in SwiGLU band-skip threshold (DS4_CPU_GATE_CUT=F, 0.0 default = 100% lossless bit-exact):
+// Skips 128-element down-projection input blocks whose max |hb| is below threshold.
+inline float exl3_cpu_gate_cut() noexcept {
+    static const float cut = [] {
+        const char* v = std::getenv("DS4_CPU_GATE_CUT");
+        if (!v || !*v) return 0.0f;
+        const float f = (float) std::atof(v);
+        return f > 0.0f ? f : 0.0f;
+    }();
+    return cut;
+}
 
 /// One expert of a window for n of its tokens: the CPU lane's rows slot0 .. slot0 + n - 1.  src[r]: a GGUF expert's
 /// matrix r in a RAM store slot (--ssd-cache) for this call, else null (where the layer has it)
@@ -159,13 +173,22 @@ void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const Lane
         const LaneEnt& en = ents[j / DQ];
         const int q = j % DQ;
         const kc::Exl3Part p = part(en.e, X, 2);
+        const float gcut = exl3_cpu_gate_cut();
         const float* xp[kc::kExl3CpuMaxN];
         float* ap[kc::kExl3CpuMaxN];
+        int active = 0;
         for (int i = 0; i < en.n; ++i) {
-            xp[i] = xhd(en.slot0 + i);
-            ap[i] = accd(X, en.slot0 + i, q);
+            const float* xi = xhd(en.slot0 + i);
+            float* ai = accd(X, en.slot0 + i, q);
+            if (gcut > 0.0f && maya::opt::block_below_gate_cut(xi + q * 128, 128, gcut)) {
+                std::memset(ai + CD * u, 0, (size_t) CD * sizeof(float));
+                continue;
+            }
+            xp[active] = xi;
+            ap[active] = ai;
+            ++active;
         }
-        kc::exl3_cpu_rows_acc_cols_n(p, xp, en.n, q * 8, (q + 1) * 8, CD * u, CD * (u + 1), ap);
+        if (active > 0) kc::exl3_cpu_rows_acc_cols_n(p, xp, active, q * 8, (q + 1) * 8, CD * u, CD * (u + 1), ap);
     };
     // step 3: band b of node X's down columns -> the outputs (exl3_experts')
     auto step3 = [&](int X, int j) {
@@ -317,14 +340,23 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
         const LaneEnt& en = ents[j / DQ];
         const int q = j % DQ;
         const kc::Exl3Part p = part(en.e, X, 2);
+        const float gcut = exl3_cpu_gate_cut();
         const float* xp[kc::kExl3CpuMaxN];
         float* ap[kc::kExl3CpuMaxN];
+        int active = 0;
         for (int i = 0; i < en.n; ++i) {
-            xp[i] = xhd(en.slot0 + i);
-            ap[i] = accd(X, en.slot0 + i, q);
+            const float* xi = xhd(en.slot0 + i);
+            float* ai = accd(X, en.slot0 + i, q);
+            if (gcut > 0.0f && maya::opt::block_below_gate_cut(xi + q * 128, 128, gcut)) {
+                std::memset(ai, 0, (size_t) Eh * sizeof(float));
+                continue;
+            }
+            xp[active] = xi;
+            ap[active] = ai;
+            ++active;
         }
-        if (en.n == 1) kc::exl3_cpu_rows_acc(p, xp[0], q * 8, (q + 1) * 8, ap[0]);
-        else kc::exl3_cpu_rows_acc_n(p, xp, en.n, q * 8, (q + 1) * 8, ap);
+        if (active == 1) kc::exl3_cpu_rows_acc(p, xp[0], q * 8, (q + 1) * 8, ap[0]);
+        else if (active > 1) kc::exl3_cpu_rows_acc_n(p, xp, active, q * 8, (q + 1) * 8, ap);
     };
     // step 3: band b of node X's down columns -> the outputs
     auto step3 = [&](int X, int j) {

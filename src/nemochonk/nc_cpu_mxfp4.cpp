@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_cpu_mxfp4.cpp - Baseline-ISA CPU expert coordinator with runtime AVX2 / ARM64 NEON / scalar dispatch + Strata S_K gemm_sk_q8_1.
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_hadamard.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -111,16 +112,40 @@ static inline float clamped_relu2_scalar(float x, float clamp_scale) noexcept {
     return c > 0.0f ? bf16_round_f32(c * c) : 0.0f;
 }
 
+// Opt-in activation sparsity pruning after clamped_relu2 (STRATA_NC_CPU_GATE_CUT=F, default 0.0 = 100% lossless).
+static inline float nc_cpu_gate_cut() noexcept {
+    static const float cut = []() {
+        const char* s = std::getenv("STRATA_NC_CPU_GATE_CUT");
+        if (!s || !*s) return 0.0f;
+        const float v = (float)std::atof(s);
+        return v > 0.0f ? std::min(v, 0.5f) : 0.0f;
+    }();
+    return cut;
+}
+
+static inline void nc_prune_inter_inplace(float* y, int n) noexcept {
+    const float cut = nc_cpu_gate_cut();
+    if (cut <= 0.0f || n <= 0) return;
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) ss += y[i] * y[i];
+    const float thr = cut * std::sqrt(ss / (float)n + 1e-12f);
+    for (int i = 0; i < n; ++i) {
+        if (y[i] < thr) y[i] = 0.0f;
+    }
+}
+
 static inline void clamped_relu2_vec(bool use_avx2, float* y, int n, float clamp_scale) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2 && n >= 8) {
         nc_clamped_relu2_vec_avx2_impl(y, n, clamp_scale);
+        nc_prune_inter_inplace(y, n);
         return;
     }
 #else
     (void)use_avx2;
 #endif
     for (int i = 0; i < n; ++i) y[i] = clamped_relu2_scalar(y[i], clamp_scale);
+    nc_prune_inter_inplace(y, n);
 }
 
 void nc_clamped_relu2_vec(float* y, int n, float clamp_scale) noexcept {
@@ -898,6 +923,18 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, int numa_node, int numa_part_idx, in
         }
         prefill_threads_ = num_threads_;
     }
+    if (const char* env_at = std::getenv("STRATA_NC_AUTO_THREADS"); env_at && *env_at && std::atoi(env_at) != 0) {
+        static const maya::opt::AutoBenchThreadsResult br = maya::opt::auto_bench_cpu_threads();
+        if (br.best_threads > 0) {
+            const int target = (numa_node_ >= 0 && numa_part_count > 1)
+                ? std::max(1, br.best_threads / std::max(1, numa_part_count))
+                : br.best_threads;
+            prefill_threads_ = std::max(1, std::min(num_threads_, target));
+            if (numa_node_ < 0 && auto_thr) num_threads_ = std::max(prefill_threads_, std::min(num_threads_, target));
+            std::fprintf(stderr, "[nc] STRATA_NC_AUTO_THREADS=1: node=%d picked prefill=%d pool=%d (%.2f / %.2f GB/s)\n",
+                         numa_node_, prefill_threads_, num_threads_, br.best_gbps, br.peak_gbps);
+        }
+    }
     if (const char* env_pf = std::getenv("STRATA_NC_PREFILL_THREADS")) {
         int pf = std::atoi(env_pf);
         if (pf > 0) prefill_threads_ = std::min(num_threads_, pf);
@@ -1146,7 +1183,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         nc_t3_2d_gemv_4rows_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax, H, dst + r);
                     }
                 }
-                nc_clamped_relu2_vec_avx2_impl(dst + r0, r1 - r0, cur_clamp_);
+                clamped_relu2_vec(true, dst + r0, r1 - r0, cur_clamp_);
                 q += (rq1 - rq0);
             }
             return;
@@ -1182,7 +1219,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (int r = r0; r < r1; r += 4)
                             nc_t3_2d_gemv_4rows_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax, H, dst + r);
                     }
-                    nc_clamped_relu2_vec_avx2_impl(dst + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst + r0, r1 - r0, cur_clamp_);
                 } else if (cnt == 2) {
                     const NcCpuActDeint128* ax0 = base_ax + static_cast<size_t>(grp.token_idx[0]) * dg_per_H;
                     const NcCpuActDeint128* ax1 = base_ax + static_cast<size_t>(grp.token_idx[1]) * dg_per_H;
@@ -1195,8 +1232,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (int r = r0; r < r1; r += 2)
                             nc_t3_2d_gemv_2rows_2tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, H, dst0 + r, dst1 + r);
                     }
-                    nc_clamped_relu2_vec_avx2_impl(dst0 + r0, r1 - r0, cur_clamp_);
-                    nc_clamped_relu2_vec_avx2_impl(dst1 + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst0 + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst1 + r0, r1 - r0, cur_clamp_);
                 } else if (cnt == 3) {
                     const NcCpuActDeint128* ax0 = base_ax + static_cast<size_t>(grp.token_idx[0]) * dg_per_H;
                     const NcCpuActDeint128* ax1 = base_ax + static_cast<size_t>(grp.token_idx[1]) * dg_per_H;
@@ -1211,9 +1248,9 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (int r = r0; r < r1; r += 2)
                             nc_t3_2d_gemv_2rows_3tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, rb, ax0, ax1, ax2, H, dst0 + r, dst1 + r, dst2 + r);
                     }
-                    nc_clamped_relu2_vec_avx2_impl(dst0 + r0, r1 - r0, cur_clamp_);
-                    nc_clamped_relu2_vec_avx2_impl(dst1 + r0, r1 - r0, cur_clamp_);
-                    nc_clamped_relu2_vec_avx2_impl(dst2 + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst0 + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst1 + r0, r1 - r0, cur_clamp_);
+                    clamped_relu2_vec(true, dst2 + r0, r1 - r0, cur_clamp_);
                 } else {
                     for (int m = 0; m < cnt; ++m) act_ptrs[m] = base_ax + static_cast<size_t>(grp.token_idx[m]) * dg_per_H;
                     for (int r = r0; r < r1; ++r) {
@@ -1222,8 +1259,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (int m = 0; m < cnt; ++m) inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                     }
                     for (int m = 0; m < cnt; ++m) {
-                        nc_clamped_relu2_vec_avx2_impl(inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
-                                                       r1 - r0, cur_clamp_);
+                        clamped_relu2_vec(true, inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                          r1 - r0, cur_clamp_);
                     }
                 }
                 q += (rq1 - rq0);
@@ -1548,7 +1585,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                                 nc_t3_2d_row_multi_tok_deint_avx2_impl(grp.w1_packed + static_cast<size_t>(r) * rb, p1, 1, H, dst + r);
                             }
                         }
-                        nc_clamped_relu2_vec_avx2_impl(dst + r0, r1 - r0, cur_clamp_);
+                        clamped_relu2_vec(true, dst + r0, r1 - r0, cur_clamp_);
                     } else {
                         const NcCpuActDeint128* act_ptrs[NC_CPU_MAX_GROUP_TOKS];
                         for (int m = 0; m < cnt; ++m) act_ptrs[m] = base_ax + static_cast<size_t>(grp.token_idx[m]) * dg_per_H;
@@ -1559,8 +1596,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             for (int m = 0; m < cnt; ++m) inter_buf_[static_cast<size_t>(ioff + m) * I + r] = om[m];
                         }
                         for (int m = 0; m < cnt; ++m) {
-                            nc_clamped_relu2_vec_avx2_impl(inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
-                                                           r1 - r0, cur_clamp_);
+                            clamped_relu2_vec(true, inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                              r1 - r0, cur_clamp_);
                         }
                     }
                     continue;

@@ -43,6 +43,8 @@
 #include "ds4_pcie.cuh"
 #include "ds4_tps.cuh"
 #include "ds4_exl3_stream.cuh"
+#include "ds4_mailbox.cuh"
+#include "../core/lmx_cpu_opt.hpp"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
@@ -1675,6 +1677,9 @@ struct Model::Impl {
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps (each block device's seeding
                                       // read it: Dev::ev_seed; the next window's taps wait for every one, wait_seed)
     float* d_confv = nullptr;         // on the head device
+    float* d_mk_max = nullptr;        // on the head device: 1 float scratch for DS4_MARKOV_MARGIN pruned Markov
+    int draft_shortlist_v = 0;        // DS4_DRAFT_SHORTLIST: top-N vocab rows for DSpark draft head + Markov (0 = full V)
+    float markov_margin = 0.0f;       // DS4_MARKOV_MARGIN: skip Markov rows below (max_logit - margin) (0 = off)
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
@@ -5750,7 +5755,28 @@ struct Model::Impl {
             if (!back_grps.empty() && (!hmap(d.hand2, bounce_bytes(), err) || !hmap(d.hand_flag2, 32, err)))
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
-            if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
+            if (g.n_mtp > 0 && (int) di == head_dev &&
+                (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_mk_max, 4, err)))
+                return false;
+            if (g.n_mtp > 0 && (int) di == head_dev) {
+                if (const char* sl = ds4_env("DS4_DRAFT_SHORTLIST"); sl && *sl) {
+                    int n = std::atoi(sl);
+                    n = (n / 128) * 128;
+                    if (n >= 1024 && n < g.vocab) {
+                        draft_shortlist_v = n;
+                        std::fprintf(stderr, "ds4: DS4_DRAFT_SHORTLIST=%d (%.1f%% of vocab %d; lossless target verify)\n",
+                                     draft_shortlist_v, 100.0 * draft_shortlist_v / (double) g.vocab, g.vocab);
+                    }
+                }
+                if (const char* mm = ds4_env("DS4_MARKOV_MARGIN"); mm && *mm) {
+                    const float m = (float) std::atof(mm);
+                    if (m > 0.0f) {
+                        markov_margin = m;
+                        std::fprintf(stderr, "ds4: DS4_MARKOV_MARGIN=%.1f (pruned Markov rescore enabled)\n",
+                                     markov_margin);
+                    }
+                }
+            }
             if (g.dfly2) {   // (M1) the target-context capture: picks ring on each target layer's device, hidden on head
                 bool target_dev = false;
                 for (int t : g.df_targets) target_dev = target_dev || L[(size_t) t].dev == (int) di;
@@ -10050,6 +10076,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         //  take the room: a V100 holds 10 layers of a ~112 GB quant instead of 8)
         if (v == nullptr && front_only && g.n_mtp > 0) v = "0";
         if (v == nullptr) return true;
+        if (g.n_mtp > 0 && (std::strcmp(v, "all") == 0 || std::strcmp(v, "ALL") == 0)) {
+            for (int i = 0; i < g.n_mtp; ++i) draft_vram.push_back(L[(size_t) (g.nl + i)].n_exp);
+            std::fprintf(stderr, "ds4: DS4_DRAFT_VRAM=all: prioritizing all %d DSpark experts/block in VRAM\n",
+                         g.d_n_exp);
+            return true;
+        }
         std::vector<long> n;
         bool ok = *v != '\0';
         long cur = -1;
@@ -20593,6 +20625,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         unsigned* pdflag = nullptr;
         unsigned* pcnt = nullptr;
         float* phout = nullptr;         // host-mapped [kWin * D]
+        uint16_t* phout_f16 = nullptr;  // host-mapped [kWin * D] FP16 (DS4_EXL3_STREAM_FP16=1)
         x3s::PeerPull* pring = nullptr; // host-mapped [kRing]
         unsigned* hdone = nullptr;      // host-mapped [1]
         unsigned tmask[kRing] = {};
@@ -20629,6 +20662,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     int x3s_ce_sync = 0;   // DS4_EXL3_STREAM_CE_SYNC: 0=async CE event poller thread (default), 1=inline after cpu_experts
     bool x3s_overlap = false;       // DS4_EXL3_STREAM_OVERLAP=1: compute resident VRAM hits while owner pulls
     bool x3s_numa_peer = false;     // DS4_EXL3_STREAM_NUMA_PEER=1: separate local/remote peer EMA & NUMA preference
+    bool x3s_fp16 = false;          // DS4_EXL3_STREAM_FP16=1: pack peer->host expert outputs as FP16 (2x less PCIe)
+    bool x3s_sail = false;          // DS4_EXL3_STREAM_SAIL=1: live startup PCIe H2D BW micro-probe per GPU
     bool x3s_ahead_probe = false;   // DS4_AHEAD_RAM=1: measure next-layer lookahead miss recall (zero DMA)
     bool x3s_pf_on = false;         // DS4_EXL3_PREFETCH: active back-to-back next-layer Copy Engine prefetch
     int x3s_pf_min_tok = 1;         // DS4_EXL3_PREFETCH_MIN_TOK: minimum predicted tokens to trigger prefetch
@@ -20736,6 +20771,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (const char* cs_ = ds4_env("DS4_EXL3_STREAM_CE_SYNC")) x3s_ce_sync = std::atoi(cs_) != 0 ? 1 : 0;
         if (const char* ovl_ = ds4_env("DS4_EXL3_STREAM_OVERLAP")) x3s_overlap = std::atoi(ovl_) != 0;
         if (const char* np_ = ds4_env("DS4_EXL3_STREAM_NUMA_PEER")) x3s_numa_peer = std::atoi(np_) != 0;
+        if (const char* fp16_ = ds4_env("DS4_EXL3_STREAM_FP16")) x3s_fp16 = std::atoi(fp16_) != 0;
+        if (const char* sail_ = ds4_env("DS4_EXL3_STREAM_SAIL")) x3s_sail = std::atoi(sail_) != 0;
         if (const char* ap_ = ds4_env("DS4_AHEAD_RAM")) x3s_ahead_probe = std::atoi(ap_) != 0;
         if (const char* mt_ = ds4_env("DS4_EXL3_PREFETCH_MIN_TOK")) x3s_pf_min_tok = std::max(1, std::atoi(mt_));
         if (const char* t2_ = ds4_env("DS4_EXL3_PREFETCH_T2")) x3s_pf_t2 = std::max(1, std::atoi(t2_));
@@ -20878,6 +20915,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     cudaMemset(XD.pcnt, 0, align256(sizeof(unsigned)));
                 }
                 ha(XD.phout, (size_t) kWin * D);
+                if (x3s_fp16) ha(XD.phout_f16, (size_t) kWin * D);
                 ha(XD.pring, (size_t) kRing);
                 ha(XD.hdone, 4);
                 if (!ok) {
@@ -20886,6 +20924,40 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     return false;
                 }
                 XD.peer_on = true;
+            }
+            // DS4_EXL3_STREAM_SAIL=1 (LocalMaxxer sail()-inspired live PCIe H2D calibration):
+            // Measure real pinned->VRAM DMA GB/s for this GPU once at startup (~10 ms) instead of static guesses.
+            if (x3s_sail && gbps_ovr <= 0.0 && max_blob > 0) {
+                const size_t probe_sz = std::min<size_t>(max_blob, 8ull << 20);
+                void* p_host = nullptr;
+                void* p_dev = nullptr;
+                if (cudaHostAlloc(&p_host, probe_sz, cudaHostAllocDefault) == cudaSuccess &&
+                    cudaMalloc(&p_dev, probe_sz) == cudaSuccess) {
+                    std::memset(p_host, 0x5A, probe_sz);
+                    cudaMemcpy(p_dev, p_host, probe_sz, cudaMemcpyHostToDevice); // warmup
+                    cudaDeviceSynchronize();
+                    double best_ms = 1e30;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        const double t0 = now_ms();
+                        for (int k = 0; k < 4; ++k)
+                            cudaMemcpyAsync(p_dev, p_host, probe_sz, cudaMemcpyHostToDevice, d.st);
+                        cudaStreamSynchronize(d.st);
+                        const double ms = (now_ms() - t0) / 4.0;
+                        if (ms > 0.01 && ms < best_ms) best_ms = ms;
+                    }
+                    if (best_ms < 1e20) {
+                        const double meas = std::max(2.0, std::min(28.0, ((double) probe_sz / 1e6) / best_ms));
+                        XD.sm_gbps = meas * 0.85;
+                        XD.dma_gbps = meas;
+                        XD.dma_gbps_loc = meas;
+                        XD.dma_gbps_rem = meas * 0.85;
+                        XD.pf_wire_gbps = meas;
+                        std::fprintf(stderr, "ds4: sail() CUDA%d live PCIe H2D = %.2f GB/s (%.2f ms / %.1f MB)\n",
+                                     d.id, meas, best_ms, (double) probe_sz / 1e6);
+                    }
+                }
+                if (p_dev) cudaFree(p_dev);
+                if (p_host) cudaFreeHost(p_host);
             }
         }
         cudaSetDevice(cur);
@@ -20915,11 +20987,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         std::fprintf(stderr,
                      "ds4: exl3 stream mode=%d: %d trunk layers, owner_max=%d (slots=%d, zero=%d), peer_max=[%s], "
-                     "ce=%d(sync=%d), overlap=%d, numa_peer=%d, prefetch=[%s](min_tok=%d, probe=%d), "
+                     "ce=%d(sync=%d), overlap=%d, numa_peer=%d, fp16=%d, sail=%d, prefetch=[%s](min_tok=%d, probe=%d), "
                      "max_blob=%.2f MB, cpu_ms=%.3f, peer_ovh=%.3f, owner_ovh=%.3f\n",
                      x3s_mode, n_on, x3s_owner_max, slots, x3s_zero, pm_str.c_str(), x3s_ce, x3s_ce_sync,
-                     x3s_overlap ? 1 : 0, x3s_numa_peer ? 1 : 0, pf_str.c_str(), x3s_pf_min_tok,
-                     x3s_ahead_probe ? 1 : 0, max_blob / 1e6, x3s_cpu_ms, x3s_peer_ovh_ms, x3s_owner_ovh_ms);
+                     x3s_overlap ? 1 : 0, x3s_numa_peer ? 1 : 0, x3s_fp16 ? 1 : 0, x3s_sail ? 1 : 0,
+                     pf_str.c_str(), x3s_pf_min_tok, x3s_ahead_probe ? 1 : 0, max_blob / 1e6, x3s_cpu_ms,
+                     x3s_peer_ovh_ms, x3s_owner_ovh_ms);
         return true;
     }
 
@@ -21574,13 +21647,23 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             const unsigned tm = PD.tmask[rslot];
             for (int t = 0; t < T; ++t) {
                 if (!((tm >> t) & 1u)) continue;
-                const float* y = PD.phout + (size_t) t * D;
                 float* o = rp.part[t];
-                if (rp.cpu[t]) {
-                    for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                if (x3s_fp16 && PD.phout_f16 != nullptr) {
+                    const uint16_t* yh = PD.phout_f16 + (size_t) t * D;
+                    if (rp.cpu[t]) {
+                        maya::opt::unpack_f16_add_f32(yh, o, D);
+                    } else {
+                        maya::opt::unpack_f16_to_f32(yh, o, D);
+                        rp.cpu[t] = 1;
+                    }
                 } else {
-                    std::memcpy(o, y, D * sizeof(float));
-                    rp.cpu[t] = 1;
+                    const float* y = PD.phout + (size_t) t * D;
+                    if (rp.cpu[t]) {
+                        for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                    } else {
+                        std::memcpy(o, y, D * sizeof(float));
+                        rp.cpu[t] = 1;
+                    }
                 }
             }
             const double prev = PD.total_ms.load(std::memory_order_relaxed);
@@ -23271,6 +23354,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
         const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && (conf_min > 0.0f || cum_min > 0.0f);
+        const int Vd = (draft_shortlist_v > 0 && hg.size() == 1 && !mk && dump_d == nullptr && !drafts_q)
+                           ? draft_shortlist_v
+                           : V;
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -23284,7 +23370,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             fn.w = e.d_norm;
             fn.eps = g.eps;
             finish(e.ao, T, D, D, fn, e.st);
-            if (!lazy && !head_share(e, m, e.ao, T, err, !mk)) return false;
+            if (!lazy && !head_share(e, m, e.ao, T, err, !mk, 0, Vd < V ? Vd : 0)) return false;
         }
         pp_mark(7);
         h_idx[0] = y;
@@ -23302,13 +23388,18 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const auto picks = [&](int a, int b) {   // the markov bias of the token before, then that position's draft
             for (int i = a; i < b; ++i) {
                 float* row = hd.logits + (size_t) i * V;
-                if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
-                else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                if (markov_margin > 0.0f && d_mk_max != nullptr && !drafts_q) {
+                    if (markov_q8) markov_add_q8_pruned(row, d_mk_embed, d_mk_head_q8, d_ints + i, Vd, R, d_mk_max, markov_margin, hd.st);
+                    else markov_add_pruned(row, d_mk_embed, d_mk_head, d_ints + i, Vd, R, d_mk_max, markov_margin, hd.st);
+                } else {
+                    if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, Vd, R, hd.st);
+                    else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, Vd, R, hd.st);
+                }
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) i;
-                    maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
+                    maya::kernels::sample_draft(hd.logits + (size_t) i * V, 1, Vd, sp, d_specq + i, d_ints + i + 1, hd.st);
                 } else
-                    maya::kernels::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                    maya::kernels::sample_tokens(hd.logits + (size_t) i * V, 1, Vd, nullptr, 0, sp, d_ints + i + 1, hd.st);
             }
         };
         int made = T;   // the drafts made (rows 0 .. made of the block)
@@ -23326,7 +23417,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             for (int b : {0, 2, lim}) {
                 b = std::min(b, lim);
                 if (b > made) {
-                    if (!head_share(hd, 0, hd.ao, b - made, err, false, made)) return false;
+                    if (!head_share(hd, 0, hd.ao, b - made, err, false, made, Vd < V ? Vd : 0)) return false;
                     picks(made, b);
                     made = b;
                 }
@@ -28862,7 +28953,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
     // (r0: the rows from r0 of xn and of the logits - a lone head's, the drafter's lazy one)
-    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int r0 = 0) {
+    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int r0 = 0,
+                    int limit_v = 0) {
         const int V = g.vocab, D = g.dim, nm = head_nm();
         int v0 = 0, vn = 0, Vmax = 0, z = 0;
         head_cols(nm, mi, v0, vn);
@@ -28871,14 +28963,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         float* out = mi == 0 ? d.logits : d.logits_part;
         const size_t ld = mi == 0 ? (size_t) V : (size_t) vn;
         cudaSetDevice(d.id);
-        // (an EXL3 head: as many activations at a time as its split-K partials fit the scratch - 8 for a shared head, 4
-        // for a whole one, each pass reading the whole share; a GGUF's: head_cols_gguf, 8 - each pass reads its whole
-        // share of the vocabulary's rows, so up to 8 rows (the drafter's block) take one pass instead of two and 16
-        // two instead of four; a column's logits are the same at any count: gguf mv sums each activation on its own;
-        // r0: the rows from r0 on - the lazy drafter's later steps)
-        const int per = d.head.fmt != 0 ? head_cols_gguf : std::max(1, x3::mv_cols(d.head));
+        x3::Mat hm = d.head;
+        if (limit_v > 0 && nm == 1 && limit_v < d.head.n) {
+            if (d.head.fmt == 0) hm = x3::view(d.head, 0, (limit_v / 128) * 128);
+            else hm.n = limit_v;
+        }
+        const int per = hm.fmt != 0 ? head_cols_gguf : std::max(1, x3::mv_cols(hm));
         for (int c = r0; c < r0 + rows; c += per)
-            if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, r0 + rows - c), D, ld)},
+            if (!mv(d, {job(hm, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, r0 + rows - c), D, ld)},
                     err))
                 return false;
         if (nm == 1 || !gather) return true;
@@ -31384,8 +31476,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                             pwa.n_ff = FF;
                             pwa.limit = g.lim;
                             x3::win_experts(pwa, PD.pst);
-                            x3s::peer_push_ring_kernel<<<std::min(16, PD.blocks), 256, 0, PD.pst>>>(
-                                PD.pring, kRing, sq, PD.pout, PD.phout, D, PD.hdone, PD.pcnt);
+                            if (x3s_fp16 && PD.phout_f16 != nullptr) {
+                                x3s::peer_push_ring_f16_kernel<<<std::min(16, PD.blocks), 256, 0, PD.pst>>>(
+                                    PD.pring, kRing, sq, PD.pout, PD.phout_f16, D, PD.hdone, PD.pcnt);
+                            } else {
+                                x3s::peer_push_ring_kernel<<<std::min(16, PD.blocks), 256, 0, PD.pst>>>(
+                                    PD.pring, kRing, sq, PD.pout, PD.phout, D, PD.hdone, PD.pcnt);
+                            }
                             cudaEventRecord(PD.pev, PD.pst);
                             PD.pev_set = true;
                         }

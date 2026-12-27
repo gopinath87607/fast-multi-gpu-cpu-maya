@@ -34,6 +34,7 @@
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
 
 #include <atomic>
@@ -1343,6 +1344,7 @@ struct Model::Impl {
     int eg_file_idx = -1;
     uint64_t eg_file_off = 0;
     int eg_fd = -1;                         // read-only fd for POSIX_FADV_DONTNEED on eg_nvme_ranges
+    maya::opt::EgRowLru eg_lru;             // HY4_EG_LRU_MB=N: optional 4-way sharded fixed-RAM hot-row LRU cache
     int eg_evict_steps = 0;                 // decode-window counter for periodic NVMe Engram cache eviction
     int64_t eg_prompt_evict_toks = 0;       // prompt-token counter for periodic NVMe Engram cache eviction
     bool bf16_native = false;            // keep BF16 dense/attention weights natively as BF16 in VRAM (sm_80+)
@@ -2618,6 +2620,17 @@ struct Model::Impl {
     int load_nt(int cap) const {
         return hy4::load_threads(o.cpu_threads, (int) std::thread::hardware_concurrency(), cap);
     }
+    // HY4_DRAFT_SHORTLIST=N (opt-in, default 0 = full vocab; LocalMaxxer MIT-inspired):
+    // Slice draft LM head (MTP & DFly2/DFly2.1) to top N vocab rows (multiple of 128).
+    // 100% lossless after trunk verification; saves draft VRAM and cuts draft head latency ~2-3x.
+    int draft_shortlist_rows(int full_v) const {
+        const char* s = std::getenv("HY4_DRAFT_SHORTLIST");
+        if (!s || !*s) return full_v;
+        const int v = std::atoi(s);
+        if (v <= 0 || v >= full_v) return full_v;
+        const int aligned = std::max(128, (v / 128) * 128);
+        return std::min(aligned, full_v);
+    }
     // The drafts' copy of the output head in Q4_K (ggml's own rounding, the BF16 rows a thread a share): a quarter of the
     // BF16 head's bytes for the drafts' top token - the drafts are checked by the model's own head, so only how often
     // they hold depends on it (HY4_DRAFT_HEAD=q8: Q8_0, half the bytes)
@@ -2626,10 +2639,16 @@ struct Model::Impl {
         const Tensor* t = need("output.weight", err);
         if (!t) return false;
         const int k = g.n_embd;
-        const size_t rows = (size_t) t->n(1), rb = iq::row_bytes(iq::kQ4_K, k);
+        const size_t full_rows = (size_t) t->n(1);
+        const size_t rows = (size_t) draft_shortlist_rows((int) full_rows);
+        const size_t rb = iq::row_bytes(iq::kQ4_K, k);
         if (k % 256 || rb == 0) {
             err = "the drafts' head: rows of " + std::to_string(k) + " are not whole Q4_K blocks";
             return false;
+        }
+        if (rows < full_rows) {
+            info.push_back("INFO draft shortlist (HY4_DRAFT_SHORTLIST): Q4_K draft head " + std::to_string(rows) +
+                           " / " + std::to_string(full_rows) + " vocab rows");
         }
         std::vector<uint8_t> q(rows * rb);
         const bool is_f32 = t->type == "F32";
@@ -2663,7 +2682,7 @@ struct Model::Impl {
         out_draft.batch = 1;
         out_draft.ld = rb;
         const char* e = std::getenv("HY4_TP_DRAFT_HEAD");
-        if (head_tp && tp > 1 && !(e && std::atoi(e) == 0)) {   // (its rows over the members, as the output head's)
+        if (head_tp && tp > 1 && rows == full_rows && !(e && std::atoi(e) == 0)) {   // (its rows over the members, as the output head's)
             draft_m.assign((size_t) tp, Mat());
             d_res.assign((size_t) tp, nullptr);
             for (int j = 0; j < tp; ++j) {
@@ -5687,6 +5706,16 @@ struct Model::Impl {
                 }
             }
 #endif
+            if (const char* elru = std::getenv("HY4_EG_LRU_MB"); elru && *elru && std::atoi(elru) > 0) {
+                const size_t mb = (size_t) std::atoi(elru);
+                if (eg_lru.init_mb(mb, eg_row_bytes())) {
+                    char lbuf[192];
+                    std::snprintf(lbuf, sizeof lbuf,
+                                  "INFO Engram LRU cache (HY4_EG_LRU_MB): %zu MB (%zu hot rows x %zu B, 4-way sharded)",
+                                  mb, eg_lru.capacity_rows(), eg_lru.row_bytes());
+                    info.push_back(lbuf);
+                }
+            }
             if (pk.has("engram_eps")) eg_eps = (float) pk.num("engram_eps");
             if (const char* ee = std::getenv("HY4_ENGRAM_EPS")) eg_eps = (float) std::atof(ee);
             if (!(eg_eps > 0.0f) || eg_eps > 1.0f) {
@@ -5818,6 +5847,14 @@ struct Model::Impl {
                 return false;
             }
             if (!out_draft) out_draft = out;
+            {
+                const int sv = draft_shortlist_rows(g.n_vocab);
+                if (sv < out_draft.n) {
+                    out_draft.n = sv;
+                    info.push_back("INFO draft shortlist (HY4_DRAFT_SHORTLIST): MTP head " + std::to_string(sv) +
+                                   " / " + std::to_string(g.n_vocab) + " vocab rows");
+                }
+            }
             const size_t E = (size_t) g.n_embd, T = (size_t) Tc, A = (size_t) ta();
             if (!hg.alloc(mtp_in, A * 2 * E, err) || !hg.alloc(mtp_cur, A * E, err) || !hg.alloc(mtp_hin, T * E, err) ||
                 !hg.alloc(mtp_out, A * E, err) || !hg.alloc(mtp_top, 4, err))
@@ -12994,7 +13031,7 @@ struct Model::Impl {
                 const bool ok = eg_gather_module_fast(
                     pk.eg, e, sl.toks.data(), sl.hist, sl.T, rb, eg_file_off, eg_fd, eg_table, eg_scale,
                     eg_col_pinned, eg_all_pinned, dst_m, dst_v, dst_s, egp.ring.ready() ? &egp.ring : nullptr,
-                    egp.sc, &sl.cancel);
+                    egp.sc, &sl.cancel, eg_lru.enabled() ? &eg_lru : nullptr, false);
                 if (!ok || sl.cancel.load(std::memory_order_relaxed)) {
                     aborted = true;
                     break;
@@ -13572,7 +13609,8 @@ struct Model::Impl {
                 const int row = i == 0 ? (int) ((rows.size() - 1) % step) : 0;
                 if (!draft_top_tp(mtp_out + (size_t) row * g.n_embd, r, err)) return false;
             } else {
-                k::top1(hg.logits, g.n_vocab, mtp_top, hg.s);
+                const int dv = out_draft.n > 0 ? out_draft.n : g.n_vocab;
+                k::top1(hg.logits, dv, mtp_top, hg.s);
                 CK(cudaMemcpyAsync(r, mtp_top, sizeof r, cudaMemcpyDeviceToHost, hg.s));
                 CK(cudaStreamSynchronize(hg.s));
             }
@@ -13896,6 +13934,14 @@ struct Model::Impl {
             }
         }
         if (!out_draft) out_draft = out;
+        {
+            const int sv = draft_shortlist_rows(g.n_vocab);
+            if (sv < out_draft.n) {
+                out_draft.n = sv;
+                info.push_back("INFO draft shortlist (HY4_DRAFT_SHORTLIST): DFly2 head " + std::to_string(sv) +
+                               " / " + std::to_string(g.n_vocab) + " vocab rows");
+            }
+        }
         // Close DFly weight sub-arenas before allocating persistent scratch/snap buffers
         for (size_t gi = 0; gi < G.size(); ++gi) {
             if (G[gi].sub_arena != nullptr) {
@@ -14160,6 +14206,7 @@ struct Model::Impl {
         }
         static const bool conf_softmax =
             std::getenv("HY4_DFLY_CONF") != nullptr && std::string(std::getenv("HY4_DFLY_CONF")) == "softmax";
+        const int dv = out_draft.n > 0 ? out_draft.n : g.n_vocab;
         if (df.logit_corr) {
             // DFly2.1: one batched LM head projection for all n prediction slots (+ batched h_norm half of gate/up
             // when lc_split is active), then per-slot e_norm logit correction + calibrated confidence head.
@@ -14202,16 +14249,18 @@ struct Model::Impl {
                 ok = ok && mm(hg, df.c_down, df.ch, (size_t) ci, 1, df.lc_low, (size_t) df.lc_rank, sc);
                 if (ok && df.lc_out.type == kQ8_0 && df.lc_rank % 128 == 0 && df.lc_rank <= 256) {
                     k::q8_rows(df.lc_low, (size_t) df.lc_rank, 1, df.lc_rank, hg.xq, hg.xd, s);
-                    k::gemv_q8_smallk_add(df.lc_out.w, df.lc_out.ld, df.lc_rank, g.n_vocab, hg.xq, hg.xd, lrow, s);
+                    k::gemv_q8_smallk_add(df.lc_out.w, df.lc_out.ld, df.lc_rank, dv, hg.xq, hg.xd, lrow, s);
                 } else {
-                    ok = ok && mm(hg, df.lc_out, df.lc_low, (size_t) df.lc_rank, 1, df.lc_dlog, g.n_vocab);
-                    if (ok) k::add(lrow, df.lc_dlog, (size_t) g.n_vocab, s);
+                    Mat lc_out_v = df.lc_out;
+                    lc_out_v.n = dv;
+                    ok = ok && mm(hg, lc_out_v, df.lc_low, (size_t) df.lc_rank, 1, df.lc_dlog, g.n_vocab);
+                    if (ok) k::add(lrow, df.lc_dlog, (size_t) dv, s);
                 }
                 if (!ok) {
                     err = "the DFly2.1 drafter's logit correction: a GEMV the kernels do not take";
                     return false;
                 }
-                k::top1(lrow, g.n_vocab, df.top, s);
+                k::top1(lrow, dv, df.top, s);
                 if (df.has_conf && !conf_softmax)
                     k::dfly21_conf_sigmoid(hrow, df.lc_low, df.conf_w, df.conf_b, E, df.lc_rank, df.top + 1, s);
                 CK(cudaMemcpyAsync(df.h_top, df.top, sizeof(float) * 2, cudaMemcpyDeviceToHost, s));
@@ -14250,7 +14299,7 @@ struct Model::Impl {
                     err = "the DFly2 drafter's correction / head: a GEMV the kernels do not take";
                     return false;
                 }
-                k::top1(hg.logits, g.n_vocab, df.top, s);
+                k::top1(hg.logits, dv, df.top, s);
                 CK(cudaMemcpyAsync(df.h_top, df.top, sizeof(float) * 2, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
@@ -14592,7 +14641,7 @@ struct Model::Impl {
                     (void) eg_gather_module_fast(pk.eg, e, tok_win, hist, T, rb, eg_file_off, eg_fd, eg_table,
                                                  eg_scale, eg_col_pinned, eg_all_pinned, dst_m, dst_v, dst_s,
                                                  egp.sync_ring.ready() ? &egp.sync_ring : nullptr, egp.sync_sc,
-                                                 nullptr);
+                                                 nullptr, eg_lru.enabled() ? &eg_lru : nullptr, true);
                 }
             } else if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL")) {
                 if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
@@ -16177,7 +16226,7 @@ struct Model::Impl {
                         if (!eg_gather_module_fast(pk.eg, e, tok_win, hist, T, rb, eg_file_off, eg_fd, eg_table,
                                                    eg_scale, eg_col_pinned, eg_all_pinned, dst_m, dst_v, dst_s,
                                                    egp.sync_ring.ready() ? &egp.sync_ring : nullptr, egp.sync_sc,
-                                                   &ppn.eg_cancel))
+                                                   &ppn.eg_cancel, eg_lru.enabled() ? &eg_lru : nullptr, true))
                             break;
                         ppn.eg_ready[sl].store(((uint64_t) (k + 1) << 8) | (uint64_t) (e + 1), std::memory_order_release);
                         {

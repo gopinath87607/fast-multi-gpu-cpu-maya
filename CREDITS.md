@@ -28,5 +28,6 @@ Foundational components, formats, and tooling are credited to their respective a
 - [Strata](https://github.com/Niko1221/Strata) — Niko1221 and contributors
 - [exllamav3](https://github.com/turboderp-org/exllamav3) — turboderp (EXL3 CPU vector kernels)
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) — ggml/llama.cpp authors (GGUF/IQ/MMQ/CPU kernels)
+- [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer) — MIT License (inspiration for draft-head shortlisting, pruned Markov rescoring, HUSH NVMe gating, sharded LRU, FP16 mailbox/writeback, DDR-saturation thread tuning, AVX-2 LUT/`IQ2_XXS` kernels, and `.ltd` DFlash-2 self-training)
 - Model weights (e.g., Mistral 5 NemoChonk Preview / DFlash2) remain under their own upstream licenses and are not
   claimed as original work of this repository.

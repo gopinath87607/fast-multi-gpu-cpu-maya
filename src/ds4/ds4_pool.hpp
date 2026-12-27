@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ds4_os.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -182,6 +183,8 @@ public:
         // row's [coff, coff + clen) is kept - compacted to the front of where they landed (compact_rows), before `left`
         // counts
         size_t crows = 0, cpitch = 0, coff = 0, clen = 0;
+        // background/prefetch priority flag: yields briefly while foreground HUSH reads are active (DS4_HUSH=1)
+        bool bg = false;
     };
     explicit IoQueue(int n) {
         for (int i = 0; i < n; ++i) th_.emplace_back([this] { loop(); });
@@ -223,6 +226,7 @@ private:
                 j = q_.front();
                 q_.pop_front();
             }
+            if (j.bg) maya::opt::hush_yield_bg(nullptr, 200);
             const auto t0 = std::chrono::steady_clock::now();
             const uint64_t lead = j.off % os::kDirectAlign;
             bool ok = false;

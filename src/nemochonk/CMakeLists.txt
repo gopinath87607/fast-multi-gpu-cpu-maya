@@ -153,3 +153,16 @@ endif()
 if(MSVC)
   set_target_properties(nc_unit_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
+
+add_executable(nc_dflash2_trainer nc_dflash2_trainer.cu)
+target_link_libraries(nc_dflash2_trainer PRIVATE CUDA::cudart CUDA::cublas Threads::Threads)
+target_compile_options(nc_dflash2_trainer PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
+)
+if(_nc_target_cuda_archs)
+  set_target_properties(nc_dflash2_trainer PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+if(MSVC)
+  set_target_properties(nc_dflash2_trainer PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()

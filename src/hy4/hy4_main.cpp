@@ -115,6 +115,7 @@
 #include "mm3_sample.hpp"
 
 #include "maya/spec/suffix_drafter.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 
 namespace {
 
@@ -2558,6 +2559,14 @@ int main(int argc, char** argv) {
     if (o.pack.empty()) {
         std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
         return 2;
+    }
+    if (const char* at = std::getenv("HY4_AUTO_THREADS"); at && *at && std::atoi(at) != 0) {
+        const auto br = maya::opt::auto_bench_cpu_threads();
+        if (br.best_threads > 0) {
+            o.cpu_threads = br.best_threads;
+            std::fprintf(stderr, "maya-hy4: HY4_AUTO_THREADS=1 picked %d CPU threads (%.2f GB/s vs %.2f GB/s peak)\n",
+                         br.best_threads, br.best_gbps, br.peak_gbps);
+        }
     }
     if (bench_layer >= 0) return bench_lane(o.pack, bench_layer, bench_n, bench_t);
     if (!enc_rgb.empty()) return encode_alone(o, enc_rgb, enc_size, enc_out);

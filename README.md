@@ -285,7 +285,10 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `DS4_PACKED_INTERLEAVE`, `DS4_MBIND_BIND`, `DS4_COPY_NUMA` | `1` or `3`, `1`, `1` | Dual-socket NUMA interleaving / strict `MPOL_BIND` ([`#1738`](https://github.com/mw00/project-maya/pull/1738)) & NUMA-aware copy pinning |
 | `MAYA_EXL3_AVX2_SHUF`, `DS4_CPU_W16` | `1`, `1` | Bit-exact AVX-2 `half_span` fold ([`#1799`](https://github.com/mw00/project-maya/pull/1799)) + Broadwell `W16` CPU tile (`-20%` to `-24%` latency) |
 | `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS`, `MAYA_DS4_TPS_VRAM_OVERLAP` | optional | Uneven 128-aligned EXL3 TP slicing, cross-node CPU lanes, and `TP=4` TPS with VRAM overlap |
-| `MAYA_DS4_KV_GROW`, `MAYA_DS4_DRAFT_VRAM`, `DS4_RECENT` | `1`, `64` / `32`, `32` | Growable KV cache (port [`#1615`](https://github.com/mw00/project-maya/pull/1615)), drafter VRAM reserve tuning, and recent expert floor |
+| `MAYA_DS4_KV_GROW`, `MAYA_DS4_DRAFT_VRAM`, `DS4_RECENT` | `1`, `64` / `32` / `all`, `32` | Growable KV cache (port [`#1615`](https://github.com/mw00/project-maya/pull/1615)), drafter VRAM reserve (`all` prioritizes every DSpark expert in VRAM), and recent expert floor |
+| `DS4_DRAFT_SHORTLIST`, `DS4_MARKOV_MARGIN` | opt-in (`65536`, `12.0`) | Zero-copy vocab shortlist on DSpark draft LM head (100% lossless after verify) + GPU pruned Markov rescoring skipping >99% of low-logit rows |
+| `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL` | opt-in (`1`, `1`) | FP16 peer→host expert output writeback (2× less PCIe traffic, AVX2+F16C unpack) + live startup PCIe H2D bandwidth calibration |
+| `DS4_HUSH`, `DS4_AUTO_THREADS`, `DS4_CPU_GATE_CUT` | opt-in (`1`, `1`, `0.0`) | Foreground NVMe I/O priority gate (`HUSH`), startup DDR-saturation CPU thread auto-benchmark, and opt-in SwiGLU band-skip (`0.0` = 100% lossless) |
 
 ---
 
@@ -321,6 +324,8 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `HY4_DRAFT_OPT`, `HY4_DRAFT_ALPHA` | `1, 0.30` | Optimal-stopping multi-GPU DFly2.1 |
 | `HY4_RESERVE_GB` | `0.35,0.25,0.22,0.22` / `0.55,0.50,0.50,0.50` | Fine-grained per-GPU VRAM reserve in GiB |
 | `HY4_HOT`, `HY4_HOT_FILE`, `HY4_PIN_REQUIRE`, `HY4_DROP_DENSE_CACHE` | `1`, path, `1`, `1` | Persistent hot-expert profile, strict THP `mlock`, and dense file-cache eviction |
+| `HY4_DRAFT_SHORTLIST`, `HY4_EG_LRU_MB`, `HY4_HUSH` | opt-in (`65536`, `512–4096`, `1`) | Shortlist vocab rows for MTP / DFly2.1 draft head (100% lossless), 4-way sharded fixed-RAM hot-row LRU cache for SSD-Engram, and foreground NVMe `HUSH` gate |
+| `HY4_AUTO_THREADS`, `HY4_CPU_GATE_CUT` | opt-in (`1`, `0.0`) | Startup DDR-saturation CPU thread auto-benchmark and opt-in SwiGLU gate-sparsity pruning (`0.0` = 100% lossless) |
 
 ---
 
@@ -361,6 +366,8 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `STRATA_NC_PROMO_BUDGET`, `STRATA_NC_SPLIT_MODE`, `STRATA_NC_W2_FUSED` | `2`, `cost`, `0` | `T<32` decode promo rate cap/step, auto-splitter mode (`cost\|exp\|het4`), and opt-in fused `T=1` W2 |
 | `STRATA_NC_VISION_LAZY`, `STRATA_NC_GRP_OPT`, `STRATA_NC_TC_MODE` | `1`, `1`, `2` | Lazy ViT (`-4.6 GiB` startup RSS), shared-mem grouped MoE, `m128` TC prefill |
 | `STRATA_NC_API_KEY` | unset | Optional Bearer token auth for built-in HTTP server |
+| `STRATA_NC_AUTO_THREADS`, `STRATA_NC_CPU_GATE_CUT` | opt-in (`1`, `0.0`) | Startup DDR-saturation CPU thread auto-benchmark and opt-in post-`clamped_relu2` sparsity pruning (`0.0` = 100% lossless) |
+| `STRATA_NC_CAPTURE_TAPS`, `STRATA_NC_CAPTURE_LAYERS` | opt-in (`taps.ltd`, CSV) | Record compact int8-quantized `.ltd` hidden-state tap datasets during inference for training custom DFlash-2 drafters via `nc_dflash2_trainer` |
 
 ---
 
@@ -498,10 +505,14 @@ cmake -S . -B build -G Ninja \
 cmake --build build --target maya-ds4 -j    # also creates POSIX strata-ds4 symlink
 cmake --build build --target maya-hy4 -j
 
-# 2. Mistral 5 NemoChonk (strata-nemochonk — standalone, auto-selects 6-SM fatbin 75;80;86;89;90;120)
+# 2. Mistral 5 NemoChonk (strata-nemochonk + standalone CUDA nc_dflash2_trainer)
 cmake -S src/nemochonk -B build-nemochonk -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-nemochonk -j
 ./build-nemochonk/nc_unit_test
+
+# Optional: Hardware Auto-Tuner & Standalone DFlash-2 Drafter Self-Trainer
+python3 tools/hw_tuner.py --cpu-only --nvme /mnt/nvme   # measures DDR4 saturation threads & recommends flags
+./build-nemochonk/nc_dflash2_trainer --data taps.ltd --layers 5 --steps 2000 --out ./my-dflash2-drafter
 
 # 3. Meta Muse-Glimmer 1.5 30B (strata-glimmer — standalone, zero llama.cpp/GGML dependencies)
 cmake -S src/glimmer -B build-glimmer -G Ninja \
@@ -628,4 +639,5 @@ Foundational engine components, weight formats, and upstream model checkpoints a
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT — GGUF/IQ/MMQ infrastructure)
 - [Tencent AngelSpec](https://github.com/Tencent/AngelSpec) (Apache-2.0 — DFly2.1 speculative decoding architecture) & Hy4.1-Flash model weights (Tencent HY License v1.0; `orcarouter/Hy4.1-flash-abliterated-GGUF`)
 - Mistral AI (`NemoChonk-Nano-95B` / `Flash-422B` under Mistral 5 Ecosystem Open-Weight License), TernaryNet (`T-NemoChonk-Flash-422B-GGUF`), TTGAI (`ml5_mxfp4_pruned_v1`), TensorFold (`DFlash2`), and [RNA4219/NemoSand](https://github.com/RNA4219/NemoSand) (cross-architecture Engram graft design & `M4-Sparse` adapter weights)
+- [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer) (MIT — inspiration for draft-head vocab shortlisting, pruned Markov rescoring, HUSH NVMe priority gating, sharded 4-way LRU, FP16 GPU-CPU mailbox/writeback, bandwidth-saturation thread tuning, AVX-2 LUT/`IQ2_XXS` kernels, and `.ltd` DFlash-2 self-training pipeline)
 - Meta Superintelligence Labs (`Muse-Glimmer-1.5-30B`), Unsloth (`UD-Q6_K_XL`), and DFlash-2 draft weights (respective upstream model licenses)

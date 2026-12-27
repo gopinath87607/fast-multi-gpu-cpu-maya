@@ -13,6 +13,7 @@
 #endif
 
 #include "ds4_os.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -469,14 +470,18 @@ private:
         uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
         for (;;) {
             Job job;
+            bool is_fg = true;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return quit_ || !q_.empty() || !qlo_.empty(); });
                 if (quit_ && q_.empty() && qlo_.empty()) break;
-                std::deque<Job>& q = !q_.empty() ? q_ : qlo_;   // (the batches read ahead only after the rest)
+                is_fg = !q_.empty();
+                std::deque<Job>& q = is_fg ? q_ : qlo_;   // (the batches read ahead only after the rest)
                 job = q.front();
                 q.pop_front();
             }
+            if (!is_fg && !ram_only_) maya::opt::hush_yield_bg(nullptr, 200);
+            maya::opt::HushGuard hush_fg(is_fg && !ram_only_);
             EgBatch& b = *job.b;
             int done = 0;
             if (job.zone) {

@@ -524,6 +524,12 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// share's rows give markov_add_q8's bits for them.
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
+/// (DS4_MARKOV_MARGIN) LocalMaxxer-inspired pruned Markov rescoring: skips >99% of vocab rows whose base logit
+/// is more than `margin` below the row maximum (1 float read instead of 272-512 B Markov row read per skipped token).
+void markov_add_pruned(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R,
+                       float* d_max, float margin, cudaStream_t s);
+void markov_add_q8_pruned(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R,
+                          float* d_max, float margin, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);

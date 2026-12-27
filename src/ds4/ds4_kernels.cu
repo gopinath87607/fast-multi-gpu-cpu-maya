@@ -3173,6 +3173,92 @@ __global__ void __launch_bounds__(kThreads) markov_q8_kernel(float* __restrict__
     if (lane == 0) logits[v] += a;
 }
 
+// 1-block max finder over logits[0..V) for DS4_MARKOV_MARGIN pruned Markov rescoring.
+__global__ void __launch_bounds__(1024) row_max_f32_kernel(const float* __restrict__ x, int V, float* __restrict__ out) {
+    __shared__ float sm[32];
+    float m = -3.4028234e38f;
+    for (int i = threadIdx.x; i < V; i += 1024) {
+        const float v = x[i];
+        if (v > m) m = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_down_sync(0xffffffffu, m, off);
+        if (o > m) m = o;
+    }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = m;
+    __syncthreads();
+    if (wid == 0) {
+        float g = sm[lane];
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o = __shfl_down_sync(0xffffffffu, g, off);
+            if (o > g) g = o;
+        }
+        if (lane == 0) *out = g;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) markov_pruned_kernel(float* __restrict__ logits,
+                                                                 const uint16_t* __restrict__ E,
+                                                                 const uint16_t* __restrict__ H,
+                                                                 const int* __restrict__ tok,
+                                                                 int V, int R,
+                                                                 const float* __restrict__ d_max,
+                                                                 float margin) {
+    pdl_wait();
+    pdl_trigger();
+    extern __shared__ float er[];
+    const uint16_t* erow = E + (size_t) (*tok) * R;
+    for (int i = threadIdx.x; i < R; i += blockDim.x) er[i] = bf16f(erow[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= V) return;
+    const float cut = *d_max - margin;
+    float base = 0.0f;
+    if (lane == 0) base = logits[v];
+    base = __shfl_sync(0xffffffffu, base, 0);
+    if (base < cut) return;
+    const uint16_t* hr = H + (size_t) v * R;
+    float a = 0.0f;
+    for (int c = lane * 8; c < R; c += 32 * 8) {
+        const uint4 q = *(const uint4*) (hr + c);
+        const __half2* hp = (const __half2*) &q;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(hp[i]);
+            a += f.x * er[c + 2 * i] + f.y * er[c + 2 * i + 1];
+        }
+    }
+    a = warp_sum(a);
+    if (lane == 0) logits[v] = base + a;
+}
+
+__global__ void __launch_bounds__(kThreads) markov_q8_pruned_kernel(float* __restrict__ logits,
+                                                                    const uint16_t* __restrict__ E,
+                                                                    const uint8_t* __restrict__ Hq,
+                                                                    const int* __restrict__ tok,
+                                                                    int V, int R,
+                                                                    const float* __restrict__ d_max,
+                                                                    float margin) {
+    pdl_wait();
+    pdl_trigger();
+    extern __shared__ float er[];
+    const uint16_t* erow = E + (size_t) (*tok) * R;
+    for (int i = threadIdx.x; i < R; i += blockDim.x) er[i] = bf16f(erow[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= V) return;
+    const float cut = *d_max - margin;
+    float base = 0.0f;
+    if (lane == 0) base = logits[v];
+    base = __shfl_sync(0xffffffffu, base, 0);
+    if (base < cut) return;
+    const float a = markov_row_q8(Hq + (size_t) v * (size_t) (R / 32) * 34, er, R, lane);
+    if (lane == 0) logits[v] = base + a;
+}
+
 // ---------------------------------------------------------------- the markov bias over a head group (markov_share)
 // a member's rows [v0, v0 + vn) of the bias (markov_kernel's sums, the prev token's E row already on the device, BF16)
 __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restrict__ logits,
@@ -5699,6 +5785,18 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     pdl_launch(markov_share_q8_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, Hq,
                erow, vn, R);
+}
+void markov_add_pruned(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R,
+                       float* d_max, float margin, cudaStream_t s) {
+    pdl_launch(row_max_f32_kernel, 1, 1024, 0, s, logits, V, d_max);
+    pdl_launch(markov_pruned_kernel, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, E, H,
+               tok, V, R, d_max, margin);
+}
+void markov_add_q8_pruned(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R,
+                          float* d_max, float margin, cudaStream_t s) {
+    pdl_launch(row_max_f32_kernel, 1, 1024, 0, s, logits, V, d_max);
+    pdl_launch(markov_q8_pruned_kernel, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, E, Hq,
+               tok, V, R, d_max, margin);
 }
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s) {
     pdl_launch(argmax_share_kernel, 1, 1024, 0, s, row, vn, v0, slot, seq);

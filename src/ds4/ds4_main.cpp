@@ -34,6 +34,7 @@
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
+#include "../core/lmx_cpu_opt.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
 #include "maya/platform/idle_gate.hpp"
@@ -4412,6 +4413,14 @@ int main(int argc, char** argv) {
         if (const char* dv = ds4_env("DS4_DFLY2_DRAFT"); dv != nullptr && *dv != 0 && std::atoi(dv) == 0) spec = false;
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
+    if (const char* at = std::getenv("DS4_AUTO_THREADS"); at && *at && std::atoi(at) != 0) {
+        const auto br = maya::opt::auto_bench_cpu_threads();
+        if (br.best_threads > 0) {
+            o.cpu_threads = br.best_threads;
+            std::fprintf(stderr, "ds4: DS4_AUTO_THREADS=1 picked %d CPU threads (%.2f GB/s vs %.2f GB/s peak)\n",
+                         br.best_threads, br.best_gbps, br.peak_gbps);
+        }
+    }
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();
