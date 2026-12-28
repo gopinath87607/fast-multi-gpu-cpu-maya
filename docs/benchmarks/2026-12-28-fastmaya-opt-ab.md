@@ -87,3 +87,33 @@ All three production models were benchmarked **one at a time** over the live HTT
 3. **`DS4_MAILBOX=1` Tradeoff (Non-Graph vs CUDA-Graph Decode):**
    - `DS4_MAILBOX=1` slightly improved `8.1K` prefill (`426.8 → 431.5 tok/s`, `+1.1%`) and TTFT (`2,678 ms`), and confirmed zero hangs/correctness with scaled FP16 + PDL split.
    - However, on non-CUDA-graph RAM-pinned decode (`3D`), the extra spin-wait kernel + FP16 round-trip slowed decode by `~6–12%` vs `3C` (`24.95 → 22.07 tok/s`). Keep `DS4_MAILBOX=0` for non-graph configs; reserve `DS4_MAILBOX=1` for CUDA-Graph-captured single-submission decode paths.
+
+---
+
+## 5. HorizonKV (`ashhart/HKV`, MIT License) Port & 3-Way `WHT-4` vs `FP8` vs `BF16` Benchmark
+
+Audited [`ashhart/HKV`](https://github.com/ashhart/HKV) (**HorizonKV v0.7.0**, **MIT License**, Copyright © 2026 Ash Hart) and ported its core mathematical & GPU primitives into [`src/core/hkv_kv_opt.hpp`](../../src/core/hkv_kv_opt.hpp) + live CUDA wiring in `strata-nemochonk` (`--kv-wht4 1` / `STRATA_NC_KV_WHT4=1`):
+
+- **Randomized Fast Walsh-Hadamard Transform (`RHT-256`) + Optimal Gaussian Lloyd-Max 4-bit KV Compression (`20.22 dB` SNR, `MSE = 0.0095`):**
+  - 100% in-register warp-shuffle butterfly (`__shfl_xor_sync`, zero shared memory, zero butterfly multiplications) for `head_dim = 256` (`NemoChonk-Nano-95B` & `NemoChonk-Flash-422B`).
+  - Uses exact orthogonality ($Q^T Q = I_{256}$): rotates $Q$ once before the KV loop, scores & accumulates $V$ directly in WHT space at **4× lower bandwidth than BF16 (2× lower than FP8)** across both decode split-K (`k_mqa_attn_mqa16_wht4`) and BF16 WMMA Tensor Core prefill (`k_mqa_attn_mqa16_wht4_tc`), and applies $Q^T$ once at the end.
+  - Keeps `idx_k` in `FP8` so all DSA Lightning Indexer kernels run untouched with zero recall loss.
+- **Additional Reusable Primitives in [`src/core/hkv_kv_opt.hpp`](../../src/core/hkv_kv_opt.hpp):** Theorem 2b Certified Moment-Box Zero-Drop Value Residuals (`pack_moment_box`, `score_moment_box`) and 4-part sign-split `QBox` interval bounds (`qbox_ub_dot`), all verified by [`tests/test_hkv_kv_opt.cu`](../../tests/test_hkv_kv_opt.cu) (`0.00e+00` CPU–GPU RHT-256 parity, `0.991` cosine across `T=1/4/16`, 100% sound Theorem 2b & QBox certificates) + `nc_unit_test` (`ALL UNIT TESTS: PASS`).
+
+### Live 4-GPU 3-Way Comparison on `NemoChonk-Nano-95B` (`1M` Context Pool, `STRATA_NC_AUTO_THREADS=1`, `VmSwap = 0 MiB`)
+
+| Metric | `kv=BF16` (`1B`) | `kv=FP8` (`--kv-fp8 1`) | **`kv=WHT4` (HKV MIT, `STRATA_NC_KV_WHT4=1`)** | WHT-4 vs BF16 | WHT-4 vs FP8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **1M KV Cache VRAM (8 DSA layers)** | `10.00 GiB` | `5.09 GiB` | **`3.09 GiB`** | **`-6.91 GiB` (`3.23×` smaller)** | **`-2.00 GiB` (`1.65×` smaller)** |
+| **VRAM MoE Experts (auto-filled)** | `5,117 / 14,336` (`35.7%`) | `6,785 / 14,336` (`47.3%`) | **`7,423 / 14,336` (`51.8%`)** | **`+2,306` slots (`+45.1%`)** | **`+638` slots (`+9.4%`)** |
+| **GPU 0 Bottleneck Experts (RTX 3060)** | `147 / 512` (`28.7%`) | `216 / 512` (`42.2%`) | **`240 / 512` (`46.9%`)** | **`+93` slots/layer** | **`+24` slots/layer** |
+| **`warmup` TTFT / Decode** | `995 ms` / `55.67 tok/s` | `909 ms` / `59.11 tok/s` | **`866 ms` / `59.32 tok/s`** | **`+14.9%` TTFT · `+6.6%` dec** | **`+5.0%` TTFT · `+0.4%` dec** |
+| **`code_256` TTFT** | `677.7 ms` (`97.4 pf`) | `582.1 ms` (`113.4 pf`) | **`521.9 ms` (`126.5 pf`)** | **`+29.9%` faster TTFT** | **`+11.5%` faster TTFT** |
+| **`reason_256` TTFT / Decode** | `869.5 ms` / `48.14 tok/s` | `702.7 ms` / **`53.57 tok/s`** | **`630.9 ms`** / `51.90 tok/s` | **`+37.8%` TTFT · `+7.8%` dec** | **`+11.4%` TTFT** / `-3.1%` |
+| **`8.2K` Engine Prefill (Client PF)** | `1,134.8` (`1,152.4`) | `1,294.5` (`1,268.2`) | **`1,392.7` (`1,362.2 tok/s`)** | **`+22.7%` (`+18.2%` client)** | **`+7.6%` (`+7.4%` client)** |
+| **`8.2K` Post-Prefill Decode** | `52.35 tok/s` | `56.16 tok/s` | **`58.08 tok/s`** | **`+10.9%` faster decode** | **`+3.4%` faster decode** |
+| **`8.2K` 128-Token Output SHA** | `3be054cd2f6b` | `3be054cd2f6b` | **`3be054cd2f6b`** | **128/128 bit-identical!** | **128/128 bit-identical!** |
+| **Engine `VmSwap` / `MinAvail`** | `0 MiB` / `182.4 GiB` | `0 MiB` / `190.2 GiB` | **`0 MiB` / `190.2 GiB`** | **`+7.8 GiB` more free RAM** | **`0 MiB` swap** |
+
+> **Why HKV `WHT-4` outperforms even `FP8` on mixed 4-GPU rigs:** Shrinking 1M KV from `10.00 GiB` (BF16) or `5.09 GiB` (FP8) down to **`3.09 GiB`** unlocks **`+2,306` extra VRAM MoE expert slots vs BF16 (`+638` vs FP8)**, pushing live VRAM expert hit rate to **`92.3%–96.0%`** while keeping 128/128 exact token parity after `8,245` tokens of context!
+

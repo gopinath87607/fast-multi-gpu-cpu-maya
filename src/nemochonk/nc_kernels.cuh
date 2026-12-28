@@ -377,6 +377,26 @@ void nc_mqa_attention_fp8(const __nv_bfloat16* q,
                           const int32_t* d_kv_lens = nullptr,
                           int max_kv_hint = 0);
 
+// ---- HorizonKV-inspired WHT-4 Lloyd-Max KV Cache (3.23x smaller than BF16, 1.65x smaller than FP8) ----
+void nc_kv_cache_append_wht4(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                             uint8_t* k_cache, float* k_scale,
+                             uint8_t* v_cache, float* v_scale,
+                             int pos_start, int T, int head_dim, cudaStream_t stream,
+                             const int32_t* d_block_table = nullptr, const int32_t* d_phys_pos = nullptr);
+
+void nc_mqa_attention_wht4(const __nv_bfloat16* q,
+                           const uint8_t* k_cache, const float* k_scale,
+                           const uint8_t* v_cache, const float* v_scale,
+                           const int32_t* sparse_idx, int topk,
+                           __nv_bfloat16* out,
+                           float* split_out_scratch, float* split_ml_scratch,
+                           int pos_start, int T, int n_heads, int head_dim,
+                           cudaStream_t stream,
+                           uint8_t* out_act_q8 = nullptr,
+                           const int32_t* d_block_table = nullptr,
+                           const int32_t* d_kv_lens = nullptr,
+                           int max_kv_hint = 0);
+
 void nc_fp8_roundtrip_test(const float* d_in, float* d_out, int n, cudaStream_t stream);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----

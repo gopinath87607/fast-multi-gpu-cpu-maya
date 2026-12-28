@@ -39,6 +39,7 @@ struct NcEngineOpts {
     bool eprof = true;                  // load/save NCEPROF1 hot-expert profile (.nc_eprof) for warm token-1 VRAM hits
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool kv_fp8 = true;                 // per-token scaled FP8-E4M3 KV + indexer cache (2x smaller/faster @ 1M ctx)
+    bool kv_wht4 = false;               // opt-in HKV WHT-4 Lloyd-Max K/V + FP8 indexer (3.23x smaller than BF16, frees +6.9 GiB VRAM)
     bool dense_fp8 = false;             // quantize BF16 dense linear weights -> FP8_B32 on load
     int  head_fp8 = -1;                 // LM head output.weight FP8_B32 (-1=auto/follow dense_fp8, 0=BF16, 1=FP8_B32)
     bool borrow = true;                 // borrow expert-pool tail slots for T>1 prefill workspace (keeps T=1 scratch tiny)
@@ -110,6 +111,7 @@ struct NcPlacementSummary {
     int kv_pool_tokens = 0;
     int kv_page_size = 256;
     bool kv_fp8 = false;
+    bool kv_wht4 = false;
     bool dense_fp8 = false;
     bool borrow_enabled = false;
     double expert_ram_gib = 0.0;

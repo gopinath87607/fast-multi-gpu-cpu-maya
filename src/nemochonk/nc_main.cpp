@@ -370,6 +370,7 @@ int main(int argc, char** argv) {
         else if (a == "--parallel") opts.parallel_slots = std::max(1, std::min(16, std::atoi(nx().c_str())));
         else if (a == "--kv-pool-tokens") opts.kv_pool_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv-fp8") opts.kv_fp8 = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--kv-wht4") opts.kv_wht4 = (std::atoi(nx().c_str()) != 0);
         else if (a == "--dense-fp8") opts.dense_fp8 = (std::atoi(nx().c_str()) != 0);
         else if (a == "--head-fp8") { int v = std::atoi(nx().c_str()); opts.head_fp8 = (v < 0) ? -1 : (v ? 1 : 0); }
         else if (a == "--borrow") opts.borrow = (std::atoi(nx().c_str()) != 0);

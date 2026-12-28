@@ -605,6 +605,7 @@ struct GdpState {
 
 struct DsaCache {
     bool kv_fp8 = false;
+    bool kv_wht4 = false;
     __nv_bfloat16* k_cache = nullptr;
     __nv_bfloat16* v_cache = nullptr;
     __nv_bfloat16* idx_k_cache = nullptr;
@@ -1214,6 +1215,7 @@ struct NcEngine::Impl {
         std::vector<uint16_t> saved_last_h;
         struct LayerKvDump {
             bool kv_fp8 = false;
+            bool kv_wht4 = false;
             std::vector<uint8_t> k_raw, v_raw, ik_raw;
             std::vector<float> k_scale, v_scale, ik_scale;
         };
@@ -1271,6 +1273,7 @@ struct NcEngine::Impl {
     int kquant_expert_count = 0;
     int sk_expert_count = 0;
     bool kv_fp8_active = false;
+    bool kv_wht4_active = false;
     bool dense_fp8_active = false;
     bool use_t1_graphs = true;
     // Refusal-direction ablation (runtime projection only; weights untouched)
@@ -2179,9 +2182,18 @@ struct NcEngine::Impl {
     }
 
     static bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, int max_ctx, const NcConfig& cfg,
-                                bool kv_fp8, std::string& err) {
-        dc.kv_fp8 = kv_fp8;
-        if (kv_fp8) {
+                                bool kv_fp8, std::string& err, bool kv_wht4 = false) {
+        dc.kv_wht4 = kv_wht4;
+        dc.kv_fp8 = kv_fp8 || kv_wht4;
+        if (kv_wht4) {
+            const size_t kv_b = (size_t)(cfg.head_dim / 2);
+            if (!(dc.k_cache_fp8     = g.dev_alloc<uint8_t>((size_t)max_ctx * kv_b, err))) return false;
+            if (!(dc.v_cache_fp8     = g.dev_alloc<uint8_t>((size_t)max_ctx * kv_b, err))) return false;
+            if (!(dc.idx_k_cache_fp8 = g.dev_alloc<uint8_t>((size_t)max_ctx * cfg.dsa_head_dim, err))) return false;
+            if (!(dc.k_scale         = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
+            if (!(dc.v_scale         = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
+            if (!(dc.idx_k_scale     = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
+        } else if (kv_fp8) {
             if (!(dc.k_cache_fp8     = g.dev_alloc<uint8_t>((size_t)max_ctx * cfg.head_dim, err))) return false;
             if (!(dc.v_cache_fp8     = g.dev_alloc<uint8_t>((size_t)max_ctx * cfg.head_dim, err))) return false;
             if (!(dc.idx_k_cache_fp8 = g.dev_alloc<uint8_t>((size_t)max_ctx * cfg.dsa_head_dim, err))) return false;
@@ -2303,8 +2315,9 @@ struct NcEngine::Impl {
             report_cuda_error(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g.stream), __FILE__, __LINE__);
         };
         if (c.kv_fp8) {
-            if (c.k_cache_fp8) cp(c.k_cache_fp8 + dp * hd, c.k_cache_fp8 + sp * hd, n * hd);
-            if (c.v_cache_fp8) cp(c.v_cache_fp8 + dp * hd, c.v_cache_fp8 + sp * hd, n * hd);
+            const size_t kv_s = c.kv_wht4 ? (hd / 2u) : hd;
+            if (c.k_cache_fp8) cp(c.k_cache_fp8 + dp * kv_s, c.k_cache_fp8 + sp * kv_s, n * kv_s);
+            if (c.v_cache_fp8) cp(c.v_cache_fp8 + dp * kv_s, c.v_cache_fp8 + sp * kv_s, n * kv_s);
             if (c.idx_k_cache_fp8) cp(c.idx_k_cache_fp8 + dp * ihd, c.idx_k_cache_fp8 + sp * ihd, n * ihd);
             if (c.k_scale) cp(c.k_scale + dp, c.k_scale + sp, n * sizeof(float));
             if (c.v_scale) cp(c.v_scale + dp, c.v_scale + sp, n * sizeof(float));
@@ -2520,10 +2533,12 @@ struct NcEngine::Impl {
             auto& d = sw.dsa_dumps[ti];
             const int n_t = tgt.pos_lim;
             d.kv_fp8 = tgt.cache->kv_fp8;
+            d.kv_wht4 = tgt.cache->kv_wht4;
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             if (d.kv_fp8) {
-                d.k_raw.resize((size_t)n_t * hd);
-                d.v_raw.resize((size_t)n_t * hd);
+                const size_t kv_s = d.kv_wht4 ? (hd / 2u) : hd;
+                d.k_raw.resize((size_t)n_t * kv_s);
+                d.v_raw.resize((size_t)n_t * kv_s);
                 d.ik_raw.resize((size_t)n_t * ihd);
                 d.k_scale.resize((size_t)n_t);
                 d.v_scale.resize((size_t)n_t);
@@ -2543,8 +2558,9 @@ struct NcEngine::Impl {
                 const size_t lt0 = (size_t)lp * KV_PAGE_SIZE;
                 const size_t pt0 = (size_t)sl.pages[(size_t)lp] * KV_PAGE_SIZE;
                 if (d.kv_fp8) {
-                    NC_CUDA_CHECK(cudaMemcpyAsync(d.k_raw.data() + lt0 * hd, tgt.cache->k_cache_fp8 + pt0 * hd, (size_t)cnt * hd, cudaMemcpyDeviceToHost, g.stream));
-                    NC_CUDA_CHECK(cudaMemcpyAsync(d.v_raw.data() + lt0 * hd, tgt.cache->v_cache_fp8 + pt0 * hd, (size_t)cnt * hd, cudaMemcpyDeviceToHost, g.stream));
+                    const size_t kv_s = d.kv_wht4 ? (hd / 2u) : hd;
+                    NC_CUDA_CHECK(cudaMemcpyAsync(d.k_raw.data() + lt0 * kv_s, tgt.cache->k_cache_fp8 + pt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyDeviceToHost, g.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(d.v_raw.data() + lt0 * kv_s, tgt.cache->v_cache_fp8 + pt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyDeviceToHost, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(d.ik_raw.data() + lt0 * ihd, tgt.cache->idx_k_cache_fp8 + pt0 * ihd, (size_t)cnt * ihd, cudaMemcpyDeviceToHost, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(d.k_scale.data() + lt0, tgt.cache->k_scale + pt0, (size_t)cnt * 4u, cudaMemcpyDeviceToHost, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(d.v_scale.data() + lt0, tgt.cache->v_scale + pt0, (size_t)cnt * 4u, cudaMemcpyDeviceToHost, g.stream));
@@ -2668,7 +2684,7 @@ struct NcEngine::Impl {
             const int n_t = targets[ti].pos_lim;
             const int n_pg = (n_t + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
             const auto& d = sw.dsa_dumps[ti];
-            const size_t per_tok = d.kv_fp8 ? hd : hd * 2u;
+            const size_t per_tok = d.kv_wht4 ? (hd / 2u) : (d.kv_fp8 ? hd : hd * 2u);
             const size_t per_tok_ik = d.kv_fp8 ? ihd : ihd * 2u;
             if (n_pg > need_pages || d.k_raw.size() < (size_t)n_t * per_tok ||
                 d.v_raw.size() < (size_t)n_t * per_tok || d.ik_raw.size() < (size_t)n_t * per_tok_ik ||
@@ -2721,8 +2737,9 @@ struct NcEngine::Impl {
                 const size_t lt0 = (size_t)lp * KV_PAGE_SIZE;
                 const size_t pt0 = (size_t)sl.pages[(size_t)lp] * KV_PAGE_SIZE;
                 if (d.kv_fp8) {
-                    NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->k_cache_fp8 + pt0 * hd, d.k_raw.data() + lt0 * hd, (size_t)cnt * hd, cudaMemcpyHostToDevice, g.stream));
-                    NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->v_cache_fp8 + pt0 * hd, d.v_raw.data() + lt0 * hd, (size_t)cnt * hd, cudaMemcpyHostToDevice, g.stream));
+                    const size_t kv_s = d.kv_wht4 ? (hd / 2u) : hd;
+                    NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->k_cache_fp8 + pt0 * kv_s, d.k_raw.data() + lt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyHostToDevice, g.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->v_cache_fp8 + pt0 * kv_s, d.v_raw.data() + lt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyHostToDevice, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->idx_k_cache_fp8 + pt0 * ihd, d.ik_raw.data() + lt0 * ihd, (size_t)cnt * ihd, cudaMemcpyHostToDevice, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->k_scale + pt0, d.k_scale.data() + lt0, (size_t)cnt * 4u, cudaMemcpyHostToDevice, g.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(tgt.cache->v_scale + pt0, d.v_scale.data() + lt0, (size_t)cnt * 4u, cudaMemcpyHostToDevice, g.stream));
@@ -4737,7 +4754,10 @@ struct NcEngine::Impl {
         run_dsa_in_proj(g, d, cfg, x_in, T, x_q8_pre, p_q, p_k, p_v, p_ik, p_iw, x_q8);
 
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
-        if (c.kv_fp8) {
+        if (c.kv_wht4) {
+            nc_kv_cache_append_wht4(p_k, p_v, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale, pos_start, T, cfg.head_dim, g.stream, d_bt);
+            nc_idx_k_cache_append_fp8(g.d_idx_kn, c.idx_k_cache_fp8, c.idx_k_scale, pos_start, T, idx_k_dim, g.stream, d_bt);
+        } else if (c.kv_fp8) {
             nc_kv_cache_append_fp8(p_k, p_v, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale, pos_start, T, cfg.head_dim, g.stream, d_bt);
             nc_idx_k_cache_append_fp8(g.d_idx_kn, c.idx_k_cache_fp8, c.idx_k_scale, pos_start, T, idx_k_dim, g.stream, d_bt);
         } else {
@@ -4780,7 +4800,13 @@ struct NcEngine::Impl {
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype) && d.wo.hadamard_block == 0) ? g.d_act_q8 : nullptr;
-        if (c.kv_fp8) {
+        if (c.kv_wht4) {
+            nc_mqa_attention_wht4(p_q, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
+                                  sparse_ptr, cfg.dsa_topk,
+                                  g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                                  pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8,
+                                  d_bt, nullptr, 0);
+        } else if (c.kv_fp8) {
             nc_mqa_attention_fp8(p_q, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
                                  sparse_ptr, cfg.dsa_topk,
                                  g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
@@ -4807,7 +4833,12 @@ struct NcEngine::Impl {
         run_dsa_in_proj(g, d, cfg, x_in, B, x_q8_pre, p_q, p_k, p_v, p_ik, p_iw, x_q8);
 
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, B, idx_k_dim, cfg.dsa_norm_eps, g.stream);
-        if (c.kv_fp8) {
+        if (c.kv_wht4) {
+            nc_kv_cache_append_wht4(p_k, p_v, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
+                                    0, B, cfg.head_dim, g.stream, nullptr, g.batch_phys_dev());
+            nc_idx_k_cache_append_fp8(g.d_idx_kn, c.idx_k_cache_fp8, c.idx_k_scale,
+                                      0, B, idx_k_dim, g.stream, nullptr, g.batch_phys_dev());
+        } else if (c.kv_fp8) {
             nc_kv_cache_append_fp8(p_k, p_v, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
                                    0, B, cfg.head_dim, g.stream, nullptr, g.batch_phys_dev());
             nc_idx_k_cache_append_fp8(g.d_idx_kn, c.idx_k_cache_fp8, c.idx_k_scale,
@@ -4860,7 +4891,13 @@ struct NcEngine::Impl {
             }
         }
 
-        if (c.kv_fp8) {
+        if (c.kv_wht4) {
+            nc_mqa_attention_wht4(p_q, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
+                                  g.d_idx_topk, cfg.dsa_topk,
+                                  g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                                  0, B, cfg.n_heads, cfg.head_dim, g.stream, nullptr,
+                                  nullptr, g.batch_eff_dev(), std::min(cfg.dsa_topk, max_kv_all));
+        } else if (c.kv_fp8) {
             nc_mqa_attention_fp8(p_q, c.k_cache_fp8, c.k_scale, c.v_cache_fp8, c.v_scale,
                                  g.d_idx_topk, cfg.dsa_topk,
                                  g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
@@ -6961,7 +6998,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     impl_->p2p_ok = (n_gpus > 1 && p2p_links == n_gpus - 1);
 
-    impl_->kv_fp8_active = opts.kv_fp8;
+    bool want_wht4 = opts.kv_wht4;
+    if (const char* we = std::getenv("STRATA_NC_KV_WHT4"); we && *we && std::atoi(we) != 0) want_wht4 = true;
+    impl_->kv_wht4_active = want_wht4 && (cfg_.head_dim == 256) && ((cfg_.n_heads & 15) == 0);
+    impl_->kv_fp8_active = opts.kv_fp8 || impl_->kv_wht4_active;
+    if (want_wht4 && !impl_->kv_wht4_active && !opts.quiet) {
+        std::fprintf(stderr, "[nc] warning: --kv-wht4 requires head_dim==256 and n_heads%%16==0 (got %d, %d); falling back\n",
+                     cfg_.head_dim, cfg_.n_heads);
+    }
     impl_->dense_fp8_active = opts.dense_fp8;
     if (const char* ge = std::getenv("STRATA_NC_GRAPHS")) {
         impl_->use_t1_graphs = (std::atoi(ge) != 0);
@@ -7059,6 +7103,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.kv_pool_tokens = kv_pool_toks;
     placement_.kv_page_size = Impl::KV_PAGE_SIZE;
     placement_.kv_fp8 = impl_->kv_fp8_active;
+    placement_.kv_wht4 = impl_->kv_wht4_active;
     placement_.dense_fp8 = impl_->dense_fp8_active;
     placement_.borrow_enabled = opts.borrow;
 
@@ -7106,7 +7151,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         ? ((double)draft_head_rows_plan * (double)cfg_.dim * 0.53125)
         : 0.0;
     const double mtp_fixed_res = (mtp_plan_active
-        ? (180e6 + (double)kv_pool_toks * (impl_->kv_fp8_active ? 680.0 : 1280.0))
+        ? (180e6 + (double)kv_pool_toks * (impl_->kv_wht4_active ? 416.0 : (impl_->kv_fp8_active ? 680.0 : 1280.0)))
         : 0.0) + draft_head_res + df2_fixed_res;
     const bool eff_head_fp8 = (!impl_->is_gguf) && ((opts.head_fp8 < 0) ? opts.dense_fp8 : (opts.head_fp8 != 0));
     const double lm_head_reserve = (double)cfg_.vocab_size * (double)cfg_.dim *
@@ -7128,8 +7173,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     } else if (split_mode != "exp") {
         const double w_bytes = (!impl_->is_gguf && impl_->dense_fp8_active) ? 1.03125 : (impl_->is_gguf ? 0.85 : 2.0);
         const double dsa_kv_bytes = (double)kv_pool_toks *
-            (impl_->kv_fp8_active ? ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
-                                  : ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2.0));
+            (impl_->kv_wht4_active ? ((double)(cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
+                                   : (impl_->kv_fp8_active ? ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
+                                                           : ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2.0)));
         const double gdp_slot_bytes = (double)eff_par * (
             2.0 * (double)(cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim()) * 3.0 +
             4.0 * (double)cfg_.gdp_n_v_heads * (double)cfg_.gdp_v_head_dim * (double)cfg_.gdp_qk_head_dim);
@@ -7194,8 +7240,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         // Exact per-block DP balancer for heterogeneous 3..8 GPU setups (1M KV + dense FP8 + mixed VRAM)
         const double w_bytes = (!impl_->is_gguf && impl_->dense_fp8_active) ? 1.03125 : (impl_->is_gguf ? 0.85 : 2.0);
         const double dsa_kv_bytes = (double)kv_pool_toks *
-            (impl_->kv_fp8_active ? ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
-                                  : ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2.0));
+            (impl_->kv_wht4_active ? ((double)(cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
+                                   : (impl_->kv_fp8_active ? ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) + 12.0)
+                                                           : ((double)(2 * cfg_.head_dim + cfg_.dsa_head_dim) * 2.0)));
         const double gdp_slot_bytes = (double)eff_par * (
             2.0 * (double)(cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim()) * 3.0 +
             4.0 * (double)cfg_.gdp_n_v_heads * (double)cfg_.gdp_v_head_dim * (double)cfg_.gdp_qk_head_dim);
@@ -7464,7 +7511,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
                 size_t kb0 = 0, kb1 = 0;
                 cudaMemGetInfo(&kb0, &tb);
-                if (!impl_->alloc_dsa_cache(g, dc, kv_pool_toks, cfg_, impl_->kv_fp8_active, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, kv_pool_toks, cfg_, impl_->kv_fp8_active, err, impl_->kv_wht4_active)) return false;
                 cudaMemGetInfo(&kb1, &tb);
                 kv_alloc_bytes = (kb0 > kb1) ? (kb0 - kb1) : 0;
             }
@@ -7527,7 +7574,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
                 size_t kb0 = 0, kb1 = 0;
                 cudaMemGetInfo(&kb0, &tb);
-                if (!impl_->alloc_dsa_cache(g, dc, kv_pool_toks, cfg_, impl_->kv_fp8_active, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, kv_pool_toks, cfg_, impl_->kv_fp8_active, err, impl_->kv_wht4_active)) return false;
                 cudaMemGetInfo(&kb1, &tb);
                 kv_alloc_bytes = (kb0 > kb1) ? (kb0 - kb1) : 0;
             }
@@ -7669,7 +7716,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             m.moe.eprof_layer_idx = cfg_.num_blocks();
             size_t mk0 = 0, mk1 = 0;
             cudaMemGetInfo(&mk0, &tb);
-            if (!impl_->alloc_dsa_cache(gl, m.cache, kv_pool_toks, cfg_, impl_->kv_fp8_active, err)) return false;
+            if (!impl_->alloc_dsa_cache(gl, m.cache, kv_pool_toks, cfg_, impl_->kv_fp8_active, err, impl_->kv_wht4_active)) return false;
             cudaMemGetInfo(&mk1, &tb);
             last_kv_bytes = (mk0 > mk1) ? (mk0 - mk1) : 0;
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
@@ -8365,7 +8412,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
                      (int)placement_.numa_bound, (int)placement_.numa_interleaved,
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
-                     impl_->kv_fp8_active ? "FP8" : "BF16",
+                     impl_->kv_wht4_active ? "WHT4" : (impl_->kv_fp8_active ? "FP8" : "BF16"),
                      impl_->dense_fp8_active ? "FP8" : "BF16",
                      (!impl_->gpus.empty() && impl_->gpus.back().output_w.is_fp8) ? "FP8" : "BF16",
                      (int)opts.borrow,

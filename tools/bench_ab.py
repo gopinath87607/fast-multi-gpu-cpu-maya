@@ -298,6 +298,7 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--keep-pin-scales", action="store_true")
+    ap.add_argument("--nano-kv-fp8", action="store_true", help="Override --kv-fp8 1 on nano preset for apples-to-apples KV A/B")
     ap.add_argument("--min-avail-gib", type=float, default=10.0)
     ap.add_argument("--max-swap-delta-mib", type=float, default=384.0)
     args = ap.parse_args()
@@ -326,9 +327,22 @@ def main():
         k, v = kv.split("=", 1)
         env[k] = v
 
+    cmd = list(PRESETS[args.preset])
+    if args.preset == "nano" and args.nano_kv_fp8:
+        cfg = json.load(open(f"{ROOT}/configs/nemochonk/nemochonk-nano-1m.json"))
+        cfg_args = list(cfg["args"])
+        for i, a in enumerate(cfg_args):
+            if a == "--kv-fp8" and i + 1 < len(cfg_args):
+                cfg_args[i + 1] = "1"
+        cfg["args"] = cfg_args
+        fp8_cfg = f"{out_dir}/nano_fp8_only.json"
+        with open(fp8_cfg, "w") as cf:
+            json.dump(cfg, cf, indent=2)
+        cmd = [fp8_cfg if x.endswith("nemochonk-nano-1m.json") else x for x in cmd]
+
     log_f = open(log_path, "wb")
     proc = subprocess.Popen(
-        PRESETS[args.preset],
+        cmd,
         cwd=ROOT,
         env=env,
         stdout=log_f,
