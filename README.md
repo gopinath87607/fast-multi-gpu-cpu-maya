@@ -287,8 +287,9 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS`, `MAYA_DS4_TPS_VRAM_OVERLAP` | optional | Uneven 128-aligned EXL3 TP slicing, cross-node CPU lanes, and `TP=4` TPS with VRAM overlap |
 | `MAYA_DS4_KV_GROW`, `MAYA_DS4_DRAFT_VRAM`, `DS4_RECENT` | `1`, `64` / `32` / `all`, `32` | Growable KV cache (port [`#1615`](https://github.com/mw00/project-maya/pull/1615)), drafter VRAM reserve (`all` prioritizes every DSpark expert in VRAM), and recent expert floor |
 | `DS4_DRAFT_SHORTLIST`, `DS4_MARKOV_MARGIN` | opt-in (`65536`, `12.0`) | Zero-copy vocab shortlist on DSpark draft LM head (100% lossless after verify) + GPU pruned Markov rescoring skipping >99% of low-logit rows |
-| `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL` | opt-in (`1`, `1`) | FP16 peer→host expert output writeback (2× less PCIe traffic, AVX2+F16C unpack) + live startup PCIe H2D bandwidth calibration |
+| `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL`, `DS4_MAILBOX` | opt-in (`1`, `1`, `1`) | FP16 peer→host expert output writeback (2× less PCIe), live startup PCIe H2D calibration (`sail`), and single-submission scaled-FP16 GPU–CPU mailbox |
 | `DS4_HUSH`, `DS4_AUTO_THREADS`, `DS4_CPU_GATE_CUT` | opt-in (`1`, `1`, `0.0`) | Foreground NVMe I/O priority gate (`HUSH`), startup DDR-saturation CPU thread auto-benchmark, and opt-in SwiGLU band-skip (`0.0` = 100% lossless) |
+| `DS4_IQ2XXS_FAST`, `DS4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
 
 ---
 
@@ -326,6 +327,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `HY4_HOT`, `HY4_HOT_FILE`, `HY4_PIN_REQUIRE`, `HY4_DROP_DENSE_CACHE` | `1`, path, `1`, `1` | Persistent hot-expert profile, strict THP `mlock`, and dense file-cache eviction |
 | `HY4_DRAFT_SHORTLIST`, `HY4_EG_LRU_MB`, `HY4_HUSH` | opt-in (`65536`, `512–4096`, `1`) | Shortlist vocab rows for MTP / DFly2.1 draft head (100% lossless), 4-way sharded fixed-RAM hot-row LRU cache for SSD-Engram, and foreground NVMe `HUSH` gate |
 | `HY4_AUTO_THREADS`, `HY4_CPU_GATE_CUT` | opt-in (`1`, `0.0`) | Startup DDR-saturation CPU thread auto-benchmark and opt-in SwiGLU gate-sparsity pruning (`0.0` = 100% lossless) |
+| `HY4_IQ2XXS_FAST`, `HY4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
 
 ---
 

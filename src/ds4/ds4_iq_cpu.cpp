@@ -5,6 +5,9 @@
 // from the call's token count where they time faster than ggml-cpu's dot (iq_rows_avx1).
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_cpu_prepare_rows.hpp"
+#include "../core/lmx_cpu_opt.hpp"
+#include <memory>
+#include <unordered_map>
 
 #if defined(MAYA_NATIVE_EXPERTS)
 #include "maya/kernels/cpu/iq1v_rows.hpp"
@@ -1117,6 +1120,122 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
         }
     }
 }
+
+// Opt-in branchless AVX-2 IQ2_XXS N=1..4 dot (MAYA_IQ2XXS_FAST / DS4_IQ2XXS_FAST / HY4_IQ2XXS_FAST).
+inline bool lmx_iq2xxs_fast_on() noexcept {
+    static const bool on = [] {
+        auto env_on = [](const char* k) {
+            const char* v = std::getenv(k);
+            return v != nullptr && *v != '\0' && std::atoi(v) != 0;
+        };
+        return maya::opt::cpu_has_avx2_fma_f16c() &&
+               (env_on("MAYA_IQ2XXS_FAST") || env_on("DS4_IQ2XXS_FAST") || env_on("HY4_IQ2XXS_FAST"));
+    }();
+    return on;
+}
+
+void iq2xxs_fast_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
+                        int r0, int r1) {
+    const size_t nb = (size_t) (n / QK_K);
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int c = nt - t0 < 4 ? nt - t0 : 4;
+        const block_q8_K* y[4];
+        for (int t = 0; t < c; ++t) y[t] = (const block_q8_K*) act[t0 + t];
+        float tmp[4];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t) r * rb;
+            switch (c) {
+                case 1: maya::opt::iq2xxs_dot_masked_q8k_n_avx2<1>(row, nb, iq2xxs_grid, y, tmp); break;
+                case 2: maya::opt::iq2xxs_dot_masked_q8k_n_avx2<2>(row, nb, iq2xxs_grid, y, tmp); break;
+                case 3: maya::opt::iq2xxs_dot_masked_q8k_n_avx2<3>(row, nb, iq2xxs_grid, y, tmp); break;
+                default: maya::opt::iq2xxs_dot_masked_q8k_n_avx2<4>(row, nb, iq2xxs_grid, y, tmp); break;
+            }
+            for (int t = 0; t < c; ++t) out[t0 + t][r - r0] = tmp[t];
+        }
+    }
+}
+
+// Opt-in AVX-2 vpshufb 64-row WIDE LUT GEMV for GGUF IQ1_S (MAYA_LUT_WIDE / DS4_LUT_WIDE / HY4_LUT_WIDE).
+// Lazily repacks and caches 64-row weight tiles in a 16-shard lock-free-friendly cache on first use.
+inline bool lmx_lut_wide_on() noexcept {
+    static const bool on = [] {
+        auto env_on = [](const char* k) {
+            const char* v = std::getenv(k);
+            return v != nullptr && *v != '\0' && std::atoi(v) != 0;
+        };
+        return maya::opt::cpu_has_avx2_fma_f16c() &&
+               (env_on("MAYA_LUT_WIDE") || env_on("DS4_LUT_WIDE") || env_on("HY4_LUT_WIDE"));
+    }();
+    return on;
+}
+
+struct Iq1sLutTileCache {
+    static constexpr size_t kShards = 16;
+    struct Key {
+        const uint8_t* ptr;
+        size_t nb;
+        bool operator==(const Key& o) const noexcept { return ptr == o.ptr && nb == o.nb; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            uint64_t h = (uint64_t) (uintptr_t) k.ptr ^ ((uint64_t) k.nb * 0x9e3779b97f4a7c15ULL);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return (size_t) h;
+        }
+    };
+    std::mutex mu[kShards];
+    std::unordered_map<Key, std::shared_ptr<std::vector<uint8_t>>, KeyHash> map[kShards];
+
+    std::shared_ptr<std::vector<uint8_t>> get_or_pack(const uint8_t* w_tile, size_t rb, size_t nb) {
+        const Key key{w_tile, nb};
+        const size_t sh = KeyHash{}(key) & (kShards - 1);
+        {
+            std::lock_guard<std::mutex> lk(mu[sh]);
+            auto it = map[sh].find(key);
+            if (it != map[sh].end()) return it->second;
+        }
+        auto packed = std::make_shared<std::vector<uint8_t>>(nb * maya::opt::kIq1sLutSbBytes);
+        maya::opt::iq1s_pack_wide_64(w_tile, rb, nb, iq1s_grid, packed->data());
+        std::lock_guard<std::mutex> lk(mu[sh]);
+        auto& slot = map[sh][key];
+        if (!slot) slot = std::move(packed);
+        return slot;
+    }
+};
+
+inline Iq1sLutTileCache& iq1s_lut_cache() {
+    static Iq1sLutTileCache c;
+    return c;
+}
+
+void iq1s_lut_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
+                     int r0, int r1) {
+    const size_t nb = (size_t) (n / QK_K);
+    const int n64 = ((r1 - r0) / 64) * 64;
+    if (n64 > 0) {
+        thread_local std::vector<maya::opt::Iq1sLutAct> acts;
+        acts.resize((size_t) nt);
+        for (int t = 0; t < nt; ++t) {
+            acts[(size_t) t] = maya::opt::build_iq1s_lut_act_from_q8k((const block_q8_K*) act[t], nb);
+        }
+        float tmp64[64];
+        for (int off = 0; off < n64; off += 64) {
+            const uint8_t* w_tile = w + (size_t) (r0 + off) * rb;
+            auto packed = iq1s_lut_cache().get_or_pack(w_tile, rb, nb);
+            for (int t = 0; t < nt; ++t) {
+                maya::opt::iq1s_gemv_wide_64(packed->data(), acts[(size_t) t], tmp64);
+                std::memcpy(out[t] + off, tmp64, sizeof(tmp64));
+            }
+        }
+    }
+    if (r0 + n64 < r1) {
+        std::vector<float*> tail_o((size_t) nt);
+        for (int t = 0; t < nt; ++t) tail_o[(size_t) t] = out[t] + n64;
+        iq1s_rows_n(w, rb, n, act, nt, tail_o.data(), r0 + n64, r1);
+    }
+}
 #endif  // IQ_X86
 
 // out[t][r - r0] for the rows of `type` (an own type only)
@@ -2125,6 +2244,36 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
                     float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86) && !defined(MAYA_LING_SWIGLU)
     if (r1 > r0 && nt > 0) {
+        if ((f.tg == GGML_TYPE_IQ2_XXS && lmx_iq2xxs_fast_on()) ||
+            (f.tg == GGML_TYPE_IQ1_S && lmx_lut_wide_on())) {
+            const int nr = r1 - r0;
+            thread_local std::vector<float> buf;
+            thread_local std::vector<float*> go, uo;
+            buf.resize((size_t) 2 * nt * nr);
+            go.resize((size_t) nt);
+            uo.resize((size_t) nt);
+            for (int t = 0; t < nt; ++t) {
+                go[(size_t) t] = buf.data() + (size_t) t * nr;
+                uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
+            }
+            if (f.tg == GGML_TYPE_IQ2_XXS) {
+                iq2xxs_fast_rows_n(gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
+                iq2xxs_fast_rows_n(up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+            } else {
+                iq1s_lut_rows_n(gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
+                iq1s_lut_rows_n(up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+            }
+            for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < nr; ++r) {
+                    float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+                    if (limit > 0.0f) {
+                        g = std::fmin(g, limit);
+                        u = std::fmin(std::fmax(u, -limit), limit);
+                    }
+                    ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
+                }
+            return;
+        }
         if (f.tg == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1m_cfg().fma != 0);
             return;
@@ -2183,6 +2332,20 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
+        if (f.td == GGML_TYPE_IQ2_XXS && lmx_iq2xxs_fast_on()) {
+            thread_local std::vector<float*> o;
+            o.resize((size_t) nt);
+            for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
+            iq2xxs_fast_rows_n(down, f.d_row, f.n_ff, hq, nt, o.data(), r0, r1);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ1_S && lmx_lut_wide_on()) {
+            thread_local std::vector<float*> o;
+            o.resize((size_t) nt);
+            for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
+            iq1s_lut_rows_n(down, f.d_row, f.n_ff, hq, nt, o.data(), r0, r1);
+            return;
+        }
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;

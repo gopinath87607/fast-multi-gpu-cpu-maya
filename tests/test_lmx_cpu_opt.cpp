@@ -264,6 +264,96 @@ static int test_iq2xxs_masked_avx2() {
     return 0;
 }
 
+static int test_iq1s_lut_wide64() {
+    struct MockQ8K {
+        float d;
+        int8_t qs[256];
+        int16_t bsums[16];
+    };
+    std::mt19937 rng(2026);
+    // Synthetic 2048-entry ternary grid {-1, 0, +1}
+    std::vector<uint64_t> grid(2048);
+    std::uniform_int_distribution<int> tdist(-1, 1);
+    for (int i = 0; i < 2048; ++i) {
+        int8_t b[8];
+        for (int j = 0; j < 8; ++j) b[j] = (int8_t)tdist(rng);
+        std::memcpy(&grid[i], b, 8);
+    }
+    const size_t n_sb = 2; // 512 cols
+    const size_t rb = n_sb * 50;
+    std::vector<uint8_t> raw(64 * rb);
+    for (size_t r = 0; r < 64; ++r) {
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            uint8_t* blk = raw.data() + r * rb + sb * 50;
+            uint16_t dh = maya::opt::f32_to_f16_scalar(0.25f + 0.01f * (float)r);
+            std::memcpy(blk, &dh, 2);
+            for (int j = 2; j < 50; ++j) blk[j] = (uint8_t)(rng() & 0xFF);
+        }
+    }
+    std::vector<MockQ8K> y(n_sb);
+    std::uniform_int_distribution<int> qd(-90, 90);
+    for (size_t sb = 0; sb < n_sb; ++sb) {
+        y[sb].d = 0.05f + 0.02f * (float)sb;
+        for (int j = 0; j < 256; ++j) y[sb].qs[j] = (int8_t)qd(rng);
+        for (int k = 0; k < 16; ++k) {
+            int32_t s = 0;
+            for (int j = 0; j < 16; ++j) s += y[sb].qs[k * 16 + j];
+            y[sb].bsums[k] = (int16_t)s;
+        }
+    }
+    std::vector<uint8_t> packed(n_sb * maya::opt::kIq1sLutSbBytes);
+    maya::opt::iq1s_pack_wide_64(raw.data(), rb, n_sb, grid.data(), packed.data());
+    auto act = maya::opt::build_iq1s_lut_act_from_q8k(y.data(), n_sb);
+
+    float out_fast[64] = {};
+    maya::opt::iq1s_gemv_wide_64(packed.data(), act, out_fast);
+
+    // Exact scalar IQ1_S reference (using the exact same kTop=31 activation quant as LUT)
+    float out_ref[64] = {};
+    for (size_t r = 0; r < 64; ++r) {
+        float acc = 0.0f;
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = raw.data() + r * rb + sb * 50;
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float dw = maya::opt::f16_to_f32_scalar(dh);
+            const uint8_t* qs = blk + 2;
+            float part = 0.0f;
+            for (size_t g = 0; g < 8; ++g) {
+                uint16_t qhg;
+                std::memcpy(&qhg, blk + 34 + g * 2, 2);
+                const int ls = 2 * ((qhg >> 12) & 7u) + 1;
+                const int sl = (qhg & 0x8000u) ? -ls : ls;
+                int mx = 0;
+                for (int i = 0; i < 32; ++i) mx = std::max(mx, std::abs((int)y[sb].qs[g * 32 + i]));
+                const float fmx = mx > 0 ? (float)mx : 1.0f;
+                const float xs = y[sb].d * (fmx / 31.0f);
+                const float inv = 31.0f / fmx;
+                int32_t s = 0;
+                for (int sub = 0; sub < 4; ++sub) {
+                    const uint16_t idx = (uint16_t)(qs[4 * g + sub] | (((qhg >> (3 * sub)) & 7u) << 8));
+                    const uint64_t gw = grid[idx];
+                    for (int j = 0; j < 8; ++j) {
+                        const int8_t wv = (int8_t)((gw >> (8 * j)) & 0xFFu);
+                        int iv = (int)std::lrintf((float)y[sb].qs[g * 32 + sub * 8 + j] * inv);
+                        iv = std::max(-31, std::min(31, iv));
+                        s += (int32_t)wv * iv;
+                    }
+                }
+                const int32_t bsum_g = (int32_t)y[sb].bsums[2 * g] + (int32_t)y[sb].bsums[2 * g + 1];
+                part += (float)(s * ls) * xs + 0.125f * y[sb].d * (float)(sl * bsum_g);
+            }
+            acc += dw * part;
+        }
+        out_ref[r] = acc;
+    }
+    float max_diff = 0.0f;
+    for (int r = 0; r < 64; ++r) max_diff = std::max(max_diff, std::fabs(out_fast[r] - out_ref[r]));
+    CHECK(max_diff < 1e-2f, "iq1s_gemv_wide_64 diverged from reference");
+    std::printf("PASS test_iq1s_lut_wide64 (max_diff=%.2e)\n", max_diff);
+    return 0;
+}
+
 static int test_auto_bench_threads() {
     auto res = maya::opt::auto_bench_cpu_threads(0, 8);
     CHECK(res.best_threads >= 1, "auto_bench_cpu_threads returned invalid thread count");
@@ -280,7 +370,8 @@ int main() {
     if (test_silu_gate_prune()) return 1;
     if (test_lut_wide64_gemv()) return 1;
     if (test_iq2xxs_masked_avx2()) return 1;
+    if (test_iq1s_lut_wide64()) return 1;
     if (test_auto_bench_threads()) return 1;
-    std::printf("ALL 7 CPU-ONLY UNIT TESTS PASSED!\n");
+    std::printf("ALL 8 CPU-ONLY UNIT TESTS PASSED!\n");
     return 0;
 }

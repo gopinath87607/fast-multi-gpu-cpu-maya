@@ -801,6 +801,7 @@ struct Dev {
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: route_pair's arrival count, zero between launches)
+    unsigned* mbox_flag = nullptr; // (DS4_MAILBOX=1: per-GPU intra-launch sync flag for FP16 GPU-CPU mailbox)
     // (DS4_FIN_FOLD) q's rotation left to attn_core's kv_rows launch: its Finish and vector count
     bool q_fin_on = false;
     int q_fin_n = 0;
@@ -2019,6 +2020,7 @@ struct Model::Impl {
     // answers in resps with the CPU lane's part, and the device waits for the answer only before the expert sum
     Req* reqs = nullptr;
     Resp* resps = nullptr;
+    mbox::MailboxState mbox_st;   // DS4_MAILBOX=1: single-submission FP16 pinned GPU-CPU mailbox
     // DS4_LANE_PARITY (gg::lane_parity, a GGUF): the CPU lane's low-bit experts in the device's arithmetic
     // (cpu_experts_par), each pick's output its own part of the sum - lane_picks [kRing][lane_nm][kWin][kPicks][dim],
     // host-mapped, with Resp::pmask saying which picks a window's answer holds there.  A tensor-parallel layer's answer
@@ -5731,6 +5733,7 @@ struct Model::Impl {
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
             if (!dalloc(d, d.pub_cnt, 1, err)) return false;   // (DS4_PUB_FOLD's count: zeroed)
+            if (!dalloc(d, d.mbox_flag, 4, err)) return false; // (DS4_MAILBOX=1: zeroed device sync word)
             if ((decode_trim & 2) && !(dalloc(d, d.qrq8, (size_t) kWin * g.q_lora, err) &&
                                        dalloc(d, d.qrd8, (size_t) kWin * g.q_lora / 32, err)))
                 return false;
@@ -6504,6 +6507,35 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (!hmap(lane_done, 32, err)) return false;
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
+            if (const char* mb = ds4_env("DS4_MAILBOX"); mb != nullptr && *mb != '\0' && std::atoi(mb) != 0) {
+                void *ml = nullptr, *mc = nullptr, *md = nullptr;
+                const size_t ml_b = sizeof(mbox::MailLayer) * (size_t) kRing;
+                const size_t mc_b = sizeof(uint16_t) * (size_t) kRing * (size_t) kWin * (size_t) g.dim;
+                const size_t md_b = sizeof(unsigned) * 4u;
+                if (cudaHostAlloc(&ml, ml_b, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostAlloc(&mc, mc_b, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostAlloc(&md, md_b, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                    std::memset(ml, 0, ml_b);
+                    std::memset(mc, 0, mc_b);
+                    std::memset(md, 0, md_b);
+                    host_allocs.push_back(ml);
+                    host_allocs.push_back(mc);
+                    host_allocs.push_back(md);
+                    mbox_st.layers = (mbox::MailLayer*) ml;
+                    mbox_st.cell_f16 = (uint16_t*) mc;
+                    mbox_st.doom = (unsigned*) md;
+                    mbox_st.dim = g.dim;
+                    mbox_st.ready = true;
+                    std::fprintf(stderr,
+                                 "ds4: DS4_MAILBOX=1: single-submission FP16 GPU-CPU mailbox active (%.2f MB pinned, 2x smaller PCIe reads)\n",
+                                 (double) (ml_b + mc_b + md_b) / 1048576.0);
+                } else {
+                    if (ml) cudaFreeHost(ml);
+                    if (mc) cudaFreeHost(mc);
+                    if (md) cudaFreeHost(md);
+                    std::fprintf(stderr, "ds4: WARN DS4_MAILBOX=1 pinned alloc failed; falling back to FP32 resps\n");
+                }
+            }
             for (auto& x : layer_of) x.store(-1);
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
@@ -20337,6 +20369,41 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
             }
+            if (mbox_st.ready) {
+                const int mslot = (int) (next % kRing);
+                const int D = g.dim;
+                mbox::MailLayer& ml = mbox_st.layers[mslot];
+                unsigned tmask = 0u;
+                uint16_t* cell_base = mbox_st.cell_f16 + (size_t) mslot * (size_t) kWin * (size_t) D;
+                alignas(32) float scaled_tmp[kMaxDim];
+                for (int t = 0; t < T; ++t) {
+                    ml.tok_scale[t] = 1.0f;
+                    if (rp.cpu[t]) {
+                        const float* src = rp.part[t];
+                        float amax = 0.0f;
+                        for (int e = 0; e < D; ++e) {
+                            const float a = std::fabs(src[e]);
+                            if (a > amax) amax = a;
+                        }
+                        if (amax > 16384.0f || (amax > 0.0f && amax < 1e-2f)) {
+                            const float sc = amax / 16384.0f;
+                            const float inv_sc = 16384.0f / amax;
+                            for (int e = 0; e < D; ++e) scaled_tmp[e] = src[e] * inv_sc;
+                            maya::opt::pack_f32_to_f16(scaled_tmp, cell_base + (size_t) t * (size_t) D, (size_t) D);
+                            ml.tok_scale[t] = sc;
+                        } else {
+                            maya::opt::pack_f32_to_f16(src, cell_base + (size_t) t * (size_t) D, (size_t) D);
+                            ml.tok_scale[t] = 1.0f;
+                        }
+                        tmask |= (1u << t);
+                    }
+                }
+                ml.cell_idx = (unsigned) mslot;
+                ml.tok_mask = tmask;
+                ml.n_tok = (unsigned) T;
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile unsigned*) &ml.done_seq = next;
+            }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
@@ -31338,7 +31405,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
-                              na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
+                              na[0], na[1], (!mbox_st.ready && lead && self_answer) ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
                               prior_for(l));
             }
@@ -31371,11 +31438,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: layer %d has every non-VRAM expert pinned - no CPU response wait\n",
                                  l.il);
+                const bool use_mbox_tok = mbox_st.ready && lead && nm == 1 && !zc_nowait && !late && !rh_mir() &&
+                                          lane_picks == nullptr;
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
                 ma.plan_w = d.rw;
-                ma.cpu_part = lead && !zc_nowait && !late ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = lead && !zc_nowait && !late ? &resps[slot].cpu[0] : nullptr;
+                ma.cpu_part = (lead && !zc_nowait && !late && !use_mbox_tok) ? resps[slot].part[0] : nullptr;
+                ma.cpu_flag = (lead && !zc_nowait && !late && !use_mbox_tok) ? &resps[slot].cpu[0] : nullptr;
                 if ((lead || lane_m) && !zc_nowait && lane_picks != nullptr) {
                     ma.cpu_picks = lane_pick_member(slot, mi);
                     ma.cpu_pick_stride = (size_t) D;
@@ -31403,7 +31472,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
-                if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
+                if ((lead || lane_m) && !zc_nowait && !rhd && !late && !use_mbox_tok) wait_seq(&resps[slot].seq, sq, s);
                 if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer in by DMA, read from this GPU)
                     if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
                     ma.cpu_part = rh_dresp->part[0];
@@ -31412,6 +31481,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (use_mbox_tok) {
+                    mbox::mailbox_wait_add_f16(&mbox_st.layers[slot], mbox_st.cell_f16, d.moe_out, sq, T, D,
+                                               d.mbox_flag, mbox_st.doom, s);
+                }
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
@@ -31517,6 +31590,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     mw.n_groups = d.n_groups;
                     gf::moe_win_group(mw, s);
                 }
+                const bool use_mbox_win = mbox_st.ready && lead && nm == 1 && !late && !rh_mir() &&
+                                          lane_picks == nullptr;
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -31524,15 +31599,15 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead && !late ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = (lead && !late && !use_mbox_win) ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead && !late ? resps[slot].cpu : nullptr;
+                wa.cpu_flag = (lead && !late && !use_mbox_win) ? resps[slot].cpu : nullptr;
                 if ((lead || lane_m) && lane_picks != nullptr) {
                     wa.cpu_picks = lane_pick_member(slot, mi);
                     wa.cpu_pick_stride = (size_t) D;
                     wa.cpu_pmask = resps[slot].pmask;
                 }
-                wa.wait_ptr = (lead && !late) || lane_m ? &resps[slot].seq : nullptr;
+                wa.wait_ptr = (((lead && !late) || lane_m) && !use_mbox_win) ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer waited for, in by DMA, read here)
                     const bool rhd = rh_direct_on(l);
@@ -31609,6 +31684,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
+                }
+                if (use_mbox_win) {
+                    mbox::mailbox_wait_add_f16(&mbox_st.layers[slot], mbox_st.cell_f16, d.moe_out, sq, T, D,
+                                               d.mbox_flag, mbox_st.doom, s);
                 }
                 if (x3s_l && x3s_mode == 2 && x3s_peer_max > 0) {
                     X3sDev& O = *x3s_dev[(size_t) l.dev];

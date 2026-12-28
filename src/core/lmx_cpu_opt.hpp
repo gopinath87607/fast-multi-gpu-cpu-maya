@@ -723,6 +723,292 @@ inline void iq2xxs_dot_masked_n_avx2(const uint8_t* row, size_t n_sb, const uint
         out[t] = _mm_cvtss_f32(_mm_add_ss(h2, _mm_shuffle_ps(h2, h2, 1)));
     }
 }
+
+// Direct zero-copy overload for ggml block_q8_K arrays (reads y[t][sb].qs and y[t][sb].d directly).
+template <int N, typename Q8KBlock>
+__attribute__((target("avx2,fma,f16c")))
+inline void iq2xxs_dot_masked_q8k_n_avx2(const uint8_t* row, size_t n_sb, const uint64_t* grid256,
+                                         const Q8KBlock* const y[N], float out[N]) noexcept {
+    static constexpr int kPlace[8] = {0, 1, 4, 5, 2, 3, 6, 7};
+    __m256 acc[N];
+    for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
+    const __m256i odd = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    const __m256i nib = _mm256_set1_epi8(15);
+    const __m256i spread = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bits = _mm256_set1_epi64x((long long) 0x8040201008040201ULL);
+    const __m256i one = _mm256_set1_epi8(1);
+    alignas(32) int32_t m[8];
+
+    for (size_t sb = 0; sb < n_sb; ++sb) {
+        const uint8_t* b = row + sb * 66;
+        _mm_prefetch((const char*) (b + 512), _MM_HINT_T0);
+        uint16_t dh;
+        std::memcpy(&dh, b, 2);
+        const float d = 0.125f * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) dh)));
+
+        const __m256i s = _mm256_castps_si256(_mm256_shuffle_ps(
+            _mm256_loadu_ps((const float*) (b + 2)), _mm256_loadu_ps((const float*) (b + 34)), 0xDD));
+        const __m256i a = _mm256_or_si256(_mm256_and_si256(s, _mm256_set1_epi32(0x7F)),
+                                          _mm256_and_si256(_mm256_slli_epi32(s, 1), _mm256_set1_epi32(0x7F00)));
+        const __m256i c = _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(s, 2), _mm256_set1_epi32(0x7F0000)),
+                                          _mm256_and_si256(_mm256_slli_epi32(s, 3), _mm256_set1_epi32(0x7F000000)));
+        const __m256i x = _mm256_or_si256(a, c);
+        const __m256i par = _mm256_xor_si256(
+            _mm256_shuffle_epi8(odd, _mm256_and_si256(x, nib)),
+            _mm256_shuffle_epi8(odd, _mm256_and_si256(_mm256_srli_epi16(x, 4), nib)));
+        _mm256_storeu_si256((__m256i*) m, _mm256_or_si256(x, par));
+
+        __m256i sumi[N];
+        for (int t = 0; t < N; ++t) sumi[t] = _mm256_setzero_si256();
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t* q = b + 2 + 8 * ib;
+            const __m128d lo = _mm_loadh_pd(_mm_load_sd((const double*) (grid256 + q[0])),
+                                            (const double*) (grid256 + q[1]));
+            const __m128d hi = _mm_loadh_pd(_mm_load_sd((const double*) (grid256 + q[2])),
+                                            (const double*) (grid256 + q[3]));
+            const __m256i w = _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256(lo), hi, 1));
+            const __m256i kv = _mm256_set1_epi16((int16_t) (2 * (q[7] >> 4) + 1));
+            const __m256i sm = _mm256_shuffle_epi8(_mm256_set1_epi32(m[kPlace[ib]]), spread);
+            const __m256i sg = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sm, bits), bits), one);
+            for (int t = 0; t < N; ++t) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i*) (y[t][sb].qs + 32 * ib));
+                const __m256i p16 = _mm256_maddubs_epi16(w, _mm256_sign_epi8(xv, sg));
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(p16, kv));
+            }
+        }
+        for (int t = 0; t < N; ++t) {
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * y[t][sb].d), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < N; ++t) {
+        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+        const __m128 h2 = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        out[t] = _mm_cvtss_f32(_mm_add_ss(h2, _mm_shuffle_ps(h2, h2, 1)));
+    }
+}
 #endif
+
+// ============================================================================
+// 8. AVX-2 vpshufb 64-Row WIDE LUT Repacker & GEMV for GGUF IQ1_S
+// Repacks 64 rows x cols of block_iq1_s (50B/256w) into cache-contiguous 64-row
+// vpshufb tiles: 4096B ternary nibbles + 512B ls[8][64] + 512B sl[8][64] + 256B d[64]
+// = 5376B per 256-col superblock. Zero iq1s_grid[2048] table lookups at decode!
+// ============================================================================
+inline constexpr size_t kIq1sLutSbBytes = 4096 + 512 + 512 + 256;
+
+struct Iq1sLutAct {
+    LutActTable lut;          // [nb * 8] groups of 32-elem LUT quads (xs already multiplied by q8k.d)
+    std::vector<float> db;    // [nb * 8]: 0.125f * q8k.d * (bsums[2g] + bsums[2g+1])
+};
+
+template <typename Q8KBlock>
+inline Iq1sLutAct build_iq1s_lut_act_from_q8k(const Q8KBlock* y, size_t n_sb) {
+    Iq1sLutAct act;
+    const size_t ng = n_sb * 8;
+    act.lut.t.resize(ng * 8);
+    act.lut.xs.resize(ng);
+    act.lut.sum.resize(ng);
+    act.db.resize(ng);
+    for (size_t sb = 0; sb < n_sb; ++sb) {
+        const float yd = y[sb].d;
+        for (size_t g = 0; g < 8; ++g) {
+            const size_t gi = sb * 8 + g;
+            const int8_t* qs = y[sb].qs + g * 32;
+            int mx = 0;
+            for (int i = 0; i < 32; ++i) {
+                int a = qs[i] < 0 ? -(int) qs[i] : (int) qs[i];
+                if (a > mx) mx = a;
+            }
+            const float fmx = mx > 0 ? (float) mx : 1.0f;
+            act.lut.xs[gi] = yd * (fmx / LutActTable::kTop);
+            const float inv = LutActTable::kTop / fmx;
+            int8_t q[32];
+            int32_t s = 0;
+            for (int i = 0; i < 32; ++i) {
+                int iv = (int) std::lrintf((float) qs[i] * inv);
+                iv = std::max(-31, std::min(31, iv));
+                q[i] = (int8_t) iv;
+                s += iv;
+            }
+            act.lut.sum[gi] = (int16_t) s;
+            const int32_t bsum_g = (int32_t) y[sb].bsums[2 * g] + (int32_t) y[sb].bsums[2 * g + 1];
+            act.db[gi] = 0.125f * yd * (float) bsum_g;
+            for (int p = 0; p < 8; ++p) {
+                build_pair_lut_scalar(q[4 * p + 0], q[4 * p + 1], act.lut.t[gi * 8 + (size_t) p].v);
+                build_pair_lut_scalar(q[4 * p + 2], q[4 * p + 3], act.lut.t[gi * 8 + (size_t) p].v + 16);
+            }
+        }
+    }
+    return act;
+}
+
+// Pack 64 rows of raw GGUF IQ1_S blocks (row stride `rb`, `n_sb` superblocks of 50B each) into WIDE64 LUT layout.
+inline void iq1s_pack_wide_64(const uint8_t* w_base, size_t rb, size_t n_sb,
+                              const uint64_t* iq1s_grid2048, uint8_t* dst) noexcept {
+    auto enc = [](int8_t v) -> uint8_t { return v < 0 ? 0u : (v == 0 ? 1u : 2u); };
+    int8_t tmp_w[64][32];
+    for (size_t sb = 0; sb < n_sb; ++sb) {
+        uint8_t* o = dst + sb * kIq1sLutSbBytes;
+        uint8_t* ls_out = o + 4096;
+        int8_t* sl_out = (int8_t*) (o + 4096 + 512);
+        float* d_out = (float*) (o + 4096 + 512 + 512);
+
+        for (size_t r = 0; r < 64; ++r) {
+            const uint8_t* blk = w_base + r * rb + sb * 50;
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            d_out[r] = f16_to_f32_scalar(dh);
+        }
+        for (size_t g = 0; g < 8; ++g) {
+            for (size_t r = 0; r < 64; ++r) {
+                const uint8_t* blk = w_base + r * rb + sb * 50;
+                const uint8_t* qs = blk + 2;
+                uint16_t qhg;
+                std::memcpy(&qhg, blk + 34 + g * 2, 2);
+                const uint8_t ls = (uint8_t) (2 * ((qhg >> 12) & 7u) + 1u);
+                const int8_t sl = (qhg & 0x8000u) ? (int8_t) (-(int) ls) : (int8_t) ls;
+                ls_out[g * 64 + r] = ls;
+                sl_out[g * 64 + r] = sl;
+                for (int sub = 0; sub < 4; ++sub) {
+                    const uint16_t idx = (uint16_t) (qs[4 * g + sub] | (((qhg >> (3 * sub)) & 7u) << 8));
+                    const uint64_t gw = iq1s_grid2048[idx];
+                    for (int j = 0; j < 8; ++j) {
+                        tmp_w[r][sub * 8 + j] = (int8_t) ((gw >> (8 * j)) & 0xFFu);
+                    }
+                }
+            }
+            for (size_t p = 0; p < 8; ++p) {
+                uint8_t* q0 = o + (g * 8 + p) * 64;
+                uint8_t* q1 = q0 + 32;
+                for (size_t r = 0; r < 32; ++r) {
+                    const uint8_t lo0 = enc(tmp_w[r][p * 4 + 0]) | (uint8_t) (enc(tmp_w[r][p * 4 + 1]) << 2);
+                    const uint8_t hi0 = enc(tmp_w[r + 32][p * 4 + 0]) | (uint8_t) (enc(tmp_w[r + 32][p * 4 + 1]) << 2);
+                    q0[r] = lo0 | (uint8_t) (hi0 << 4);
+                    const uint8_t lo1 = enc(tmp_w[r][p * 4 + 2]) | (uint8_t) (enc(tmp_w[r][p * 4 + 3]) << 2);
+                    const uint8_t hi1 = enc(tmp_w[r + 32][p * 4 + 2]) | (uint8_t) (enc(tmp_w[r + 32][p * 4 + 3]) << 2);
+                    q1[r] = lo1 | (uint8_t) (hi1 << 4);
+                }
+            }
+        }
+    }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+inline void iq1s_accum_group_avx2(__m256i ev, __m256i od, __m256i bias, __m256 xs, __m256 db,
+                                  const uint8_t* ls32, const int8_t* sl32, float* dst) noexcept {
+    ev = _mm256_sub_epi16(ev, bias);
+    od = _mm256_sub_epi16(od, bias);
+    const __m256i ilo = _mm256_unpacklo_epi16(ev, od);
+    const __m256i ihi = _mm256_unpackhi_epi16(ev, od);
+    const __m128i r[4] = {
+        _mm256_castsi256_si128(ilo),
+        _mm256_castsi256_si128(ihi),
+        _mm256_extracti128_si256(ilo, 1),
+        _mm256_extracti128_si256(ihi, 1)
+    };
+    for (int k = 0; k < 4; ++k) {
+        const __m256i v32 = _mm256_cvtepi16_epi32(r[k]);
+        const __m256i ls = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (ls32 + k * 8)));
+        const __m256i sl = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*) (sl32 + k * 8)));
+        const __m256 prod = _mm256_cvtepi32_ps(_mm256_mullo_epi32(v32, ls));
+        const __m256 term = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sl), db, _mm256_mul_ps(prod, xs));
+        _mm256_storeu_ps(dst + k * 8, _mm256_add_ps(_mm256_loadu_ps(dst + k * 8), term));
+    }
+}
+
+__attribute__((target("avx2,fma")))
+inline void iq1s_gemv_wide_64_avx2(const uint8_t* packed, const Iq1sLutAct& x, float out[64]) noexcept {
+    const size_t num_sb = x.lut.xs.size() / 8;
+    const __m256i nib = _mm256_set1_epi8(15);
+    const __m256i low = _mm256_set1_epi16(255);
+    const __m256i bias = _mm256_set1_epi16((int16_t) (16 * LutActTable::kMid));
+    alignas(32) float acc[64] = {};
+    for (size_t sb = 0; sb < num_sb; ++sb) {
+        const uint8_t* b = packed + sb * kIq1sLutSbBytes;
+        const uint8_t* ls_base = b + 4096;
+        const int8_t* sl_base = (const int8_t*) (b + 4096 + 512);
+        alignas(32) float part[64] = {};
+        for (size_t g = 0; g < 8; ++g) {
+            const size_t gi = sb * 8 + g;
+            const uint8_t* q = b + g * 512;
+            _mm_prefetch((const char*) (q + 1024), _MM_HINT_T0);
+            _mm_prefetch((const char*) (q + 1088), _MM_HINT_T0);
+            const __m256i* t = (const __m256i*) (x.lut.t.data() + gi * 8);
+            __m256i s0 = _mm256_setzero_si256();
+            __m256i s1 = _mm256_setzero_si256();
+            __m256i s2 = _mm256_setzero_si256();
+            __m256i s3 = _mm256_setzero_si256();
+            for (int p = 0; p < 8; ++p) {
+                const __m256i tt = _mm256_load_si256(t + p);
+                const __m256i t0 = _mm256_permute2x128_si256(tt, tt, 0x00);
+                const __m256i t1 = _mm256_permute2x128_si256(tt, tt, 0x11);
+                const __m256i v0 = _mm256_loadu_si256((const __m256i*) (q + p * 64));
+                const __m256i v1 = _mm256_loadu_si256((const __m256i*) (q + p * 64 + 32));
+                const __m256i lo = _mm256_add_epi8(
+                    _mm256_shuffle_epi8(t0, _mm256_and_si256(v0, nib)),
+                    _mm256_shuffle_epi8(t1, _mm256_and_si256(v1, nib)));
+                const __m256i hi = _mm256_add_epi8(
+                    _mm256_shuffle_epi8(t0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib)),
+                    _mm256_shuffle_epi8(t1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib)));
+                s0 = _mm256_add_epi16(s0, _mm256_and_si256(lo, low));
+                s1 = _mm256_add_epi16(s1, _mm256_srli_epi16(lo, 8));
+                s2 = _mm256_add_epi16(s2, _mm256_and_si256(hi, low));
+                s3 = _mm256_add_epi16(s3, _mm256_srli_epi16(hi, 8));
+            }
+            const __m256 xs = _mm256_set1_ps(x.lut.xs[gi]);
+            const __m256 db = _mm256_set1_ps(x.db[gi]);
+            iq1s_accum_group_avx2(s0, s1, bias, xs, db, ls_base + g * 64, sl_base + g * 64, part);
+            iq1s_accum_group_avx2(s2, s3, bias, xs, db, ls_base + g * 64 + 32, sl_base + g * 64 + 32, part + 32);
+        }
+        const float* ds = (const float*) (b + 4096 + 512 + 512);
+        for (int i = 0; i < 64; i += 8) {
+            _mm256_storeu_ps(acc + i, _mm256_fmadd_ps(_mm256_loadu_ps(ds + i), _mm256_loadu_ps(part + i), _mm256_loadu_ps(acc + i)));
+        }
+    }
+    std::memcpy(out, acc, sizeof(acc));
+}
+#endif
+
+inline void iq1s_gemv_wide_64(const uint8_t* packed, const Iq1sLutAct& x, float out[64]) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (cpu_has_avx2_fma_f16c()) {
+        iq1s_gemv_wide_64_avx2(packed, x, out);
+        return;
+    }
+#endif
+    const size_t num_sb = x.lut.xs.size() / 8;
+    std::memset(out, 0, sizeof(float) * 64);
+    for (size_t sb = 0; sb < num_sb; ++sb) {
+        const uint8_t* b = packed + sb * kIq1sLutSbBytes;
+        const uint8_t* ls_base = b + 4096;
+        const int8_t* sl_base = (const int8_t*) (b + 4096 + 512);
+        float part[64] = {};
+        for (size_t g = 0; g < 8; ++g) {
+            const size_t gi = sb * 8 + g;
+            const uint8_t* q = b + g * 512;
+            int32_t s[64] = {};
+            for (int p = 0; p < 8; ++p) {
+                const uint8_t* t0 = x.lut.t[gi * 8 + (size_t) p].v;
+                const uint8_t* t1 = t0 + 16;
+                for (int r = 0; r < 32; ++r) {
+                    const uint8_t v0 = q[p * 64 + r];
+                    const uint8_t v1 = q[p * 64 + 32 + r];
+                    s[r] += (int32_t) t0[v0 & 15u] + (int32_t) t1[v1 & 15u] - 2 * LutActTable::kMid;
+                    s[r + 32] += (int32_t) t0[v0 >> 4] + (int32_t) t1[v1 >> 4] - 2 * LutActTable::kMid;
+                }
+            }
+            for (int r = 0; r < 64; ++r) {
+                part[r] += (float) (s[r] * (int32_t) ls_base[g * 64 + r]) * x.lut.xs[gi] +
+                           (float) sl_base[g * 64 + r] * x.db[gi];
+            }
+        }
+        const float* ds = (const float*) (b + 4096 + 512 + 512);
+        for (int r = 0; r < 64; ++r) out[r] += ds[r] * part[r];
+    }
+}
 
 }  // namespace maya::opt
