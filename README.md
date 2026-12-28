@@ -221,6 +221,7 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 
 ### Detailed Benchmark Reports & Progress Charts
 
+- **3-Model Opt-In Flag A/B Research (`2026-12-28`)**: [docs/benchmarks/2026-12-28-fastmaya-opt-ab.md](docs/benchmarks/2026-12-28-fastmaya-opt-ab.md) (NemoChonk-Nano-95B `+3.7%` dec / `+3.6%` 8.2K PF; Hy4.1-Flash SSD-Engram `+7.1%` code / `+13.3%` post-7.7K dec; DeepSeek-V4.1-Flash `2.9bpw` `+6.5%` reasoning to **`24.95 tok/s`** + NUMA `MPOL_BIND` & BPE shortlist findings; `VmSwap=0 MiB`)
 - **DeepSeek-V4.1-Flash**: [docs/DS4-WORK.md](docs/DS4-WORK.md) · [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md) · [docs/DS4-EXPERT-CACHE-PREFETCH.md](docs/DS4-EXPERT-CACHE-PREFETCH.md) · [docs/DS4-SPEED-OPT.md](docs/DS4-SPEED-OPT.md) · [docs/prefill-progress.svg](docs/prefill-progress.svg)
 - **Hy4.1-Flash (`Mix-256G`)**: [docs/HY4.md](docs/HY4.md) (100% RAM-Engram vs `io_uring` SSD-Engram `677–731 tok/s` prefill progression & hardware ceiling analysis)
 - **Mistral 5 NemoChonk**: [docs/NEMOCHONK.md](docs/NEMOCHONK.md) · [docs/NEMOCHONK-PROGRESS.md](docs/NEMOCHONK-PROGRESS.md) · [docs/nemochonk-progress.svg](docs/nemochonk-progress.svg) · [docs/NEMOCHONK-FLASH-PROGRESS.md](docs/NEMOCHONK-FLASH-PROGRESS.md) · [docs/nemochonk-flash-progress.svg](docs/nemochonk-flash-progress.svg) · [2× RTX 3090 Report](docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md)
@@ -286,8 +287,8 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `MAYA_EXL3_AVX2_SHUF`, `DS4_CPU_W16` | `1`, `1` | Bit-exact AVX-2 `half_span` fold ([`#1799`](https://github.com/mw00/project-maya/pull/1799)) + Broadwell `W16` CPU tile (`-20%` to `-24%` latency) |
 | `DS4_TP_SHARES`, `DS4_TP_MIXED`, `DS4_LANE_ALL_NODES`, `MAYA_DS4_TPS`, `MAYA_DS4_TPS_VRAM_OVERLAP` | optional | Uneven 128-aligned EXL3 TP slicing, cross-node CPU lanes, and `TP=4` TPS with VRAM overlap |
 | `MAYA_DS4_KV_GROW`, `MAYA_DS4_DRAFT_VRAM`, `DS4_RECENT` | `1`, `64` / `32` / `all`, `32` | Growable KV cache (port [`#1615`](https://github.com/mw00/project-maya/pull/1615)), drafter VRAM reserve (`all` prioritizes every DSpark expert in VRAM), and recent expert floor |
-| `DS4_DRAFT_SHORTLIST`, `DS4_MARKOV_MARGIN` | opt-in (`65536`, `12.0`) | Zero-copy vocab shortlist on DSpark draft LM head (100% lossless after verify) + GPU pruned Markov rescoring skipping >99% of low-logit rows |
-| `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL`, `DS4_MAILBOX` | opt-in (`1`, `1`, `1`) | FP16 peer→host expert output writeback (2× less PCIe), live startup PCIe H2D calibration (`sail`), and single-submission scaled-FP16 GPU–CPU mailbox |
+| `DS4_DRAFT_SHORTLIST`, `DS4_MARKOV_MARGIN` | opt-in (`0` / `12.0`) | Pruned Markov rescoring (`12.0` skips >99% of low-logit rows, 100% lossless); `DS4_DRAFT_SHORTLIST` is experimental (DeepSeek's BPE vocab puts common tokens >65K — keep unset for max DSpark acceptance) |
+| `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL`, `DS4_MAILBOX` | opt-in (`1`, `1`, `0`) | Verified winners: FP16 peer→host writeback (2× less PCIe) + live startup PCIe H2D `sail()` (`+6.5%` reasoning decode to `24.95 tok/s`, `+2.6%` @ `8.1K`); `DS4_MAILBOX=1` is opt-in for CUDA-Graph decode |
 | `DS4_HUSH`, `DS4_AUTO_THREADS`, `DS4_CPU_GATE_CUT` | opt-in (`1`, `1`, `0.0`) | Foreground NVMe I/O priority gate (`HUSH`), startup DDR-saturation CPU thread auto-benchmark, and opt-in SwiGLU band-skip (`0.0` = 100% lossless) |
 | `DS4_IQ2XXS_FAST`, `DS4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
 
@@ -325,7 +326,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `HY4_DRAFT_OPT`, `HY4_DRAFT_ALPHA` | `1, 0.30` | Optimal-stopping multi-GPU DFly2.1 |
 | `HY4_RESERVE_GB` | `0.35,0.25,0.22,0.22` / `0.55,0.50,0.50,0.50` | Fine-grained per-GPU VRAM reserve in GiB |
 | `HY4_HOT`, `HY4_HOT_FILE`, `HY4_PIN_REQUIRE`, `HY4_DROP_DENSE_CACHE` | `1`, path, `1`, `1` | Persistent hot-expert profile, strict THP `mlock`, and dense file-cache eviction |
-| `HY4_DRAFT_SHORTLIST`, `HY4_EG_LRU_MB`, `HY4_HUSH` | opt-in (`65536`, `512–4096`, `1`) | Shortlist vocab rows for MTP / DFly2.1 draft head (100% lossless), 4-way sharded fixed-RAM hot-row LRU cache for SSD-Engram, and foreground NVMe `HUSH` gate |
+| `HY4_EG_LRU_MB`, `HY4_HUSH`, `HY4_DRAFT_SHORTLIST` | opt-in (`2048`, `1`, `0`) | Verified winners: 4-way sharded fixed-RAM hot-row LRU cache for SSD-Engram (`+7.1%` code, `+13.3%` post-7.7K dec, `-14.9%` TTFT) + foreground NVMe `HUSH` gate; keep `HY4_DRAFT_SHORTLIST` unset on non-freq-sorted BPE vocabs |
 | `HY4_AUTO_THREADS`, `HY4_CPU_GATE_CUT` | opt-in (`1`, `0.0`) | Startup DDR-saturation CPU thread auto-benchmark and opt-in SwiGLU gate-sparsity pruning (`0.0` = 100% lossless) |
 | `HY4_IQ2XXS_FAST`, `HY4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
 
