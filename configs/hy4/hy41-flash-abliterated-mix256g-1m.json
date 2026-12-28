@@ -8,7 +8,7 @@
     "--chunk",
     "4096",
     "--kv",
-    "q8",
+    "wht4",
     "--kv-streaming",
     "off",
     "--layer-split",
@@ -71,7 +71,9 @@
     "HY4_ATTN_TC": "1",
     "HY4_ATTN_FLASH": "1",
     "HY4_DECODE_PEERS": "0",
-    "MAYA_VRAM_LATE_MB": "0"
+    "MAYA_VRAM_LATE_MB": "0",
+    "HY4_HUSH": "1",
+    "HY4_KV_WHT4": "1"
   },
   "gpu": [
     0,

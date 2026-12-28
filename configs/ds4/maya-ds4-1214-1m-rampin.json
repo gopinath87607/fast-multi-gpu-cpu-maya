@@ -75,7 +75,7 @@
     "DS4_LATE_POST": "1",
     "DS4_SPLIT_CYCLIC": "1",
     "DS4_DSPARK_CONF": "0.60",
-    "DS4_MBIND_BIND": "1",
+    "DS4_MBIND_BIND": "0",
     "DS4_MARKOV_Q8": "1",
     "DS4_LANE_WAVE": "1",
     "DS4_LANE_XQ": "1",
@@ -113,7 +113,12 @@
     "DS4_PREFILL_CPU_SORT": "1",
     "DS4_YOCO_CUT_ROWS": "1",
     "DS4_YOCO_MIN": "1",
-    "DS4_PREFILL_CPU_CHEAP": "1"
+    "DS4_PREFILL_CPU_CHEAP": "1",
+    "DS4_MARKOV_MARGIN": "12.0",
+    "DS4_EXL3_STREAM_FP16": "1",
+    "DS4_EXL3_STREAM_SAIL": "1",
+    "DS4_HUSH": "1",
+    "DS4_INDEX_TC": "1"
   },
   "sampling": {
     "temperature": 1.0,
@@ -175,7 +180,7 @@
         "DS4_LATE_POST": "1",
         "DS4_SPLIT_CYCLIC": "1",
         "DS4_DSPARK_CONF": "0.60",
-        "DS4_MBIND_BIND": "1",
+        "DS4_MBIND_BIND": "0",
         "DS4_MARKOV_Q8": "1",
         "DS4_LANE_WAVE": "1",
         "DS4_LANE_XQ": "1",
@@ -213,7 +218,12 @@
         "DS4_PREFILL_CPU_SORT": "1",
         "DS4_YOCO_CUT_ROWS": "1",
         "DS4_YOCO_MIN": "1",
-        "DS4_PREFILL_CPU_CHEAP": "1"
+        "DS4_PREFILL_CPU_CHEAP": "1",
+        "DS4_MARKOV_MARGIN": "12.0",
+        "DS4_EXL3_STREAM_FP16": "1",
+        "DS4_EXL3_STREAM_SAIL": "1",
+        "DS4_HUSH": "1",
+        "DS4_INDEX_TC": "1"
       },
       "images": true,
       "reserve_mib": 450,
