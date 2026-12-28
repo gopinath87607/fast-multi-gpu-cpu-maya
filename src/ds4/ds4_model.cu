@@ -14698,22 +14698,30 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 const float* src;
                 uint8_t* dst;
             };
-            std::vector<QaItem> qa;
+            std::vector<QaItem> qa, extra_q;
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && !done[t]) {
-                        done[t] = true;
-                        xq_tok[nq++] = t;
+                    if (t < kWin) {
+                        if (!done[t]) {
+                            done[t] = true;
+                            xq_tok[nq++] = t;
+                        }
+                    } else {
+                        // DS4_PREFILL_CPU passes prompt rows t >= kWin into each slot's own row (kWin + slot);
+                        // quantize them here before step0 (step1 overwrites the slot only after all step0 bands finish).
+                        extra_q.push_back({x + (size_t) t * ldx, x_act(en, i)});
                     }
                 }
             // (DS4_LANE_PAR_QUANT only: the XQ path has its own quantizer loop further down, and quantizing
             //  the same rows twice would race the flow's readers - so this block stays empty unless asked)
             const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
-            if (par_q && nb > 0 && nq * nb > 1) {
+            bool extra_done = false;
+            if (par_q && nb > 0 && (nq + (int) extra_q.size()) * nb > 1) {
                 for (int q = 0; q < nq; ++q)
                     qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
+                for (const QaItem& it : extra_q) qa.push_back(it);
                 const int nqa = (int) qa.size();
                 const int W = std::max(1, pools[0]->size());
                 const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
@@ -14722,6 +14730,16 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
                                      qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
                 });
+                extra_done = true;
+            }
+            if (!extra_done && !extra_q.empty()) {
+                if (!pools.empty() && extra_q.size() >= 4) {
+                    pools[0]->run((int) extra_q.size(), [&](int q) {
+                        gg::iq_cpu_quant(fm.gu_act, extra_q[(size_t) q].src, E, extra_q[(size_t) q].dst);
+                    });
+                } else {
+                    for (const QaItem& it : extra_q) gg::iq_cpu_quant(fm.gu_act, it.src, E, it.dst);
+                }
             }
         }
         // DS4_LANE_XQ / MAYA_DS4_LANE_XQ=1 (off until measured): the rows' quantization as the flow
@@ -14926,15 +14944,32 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int xq_tok[kWin];
         int nq = 0;
         {
+            struct QaItem {
+                const float* src;
+                uint8_t* dst;
+            };
+            std::vector<QaItem> extra_q;
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
-                    if (t < kWin && !done[t]) {
-                        done[t] = true;
-                        xq_tok[nq++] = t;
+                    if (t < kWin) {
+                        if (!done[t]) {
+                            done[t] = true;
+                            xq_tok[nq++] = t;
+                        }
+                    } else {
+                        extra_q.push_back({x + (size_t) t * ldx, x_act(en, i)});
                     }
                 }
+            if (!extra_q.empty()) {
+                auto qone = [&](int q) {
+                    if (mx_gu) gg::mx_quant(extra_q[(size_t) q].src, E, extra_q[(size_t) q].dst);
+                    else gg::iq_cpu_quant(fm.gu_act, extra_q[(size_t) q].src, E, extra_q[(size_t) q].dst);
+                };
+                if (!pools.empty() && extra_q.size() >= 4) pools[0]->run((int) extra_q.size(), qone);
+                else for (int q = 0; q < (int) extra_q.size(); ++q) qone(q);
+            }
         }
         static const bool xq_on = [] {
             const char* v = ds4_env("DS4_LANE_XQ");

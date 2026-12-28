@@ -176,11 +176,13 @@ def main() -> int:
     ap.add_argument("--lib", default=str(pathlib.Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()),
                     help="(--requant) libggml-base")
     ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--out", help="(--requant) the folder to write to (default: --dir)")
+    ap.add_argument("--out", help="the folder to write to (default: --dir)")
     a = ap.parse_args()
     d = pathlib.Path(a.dir)
     if a.requant:
         return requant(d, a.requant, a.experts, a.dense, a.lib, a.jobs, a.out)
+    out_dir = pathlib.Path(a.out) if a.out else d
+    out_dir.mkdir(parents=True, exist_ok=True)
     entries, off = [], 0
     exp = re.compile(r"(mtp\.\d+\.ffn\.experts\.)(\d+)\.(w[123])\.weight$")
 
@@ -194,7 +196,7 @@ def main() -> int:
         return [(t, False) for t in plain] + [("%s%d.%s.weight" % (p, i, r), i < n[(p, r)] - 1)
                                               for p, r in roles for i in range(n[(p, r)])]
 
-    with (d / "dspark.bin.part").open("wb") as f:
+    with (out_dir / "dspark.bin.part").open("wb") as f:
         for name in SHARDS:
             raw, head, base = shard(d / name)
             for t, packed in order(head):
@@ -220,10 +222,10 @@ def main() -> int:
                 f.write(b"\0" * pad)
                 off += pad
             del raw
-    (d / "dspark.bin.part").replace(d / "dspark.bin")
+    (out_dir / "dspark.bin.part").replace(out_dir / "dspark.bin")
     cfg = dspark_config(d)
-    (d / "dspark.json").write_text(json.dumps({"from": list(SHARDS), "tensors": entries, **({"config": cfg} if cfg else {})}))
-    print(f"dspark.bin: {len(entries)} tensors, {off / 1e9:.2f} GB" +
+    (out_dir / "dspark.json").write_text(json.dumps({"from": list(SHARDS), "tensors": entries, **({"config": cfg} if cfg else {})}))
+    print(f"{out_dir / 'dspark.bin'}: {len(entries)} tensors, {off / 1e9:.2f} GB" +
           (", its geometry from config.json" if cfg else " (no config.json beside the shards: pack_gguf.py takes "
                                                           "DeepSeek-V4.1-Flash's own DSpark geometry when the GGUF has none)"))
     return 0

@@ -447,24 +447,64 @@ def write_tokenizer(out: pathlib.Path, kv: dict, template: str | None):
         (out / "chat_template.jinja").write_text(template, encoding="utf-8")
 
 
+def read_maya_pack(pack_dir: pathlib.Path) -> tuple[dict[str, str], dict[str, tuple[str, pathlib.Path, int, int, list[int]]]]:
+    """Read an existing maya-ds4 pack's ds4.txt and tensors.txt, resolving backing file symlinks."""
+    ds4_txt = pack_dir / "ds4.txt"
+    tensors_txt = pack_dir / "tensors.txt"
+    if not ds4_txt.is_file() or not tensors_txt.is_file():
+        raise SystemExit("%s: not a maya-ds4 pack (missing ds4.txt or tensors.txt)" % pack_dir)
+    cfg: dict[str, str] = {}
+    for line in ds4_txt.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or " " not in line:
+            continue
+        k, v = line.split(" ", 1)
+        cfg[k] = v.strip()
+    base_dir = pathlib.Path(cfg["model_dir"]).expanduser().resolve() if "model_dir" in cfg else pack_dir.parent.resolve()
+    files: dict[int, pathlib.Path] = {}
+    tensors: dict[str, tuple[str, pathlib.Path, int, int, list[int]]] = {}
+    for line in tensors_txt.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "file" and len(parts) >= 3:
+            files[int(parts[1])] = (base_dir / parts[2]).resolve()
+        elif parts[0] == "t" and len(parts) >= 6:
+            name, dt, fi, off, nb = parts[1], parts[2], int(parts[3]), int(parts[4]), int(parts[5])
+            shape = [int(x) for x in parts[6:]]
+            if fi not in files:
+                raise SystemExit("%s: tensor %s references unknown file index %d" % (tensors_txt, name, fi))
+            tensors[name] = (dt, files[fi], off, nb, shape)
+    return cfg, tensors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="the directory of the GGUF's shards")
     ap.add_argument("--out", help="default: <model>/maya-ds4")
     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
+    ap.add_argument("--vision-pack", help="an existing maya-ds4 pack directory whose BF16 vision/aligner/marker "
+                                          "tensors and vision.* config are reused in place (zero copy)")
     ap.add_argument("--drafter", help="the DSpark drafter's .json (from drafter_pack.py or drafter_from_gguf.py; "
                                   "default <model>/../dspark/dspark.json)")
     ap.add_argument("--engram", help="a .gguf file or folder of the Engram tables' GGUF set: fills missing Engram "
                                      "tables, or replaces existing engram_embd tables when given explicitly "
                                      "(default: <model>/../Engram, when lacking and whole)")
+    ap.add_argument("--engram-pack", help="an existing maya-ds4 pack directory whose Engram embed tables (e.g. native "
+                                          "FP8 F8_E4M3 + F8_E8M0 safetensors) are reused in place after verifying "
+                                          "engram.bin hash parity (zero copy)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
     ap.add_argument("--without", nargs="+", default=[],
-                    help="shards of the split left out on purpose: they hold only its Engram tables, which --engram's "
-                         "set gives instead (orcarouter's shard 2: the setup takes Maya's Q6_K tables for it)")
+                    help="shards of the split left out on purpose: they hold only its Engram tables, which --engram "
+                         "or --engram-pack gives instead (e.g. unsloth's shard 7 or orcarouter's shard 2)")
     a = ap.parse_args()
-    if a.without and not a.engram:
-        raise SystemExit("--without: the Engram tables then come from --engram's set - name it")
+    if a.without and not a.engram and not a.engram_pack:
+        raise SystemExit("--without: the Engram tables then come from --engram or --engram-pack - name one")
+    if a.engram and a.engram_pack:
+        raise SystemExit("--engram and --engram-pack: pick one")
+    if a.vision and a.vision_pack:
+        raise SystemExit("--vision and --vision-pack: pick one")
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
     shards = [model / n for n in a.shards] if a.shards else sorted(model.glob("*.gguf"))
@@ -505,12 +545,59 @@ def main() -> int:
                                 for il in layers for alts in parts)
     # the tables in a GGUF of their own beside the shards (the model's engram.file names it)
     own = kv.get("%s.engram.file" % arch)
-    if lacking and not a.engram and (side or (own and (model / own).is_file())):
+    if a.engram_pack:
+        eg_dir, egs = None, []
+    elif lacking and not a.engram and (side or (own and (model / own).is_file())):
         eg_dir, egs = model, side or [Gguf(model / own)]
     else:
         eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
+    eg_pack_dir = None
+    eg_pack_tensors = []   # (name, dt, resolved_path, off, nb, shape)
+    have_eg_pack = set()
     replaced = set()
+    if a.engram_pack:
+        eg_pack_dir = pathlib.Path(a.engram_pack).expanduser().resolve()
+        if not (eg_pack_dir / "engram.bin").is_file():
+            raise SystemExit("%s: missing engram.bin (--engram-pack)" % eg_pack_dir)
+        _, p_tensors = read_maya_pack(eg_pack_dir)
+        eg_rows = list(kv.get("%s.engram.num_embeddings" % arch, []))
+        eg_hd = kv.get("%s.engram.head_dim" % arch)
+        if not layers:
+            raise SystemExit("%s: GGUF has no engram.layers metadata (--engram-pack)" % model)
+        for idx, il in enumerate(layers):
+            w_name = "layers.%d.engram.embed.weight" % il
+            if w_name not in p_tensors:
+                raise SystemExit("%s: missing %s (--engram-pack)" % (eg_pack_dir, w_name))
+            dt, fp, off, nb, shape = p_tensors[w_name]
+            if not fp.is_file() or off + nb > fp.stat().st_size:
+                raise SystemExit("%s: %s backing file %s missing or truncated" % (eg_pack_dir, w_name, fp))
+            if len(shape) != 2 or (eg_hd and shape[1] != eg_hd) or (idx < len(eg_rows) and shape[0] != eg_rows[idx]):
+                raise SystemExit("%s: %s shape %s does not match GGUF [%s, %s]" %
+                                 (eg_pack_dir, w_name, shape, eg_rows[idx] if idx < len(eg_rows) else "?", eg_hd))
+            eg_pack_tensors.append((w_name, dt, fp, off, nb, shape))
+            if dt == "F8_E4M3":
+                s_name = "layers.%d.engram.embed.scale" % il
+                if s_name not in p_tensors:
+                    raise SystemExit("%s: missing %s for F8_E4M3 Engram (--engram-pack)" % (eg_pack_dir, s_name))
+                sdt, sfp, soff, snb, sshape = p_tensors[s_name]
+                if sdt != "F8_E8M0":
+                    raise SystemExit("%s: %s has dtype %s (F8_E8M0 expected)" % (eg_pack_dir, s_name, sdt))
+                if not sfp.is_file() or soff + snb > sfp.stat().st_size:
+                    raise SystemExit("%s: %s backing file %s missing or truncated" % (eg_pack_dir, s_name, sfp))
+                if len(sshape) != 2 or sshape[0] != shape[0] or sshape[1] != shape[1] // 32:
+                    raise SystemExit("%s: %s shape %s does not match [%d, %d]" %
+                                     (eg_pack_dir, s_name, sshape, shape[0], shape[1] // 32))
+                eg_pack_tensors.append((s_name, sdt, sfp, soff, snb, sshape))
+            gg_nm = "blk.%d.engram_embd.weight" % il
+            if gg_nm in have:
+                replaced.add(gg_nm)
+            have_eg_pack.add(gg_nm)
+        if replaced:
+            for g in gs:
+                g.tensors = [t for t in g.tensors if t[0] not in replaced]
+            gs = [g for g in gs if g.tensors]
+            have -= replaced
     if eg_dir is not None:
         eshards = [g.path for g in egs]
         eg_has_hash = any(
@@ -565,9 +652,10 @@ def main() -> int:
     for il in kv.get("%s.engram.layers" % arch, []):
         for alts in parts:
             nms = ["blk.%d.%s.weight" % (il, p) for p in alts]
-            if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
-                raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
-                                 "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % nms[0])
+            if not any(nm in have or nm in have_eg_pack or
+                       any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
+                raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram / "
+                                 "--engram-pack, or <model>/../Engram/)" % nms[0])
 
     def rel_path(p: pathlib.Path, what: str = "file") -> str:
         try:
@@ -628,8 +716,25 @@ def main() -> int:
     # the DSpark drafter (drafter_pack.py's dspark.bin beside the quants' folders, from DeepSeek's checkpoint): its
     # three blocks as mtp.0-2, so the engine drafts with them
     files = names
+    file_index = {fn: i for i, fn in enumerate(files)}
+
+    def add_ext_file(p: pathlib.Path, what: str) -> int:
+        r = rel_path(p, what)
+        if r not in file_index:
+            file_index[r] = len(files)
+            files.append(r)
+        return file_index[r]
+
     if eg_from:
         print("Engram tables from %s (%d shards)" % (eg_dir, len(eg_from)))
+    if eg_pack_tensors:
+        eg_pack_files = set()
+        for name, dt, fp, off, nb, shape in eg_pack_tensors:
+            fi = add_ext_file(fp, "Engram file")
+            eg_pack_files.add(fp)
+            tensors.append((name, dt, fi, off, nb, shape))
+        print("Engram tables from pack %s (%d tensors in %d files, zero-copy)" %
+              (eg_pack_dir, len(eg_pack_tensors), len(eg_pack_files)))
     drafter = pathlib.Path(a.drafter).expanduser().resolve() if a.drafter else model.parent / "dspark" / "dspark.json"
     if a.drafter and not drafter.is_file():
         raise SystemExit("%s: no drafter there" % drafter)
@@ -658,6 +763,7 @@ def main() -> int:
         if any(char.isspace() for char in drafter_file):
             raise SystemExit(f"{drafter}: the drafter path relative to the model cannot contain whitespace")
         files.append(drafter_file)
+        file_index[drafter_file] = len(files) - 1
         groups = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])
         for name, dt, off, nb, shape in dinfo["tensors"]:
             if name.endswith(".attn.wo_a.weight"):   # (one entry a group, as the trunk's)
@@ -666,11 +772,32 @@ def main() -> int:
                                     off + i * (nb // groups), nb // groups, [shape[0] // groups, shape[1]]))
                 continue
             tensors.append((name, dt, len(files) - 1, off, nb, shape))
-    # the vision tower (vision_pack.py's vision.bin, from DeepSeek's checkpoint): its tensors under the checkpoint's
-    # names, the picture span's marker rows, and the geometry config.json gives them
+    # the vision tower (vision_pack.py's vision.bin, from DeepSeek's checkpoint, or reused zero-copy from --vision-pack):
+    # its tensors under the checkpoint's names, the picture span's marker rows, and the geometry config.json gives them
     vdir = pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision"
     vision = {}
-    if (vdir / "vision.json").is_file() and (vdir / "vision.bin").is_file():
+    if a.vision_pack:
+        vp_dir = pathlib.Path(a.vision_pack).expanduser().resolve()
+        vp_cfg, vp_tensors = read_maya_pack(vp_dir)
+        vp_picked = [(nm, *vals) for nm, vals in vp_tensors.items()
+                     if nm.startswith(("vision.", "aligner.")) or nm in ("image_start", "image_newline", "image_end")]
+        vp_names = {x[0] for x in vp_picked}
+        for req in ("vision.patch_embed.proj.weight", "image_start", "image_newline", "image_end"):
+            if req not in vp_names:
+                raise SystemExit("%s: missing %s (--vision-pack)" % (vp_dir, req))
+        vp_files = set()
+        for nm, dt, fp, off, nb, shape in vp_picked:
+            if not fp.is_file() or off + nb > fp.stat().st_size:
+                raise SystemExit("%s: %s backing file %s missing or truncated" % (vp_dir, nm, fp))
+            fi = add_ext_file(fp, "vision file")
+            vp_files.add(fp)
+            tensors.append((nm, dt, fi, off, nb, shape))
+        vision = {k: v for k, v in vp_cfg.items() if k.startswith("vision.") or k == "image_token_id"}
+        if "vision.num_hidden_layers" not in vision or "image_token_id" not in vision:
+            raise SystemExit("%s: missing vision.num_hidden_layers or image_token_id (--vision-pack)" % vp_dir)
+        print("Vision tower from pack %s (%d tensors in %d files, zero-copy)" %
+              (vp_dir, len(vp_picked), len(vp_files)))
+    elif (vdir / "vision.json").is_file() and (vdir / "vision.bin").is_file():
         try:
             rel = os.path.relpath(vdir / "vision.bin", model).replace(os.sep, "/")
         except ValueError:     # (Windows: another drive)
@@ -678,12 +805,21 @@ def main() -> int:
         if " " in rel:
             raise SystemExit("%s: the vision folder's path relative to the model has a space" % vdir)
         files.append(rel)
+        file_index[rel] = len(files) - 1
         info = json.loads((vdir / "vision.json").read_text())
         for name, dt, off, nb, shape in info["tensors"]:
             tensors.append((name, dt, len(files) - 1, off, nb, shape))
         vision = info["config"]
 
     out.mkdir(parents=True, exist_ok=True)
+    nl, cols = write_engram(out / "engram.bin", kv, vocab)
+    if eg_pack_dir is not None:
+        want_eg = (eg_pack_dir / "engram.bin").read_bytes()
+        got_eg = (out / "engram.bin").read_bytes()
+        if want_eg != got_eg:
+            (out / "engram.bin").unlink(missing_ok=True)
+            raise SystemExit("%s: engram.bin hash tables do not match %s (different checkpoint revision?)" %
+                             (model, eg_pack_dir))
     with (out / "ds4.txt").open("w") as f:
         for k, v in geo.items():
             if v is None:
@@ -700,7 +836,6 @@ def main() -> int:
             f.write("file %d %s\n" % (i, name))
         for name, dt, fi, off, nb, shape in tensors:
             f.write("t %s %s %d %d %d %s\n" % (name, dt, fi, off, nb, " ".join(map(str, shape))))
-    nl, cols = write_engram(out / "engram.bin", kv, vocab)
     # the server's chat template (pack.py's, so both formats chat alike); the GGUF's own when it is not there
     template = pathlib.Path(__file__).resolve().parent / "chat_template.jinja"
     write_tokenizer(out / "tokenizer", kv,
