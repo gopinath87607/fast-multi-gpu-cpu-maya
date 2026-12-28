@@ -59,6 +59,7 @@ enum class GlimmerKvFormat : int {
     Q4_1,
     Nvfp4,
     Q4_0,
+    Wht4,
 };
 
 enum class GlimmerDraftPolicy : int {
@@ -122,6 +123,7 @@ inline const char* glimmer_kv_format_name(GlimmerKvFormat fmt) noexcept {
         case GlimmerKvFormat::Q4_1:  return "q4_1";
         case GlimmerKvFormat::Nvfp4: return "nvfp4";
         case GlimmerKvFormat::Q4_0:  return "q4_0";
+        case GlimmerKvFormat::Wht4:  return "wht4";
         default:                     return "auto";
     }
 }
@@ -273,6 +275,7 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
         case GlimmerKvFormat::Q4_1:  return (elems / 32.0) * 20.0;         // 320 B
         case GlimmerKvFormat::Nvfp4: return (elems / 64.0) * 36.0;         // 288 B
         case GlimmerKvFormat::Q4_0:  return (elems / 32.0) * 18.0;         // 288 B
+        case GlimmerKvFormat::Wht4:  return 2.0 * kGlimmerKvHeads * 68.0;  // 272 B (HorizonKV MIT WHT-4, 68 B/head)
         default:                     return elems * 2.0;
     }
 }

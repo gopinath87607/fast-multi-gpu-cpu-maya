@@ -30636,12 +30636,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         float* q = d.q;
         int* topk_r = d.topk;
         float* o_r = d.o;
-        AttnRows ar;
+        AttnRows ar{};
         for (int t = 0; t < T; ++t) {
             const int first = (int) std::max<int64_t>(g.win - p0, t + 1);   // ext row of position max(0, p - win + 1)
             ar.win0[t] = first;
             ar.nwin[t] = g.win + t - first + 1;
             ar.nsel[t] = nsel[t];
+            ar.ncomp[t] = (l.ratio > 0 && !l.mtp) ? (int) ((p0 + t + 1) / l.ratio) : 0;
         }
         (void) A;
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
@@ -30788,6 +30789,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             ar.win0[t] = first;
             ar.nwin[t] = g.win + t - first + 1;
             ar.nsel[t] = 0;
+            ar.ncomp[t] = l.ratio > 0 ? (int) ((p0 + t + 1) / l.ratio) : 0;
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include "glimmer_pdl.cuh"
+#include "../core/hkv_kv_opt.hpp"
 
 namespace strata::glimmer::kernels {
 
@@ -18,6 +19,7 @@ enum class KvCacheFmt : int {
     Q4_0  = 3,
     Q4_1  = 4,
     NvFp4 = 5,
+    Wht4  = 6,
 };
 
 // Pre-SM80 safe BF16 <-> FP32 bit-shift shims (works cleanly on SM70/SM75 as well as SM80+).
@@ -3176,6 +3178,418 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
             quant_nvfp4_blk(s_vbuf, vcell);
         }
     }
+}
+
+// ---- HorizonKV (MIT, ashhart/HKV) WHT-4 Global KV Cache (RHT-128 + Lloyd-Max 4-bit, 68 B/head, 272 B/layer/tok) ----
+// Layout per head (head_dim=128): 64 B packed 4-bit Lloyd-Max nibbles (uint16_t per lane = 4 elems) + 4 B FP32 RMS scale.
+__host__ __device__ __forceinline__ int kv_wht4_head_bytes(int head_dim) {
+    return (head_dim >> 1) + 4;
+}
+__host__ __device__ __forceinline__ int kv_wht4_stride(int n_kv, int head_dim) {
+    return n_kv * kv_wht4_head_bytes(head_dim);
+}
+__device__ __forceinline__ float4 kv_wht4_ld4(const uint8_t* head_ptr, int lane) {
+    const uint16_t p = *reinterpret_cast<const uint16_t*>(head_ptr + 2 * lane);
+    const float sc = *reinterpret_cast<const float*>(head_ptr + 64);
+    return make_float4(
+        maya::hkv::lloyd4_centroid(static_cast<int>(p & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 4) & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 8) & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 12) & 0xFu)) * sc);
+}
+__device__ __forceinline__ float4 kv_wht4_ld4_cs(const uint8_t* head_ptr, int lane) {
+    const uint32_t w = glimmer_ldcs_u32(reinterpret_cast<const uint32_t*>(head_ptr) + (lane >> 1));
+    const uint32_t p = (lane & 1) ? (w >> 16) : (w & 0xFFFFu);
+    const float sc = __uint_as_float(glimmer_ldcs_u32(reinterpret_cast<const uint32_t*>(head_ptr + 64)));
+    return make_float4(
+        maya::hkv::lloyd4_centroid(static_cast<int>(p & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 4) & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 8) & 0xFu)) * sc,
+        maya::hkv::lloyd4_centroid(static_cast<int>((p >> 12) & 0xFu)) * sc);
+}
+__device__ __forceinline__ float4 kv_wht4_ld4_cs_shfl(const uint8_t* head_ptr, int lane, float c4_lut) {
+    const uint32_t w = glimmer_ldcs_u32(reinterpret_cast<const uint32_t*>(head_ptr) + (lane >> 1));
+    const uint32_t p = (lane & 1) ? (w >> 16) : (w & 0xFFFFu);
+    const float sc = __uint_as_float(glimmer_ldcs_u32(reinterpret_cast<const uint32_t*>(head_ptr + 64)));
+    return make_float4(
+        maya::hkv::lloyd4_centroid_shfl(c4_lut, p) * sc,
+        maya::hkv::lloyd4_centroid_shfl(c4_lut, p >> 4) * sc,
+        maya::hkv::lloyd4_centroid_shfl(c4_lut, p >> 8) * sc,
+        maya::hkv::lloyd4_centroid_shfl(c4_lut, p >> 12) * sc);
+}
+__device__ __forceinline__ void kv_wht4_store_warp(const float* sbuf, uint8_t* head_dst, int lane) {
+    float v[4] = { sbuf[4 * lane + 0], sbuf[4 * lane + 1], sbuf[4 * lane + 2], sbuf[4 * lane + 3] };
+    maya::hkv::forward_rht128_warp(v, lane);
+    float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    const float sc = fmaxf(sqrtf(ss * (1.0f / 128.0f)), 1e-12f);
+    const float inv = 1.0f / sc;
+    const uint32_t q0 = maya::hkv::lloyd4_quantize(v[0] * inv);
+    const uint32_t q1 = maya::hkv::lloyd4_quantize(v[1] * inv);
+    const uint32_t q2 = maya::hkv::lloyd4_quantize(v[2] * inv);
+    const uint32_t q3 = maya::hkv::lloyd4_quantize(v[3] * inv);
+    const uint16_t packed = static_cast<uint16_t>(q0 | (q1 << 4) | (q2 << 8) | (q3 << 12));
+    *reinterpret_cast<uint16_t*>(head_dst + 2 * lane) = packed;
+    if (lane == 0) *reinterpret_cast<float*>(head_dst + 64) = sc;
+}
+
+// Per-head QK-norm + conditional RoPE + HorizonKV WHT-4 KV cache writer.
+// Grid: ((q ? n_head : 0) + n_kv, T), Block: 64 threads (warp 0 = K, warp 1 = V, head_dim=128).
+__global__ void __launch_bounds__(64) k_qk_norm_rope_kv_wht4(
+    float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
+    const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+    float eps, float rope_base, bool use_rope, int sw_win,
+    bool interleaved_rope = true) {
+    const int pos0 = *d_pos;
+    const int h = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool is_q = (q != nullptr && h < n_head);
+    const int kv_h = (q != nullptr) ? (h - n_head) : h;
+    const int half_d = head_dim >> 1;
+    const int i0 = interleaved_rope ? (2 * tid) : tid;
+    const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
+
+    float x0, x1;
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        x0 = qr[i0]; x1 = qr[i1];
+    } else {
+        const float* kr = k + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        x0 = kr[i0]; x1 = kr[i1];
+    }
+
+    float sq = x0 * x0 + x1 * x1;
+    __shared__ float warp_sq[2];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+    if (lane == 0) warp_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    const float inv = warp_sq[0];
+
+    const float* nw = is_q ? q_norm : k_norm;
+    x0 = x0 * inv * nw[i0];
+    x1 = x1 * inv * nw[i1];
+
+    if (use_rope) {
+        const float freq = rope_inv_freq(tid, head_dim, rope_base);
+        float sn, cs;
+        rope_sincos(pos0 + row, freq, sn, cs);
+        const float rx0 = x0 * cs - x1 * sn;
+        const float rx1 = x0 * sn + x1 * cs;
+        x0 = rx0; x1 = rx1;
+    }
+
+    if (is_q) {
+        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
+        qr[i0] = x0; qr[i1] = x1;
+    } else {
+        __shared__ float s_kbuf[128];
+        __shared__ float s_vbuf[128];
+        const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+        s_kbuf[i0] = x0; s_kbuf[i1] = x1;
+        s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+        __syncthreads();
+
+        const int abs_pos = pos0 + row;
+        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+        const int stride = kv_wht4_stride(n_kv, head_dim);
+        uint8_t* kcell = cache_k + static_cast<size_t>(slot) * stride + kv_h * 68;
+        uint8_t* vcell = cache_v + static_cast<size_t>(slot) * stride + kv_h * 68;
+        if (warp == 0) kv_wht4_store_warp(s_kbuf, kcell, lane);
+        else           kv_wht4_store_warp(s_vbuf, vcell, lane);
+    }
+}
+
+// Warp-parallel HorizonKV WHT-4 GQA attention (handles prefill T > 16 & non-split decode). Grid: (n_head, T), Block: 256.
+__global__ void __launch_bounds__(256) k_gqa_attention_wht4_w(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+    int sw_win, int kv_cap, bool causal, float scale) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int pos0 = *d_pos;
+    const int h = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int kvh = h / (n_head / n_kv);
+    const int stride = kv_wht4_stride(n_kv, head_dim);
+    const int pos = pos0 + row;
+    const int end_p = causal ? (pos + 1) : pos0;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int n_pos = end_p - p0;
+    const size_t qoff = (static_cast<size_t>(row) * n_head + h) * head_dim;
+    const float* qh = q + qoff;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+
+    const float4 q4 = *reinterpret_cast<const float4*>(qh + 4 * lane);
+    float qr[4] = { q4.x, q4.y, q4.z, q4.w };
+    maya::hkv::forward_rht128_warp(qr, lane);
+    float l = 0.0f, m = -INFINITY, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    for (int p = warp; p < n_pos; p += kWarps) {
+        const int c = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const float4 kf = kv_wht4_ld4(cache_k + static_cast<size_t>(c) * stride + kvh * 68, lane);
+        const float d = fmaf(qr[0], kf.x, fmaf(qr[1], kf.y, fmaf(qr[2], kf.z, qr[3] * kf.w)));
+        const float s = lane_sum(d) * scale;
+        const float nm = fmaxf(m, s), corr = expf(m - nm), e = expf(s - nm);
+        l = l * corr + e;
+        m = nm;
+        const float4 vf = kv_wht4_ld4(cache_v + static_cast<size_t>(c) * stride + kvh * 68, lane);
+        a0 = fmaf(a0, corr, e * vf.x);
+        a1 = fmaf(a1, corr, e * vf.y);
+        a2 = fmaf(a2, corr, e * vf.z);
+        a3 = fmaf(a3, corr, e * vf.w);
+    }
+
+    __shared__ float sh[kWarps][kWidth], sm[kWarps], sl[kWarps], sw[kWarps];
+    sh[warp][4 * lane + 0] = a0;
+    sh[warp][4 * lane + 1] = a1;
+    sh[warp][4 * lane + 2] = a2;
+    sh[warp][4 * lane + 3] = a3;
+    if (lane == 0) { sm[warp] = m; sl[warp] = l; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = sm[0], denom = 0.0f;
+#pragma unroll
+        for (int w = 1; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            sw[w] = (sm[w] > -INFINITY) ? expf(sm[w] - mx) : 0.0f;
+            denom += sl[w] * sw[w];
+        }
+        sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float inv_d = sl[0];
+        float ov[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            const float ww = sw[w];
+            ov[0] = fmaf(sh[w][4 * lane + 0], ww, ov[0]);
+            ov[1] = fmaf(sh[w][4 * lane + 1], ww, ov[1]);
+            ov[2] = fmaf(sh[w][4 * lane + 2], ww, ov[2]);
+            ov[3] = fmaf(sh[w][4 * lane + 3], ww, ov[3]);
+        }
+        ov[0] *= inv_d; ov[1] *= inv_d; ov[2] *= inv_d; ov[3] *= inv_d;
+        maya::hkv::inverse_rht128_warp(ov, lane);
+        *reinterpret_cast<float4*>(out + qoff + 4 * lane) = make_float4(ov[0], ov[1], ov[2], ov[3]);
+    }
+}
+
+// Split-KV + GQA-16 HorizonKV WHT-4 decode/verify attention (Stage 1, T=1..16).
+// Rotates Q once in registers, stages packed WHT-4 K/V tiles into SMEM ONCE and reuses across all 16 query heads.
+template <int kRowTile = 2, bool FAST_EX2 = false>
+__global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_wht4_split_s1(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, int kv_cap, bool causal, float scale, int num_splits,
+    int split_stride = 0) {
+    constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
+    constexpr float kLog2e = 1.4426950408889634074f;
+    constexpr float kLn2   = 0.6931471805599453094f;
+    const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
+    const float scale2 = scale * kLog2e;
+    const int pos0 = *d_pos;
+    const int kvh  = static_cast<int>(blockIdx.x);
+    const int row0 = static_cast<int>(blockIdx.y) * kRowTile;
+    const int sp   = static_cast<int>(blockIdx.z);
+    const int tile_r = min(kRowTile, T - row0);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+
+    const int stride = kv_wht4_stride(n_kv, head_dim);
+    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
+    const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
+    const int n_pos_tile = max(0, max_end_p - min_p0);
+    const int chunk_sz = (n_pos_tile + num_splits - 1) / num_splits;
+    const int sp_start = sp * chunk_sz;
+    const int sp_end   = min(sp_start + chunk_sz, n_pos_tile);
+
+    if (sp_start >= sp_end) {
+        if (lane == 0) {
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+                for (int r = 0; r < kRowTile; ++r) {
+                    if (r < tile_r) {
+                        const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * sp_stride + sp;
+                        part_m[ml_off] = -INFINITY;
+                        part_l[ml_off] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    float qv[kHeadsPerWarp][kRowTile][4];
+    float acc[kHeadsPerWarp][kRowTile][4];
+    float m[kHeadsPerWarp][kRowTile];
+    float ls[kHeadsPerWarp][kRowTile];
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            m[hq][r] = -INFINITY;
+            ls[hq][r] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qv[hq][r][j] = (r < tile_r)
+                    ? (q[(static_cast<size_t>(row0 + r) * n_head + h) * kWidth + 4 * lane + j] * scale2)
+                    : 0.0f;
+                acc[hq][r][j] = 0.0f;
+            }
+            if (r < tile_r) maya::hkv::forward_rht128_warp(qv[hq][r], lane);
+        }
+    }
+
+    __shared__ __align__(16) float s_k[kTileP][kWidth];
+    __shared__ __align__(16) float s_v[kTileP][kWidth];
+    const float c4_lut = maya::hkv::lloyd4_warp_lut_init(lane);
+
+    for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
+        const int tile_n = min(kTileP, sp_end - p_base);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#pragma unroll
+#else
+#pragma unroll 1
+#endif
+        for (int sub = 0; sub < 2; ++sub) {
+            const int tp = sub * kWarps + warp;
+            if (tp < tile_n) {
+                const int abs_k = min_p0 + p_base + tp;
+                const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
+                *reinterpret_cast<float4*>(&s_k[tp][4 * lane]) =
+                    kv_wht4_ld4_cs_shfl(cache_k + static_cast<size_t>(c) * stride + kvh * 68, lane, c4_lut);
+                *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) =
+                    kv_wht4_ld4_cs_shfl(cache_v + static_cast<size_t>(c) * stride + kvh * 68, lane, c4_lut);
+            }
+        }
+        __syncthreads();
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200)
+#pragma unroll 1
+#endif
+        for (int tp = 0; tp < tile_n; ++tp) {
+            const int abs_k = min_p0 + p_base + tp;
+            const float4 kf = *reinterpret_cast<const float4*>(&s_k[tp][4 * lane]);
+            const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
+#pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
+                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+#pragma unroll
+                for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                    const float d = fmaf(qv[hq][r][0], kf.x,
+                                    fmaf(qv[hq][r][1], kf.y,
+                                    fmaf(qv[hq][r][2], kf.z, qv[hq][r][3] * kf.w)));
+                    const float s = lane_sum(d);
+                    const float cur_m = m[hq][r];
+                    if (s > cur_m) {
+                        const float corr = (cur_m > -INFINITY) ? attn_exp2(cur_m - s, FAST_EX2) : 0.0f;
+                        ls[hq][r] = ls[hq][r] * corr + 1.0f;
+                        m[hq][r]  = s;
+                        acc[hq][r][0] = fmaf(acc[hq][r][0], corr, vf.x);
+                        acc[hq][r][1] = fmaf(acc[hq][r][1], corr, vf.y);
+                        acc[hq][r][2] = fmaf(acc[hq][r][2], corr, vf.z);
+                        acc[hq][r][3] = fmaf(acc[hq][r][3], corr, vf.w);
+                    } else {
+                        const float e = attn_exp2(s - cur_m, FAST_EX2);
+                        ls[hq][r] += e;
+                        acc[hq][r][0] = fmaf(e, vf.x, acc[hq][r][0]);
+                        acc[hq][r][1] = fmaf(e, vf.y, acc[hq][r][1]);
+                        acc[hq][r][2] = fmaf(e, vf.z, acc[hq][r][2]);
+                        acc[hq][r][3] = fmaf(e, vf.w, acc[hq][r][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            if (r >= tile_r) continue;
+            const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * sp_stride + sp;
+            if (lane == 0) {
+                part_m[ml_off] = (m[hq][r] > -INFINITY) ? (m[hq][r] * kLn2) : -INFINITY;
+                part_l[ml_off] = ls[hq][r];
+            }
+            float4 ov = {acc[hq][r][0], acc[hq][r][1], acc[hq][r][2], acc[hq][r][3]};
+            *reinterpret_cast<float4*>(part_o + ml_off * kWidth + 4 * lane) = ov;
+        }
+    }
+}
+
+// Split-KV Stage 2 reducer + single inverse RHT-128 for HorizonKV WHT-4.
+// Grid: (n_head, T), Block: 32 (1 warp per head/row, 4 dims/lane = 128).
+__global__ void __launch_bounds__(32) k_gqa_attention_wht4_split_s2(
+    const float* __restrict__ part_o, const float* __restrict__ part_m,
+    const float* __restrict__ part_l, float* __restrict__ out,
+    int n_head, int head_dim, int n_gpu_splits, int split_stride) {
+    const int h    = static_cast<int>(blockIdx.x);
+    const int row  = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int n_sp = min(n_gpu_splits, 64);
+    const size_t base = (static_cast<size_t>(row) * n_head + h) * static_cast<size_t>(split_stride);
+
+    __shared__ float sm[64], sl[64], sw[64], s_inv_denom;
+    for (int s = lane; s < n_sp; s += 32) {
+        sm[s] = part_m[base + s];
+        sl[s] = part_l[base + s];
+    }
+    __syncwarp();
+    if (lane == 0) {
+        float mx = -INFINITY;
+        for (int s = 0; s < n_sp; ++s) {
+            if (sm[s] > -INFINITY && sl[s] > 0.0f) mx = fmaxf(mx, sm[s]);
+        }
+        float denom = 0.0f;
+        for (int s = 0; s < n_sp; ++s) {
+            const float ws = (mx > -INFINITY && sm[s] > -INFINITY && sl[s] > 0.0f) ? expf(sm[s] - mx) : 0.0f;
+            sw[s] = ws;
+            denom += sl[s] * ws;
+        }
+        s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncwarp();
+    const float inv_d = s_inv_denom;
+    float ov[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int s = 0; s < n_sp; ++s) {
+        const float ws = sw[s];
+        if (ws != 0.0f) {
+            const float4 pv = *reinterpret_cast<const float4*>(part_o + (base + s) * head_dim + 4 * lane);
+            ov[0] = fmaf(pv.x, ws, ov[0]);
+            ov[1] = fmaf(pv.y, ws, ov[1]);
+            ov[2] = fmaf(pv.z, ws, ov[2]);
+            ov[3] = fmaf(pv.w, ws, ov[3]);
+        }
+    }
+    ov[0] *= inv_d; ov[1] *= inv_d; ov[2] *= inv_d; ov[3] *= inv_d;
+    maya::hkv::inverse_rht128_warp(ov, lane);
+    *reinterpret_cast<float4*>(out + (static_cast<size_t>(row) * n_head + h) * head_dim + 4 * lane) =
+        make_float4(ov[0], ov[1], ov[2], ov[3]);
 }
 
 // Warp-parallel Q4_1 GQA attention fallback. Grid: (n_head, T), Block: 256.
@@ -6598,6 +7012,12 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
                 fp4_blk(s_kbuf, kcell);
                 fp4_blk(s_vbuf, vcell);
             }
+        } else if constexpr (FMT == KvCacheFmt::Wht4) {
+            const int stride = kv_wht4_stride(n_kv, head_dim);
+            uint8_t* kcell = static_cast<uint8_t*>(cache_k) + phys_slot * stride + kv_h * 68;
+            uint8_t* vcell = static_cast<uint8_t*>(cache_v) + phys_slot * stride + kv_h * 68;
+            if (warp == 0) kv_wht4_store_warp(s_kbuf, kcell, lane);
+            else           kv_wht4_store_warp(s_vbuf, vcell, lane);
         } else {
             constexpr bool IS_Q5 = (FMT == KvCacheFmt::Q5_0);
             constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
@@ -6693,6 +7113,11 @@ inline void launch_qk_norm_rope_kv_stacked(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
                 n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
             break;
+        case KvCacheFmt::Wht4:
+            k_qk_norm_rope_kv_stacked<KvCacheFmt::Wht4, false><<<grid, blk, 0, stream>>>(
+                q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+            break;
     }
 }
 
@@ -6741,6 +7166,12 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
             break;
         case KvCacheFmt::NvFp4:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, true><<<grid, blk, 0, stream>>>(
+                q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
+                d_page_tables, max_pages_per_slot, page_size,
+                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+            break;
+        case KvCacheFmt::Wht4:
+            k_qk_norm_rope_kv_stacked<KvCacheFmt::Wht4, true><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
                 d_page_tables, max_pages_per_slot, page_size,
                 n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
@@ -7338,6 +7769,12 @@ __device__ __forceinline__ void kv_load_vec4(
         const uint8_t* vblk = static_cast<const uint8_t*>(cache_v) + phys_tok * stride + blk_idx * 9;
         out_k = kv_nvfp4_ld4_cs(kblk, elem0);
         out_v = kv_nvfp4_ld4_cs(vblk, elem0);
+    } else if constexpr (FMT == KvCacheFmt::Wht4) {
+        const int stride = kv_wht4_stride(n_kv, head_dim);
+        const uint8_t* khead = static_cast<const uint8_t*>(cache_k) + phys_tok * stride + kvh * 68;
+        const uint8_t* vhead = static_cast<const uint8_t*>(cache_v) + phys_tok * stride + kvh * 68;
+        out_k = kv_wht4_ld4_cs(khead, lane);
+        out_v = kv_wht4_ld4_cs(vhead, lane);
     } else {
         constexpr bool IS_Q5 = (FMT == KvCacheFmt::Q5_0);
         constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
@@ -7411,6 +7848,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa16_paged_batched_decode(
         qv[hq][1] = q4.y * scale2;
         qv[hq][2] = q4.z * scale2;
         qv[hq][3] = q4.w * scale2;
+        if constexpr (FMT == KvCacheFmt::Wht4) maya::hkv::forward_rht128_warp(qv[hq], lane);
         acc[hq][0] = acc[hq][1] = acc[hq][2] = acc[hq][3] = 0.0f;
         m[hq] = -INFINITY;
         ls[hq] = 0.0f;
@@ -7502,6 +7940,11 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa16_paged_batched_decode(
         const float inv_l = (ls[hq] > 0.0f) ? (1.0f / ls[hq]) : 0.0f;
         float4 ov = make_float4(acc[hq][0] * inv_l, acc[hq][1] * inv_l,
                                 acc[hq][2] * inv_l, acc[hq][3] * inv_l);
+        if constexpr (FMT == KvCacheFmt::Wht4) {
+            float oarr[4] = { ov.x, ov.y, ov.z, ov.w };
+            maya::hkv::inverse_rht128_warp(oarr, lane);
+            ov = make_float4(oarr[0], oarr[1], oarr[2], oarr[3]);
+        }
         if (attn_gate != nullptr) {
             const float4 gv = *reinterpret_cast<const float4*>(attn_gate + out_off);
             ov.x *= 1.0f / (1.0f + expf(-gv.x));
@@ -7552,7 +7995,12 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_w(
     const int sw_mask = IS_SWA ? sw_pow2_mask(swa_cap) : -1;
     const int* slot_pt = IS_SWA ? nullptr : (d_page_tables + static_cast<size_t>(slot) * max_pages_per_slot);
 
-    const float4 qv = *reinterpret_cast<const float4*>(q + qoff + 4 * lane);
+    float4 qv = *reinterpret_cast<const float4*>(q + qoff + 4 * lane);
+    if constexpr (FMT == KvCacheFmt::Wht4) {
+        float qarr[4] = { qv.x, qv.y, qv.z, qv.w };
+        maya::hkv::forward_rht128_warp(qarr, lane);
+        qv = make_float4(qarr[0], qarr[1], qarr[2], qarr[3]);
+    }
     float l = 0.0f, m = -INFINITY, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int p = warp; p < n_pos; p += kWarps) {
@@ -7600,7 +8048,30 @@ __global__ void __launch_bounds__(256, 2) k_gqa_paged_batched_decode_w(
         sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     }
     __syncthreads();
-    if (tid < kWidth) {
+    if constexpr (FMT == KvCacheFmt::Wht4) {
+        if (warp == 0) {
+            float ov[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                const float ww = sw[w];
+                ov[0] = fmaf(sh[w][4 * lane + 0], ww, ov[0]);
+                ov[1] = fmaf(sh[w][4 * lane + 1], ww, ov[1]);
+                ov[2] = fmaf(sh[w][4 * lane + 2], ww, ov[2]);
+                ov[3] = fmaf(sh[w][4 * lane + 3], ww, ov[3]);
+            }
+            const float inv_d = sl[0];
+            ov[0] *= inv_d; ov[1] *= inv_d; ov[2] *= inv_d; ov[3] *= inv_d;
+            maya::hkv::inverse_rht128_warp(ov, lane);
+            if (attn_gate != nullptr) {
+                const float4 gv = *reinterpret_cast<const float4*>(attn_gate + qoff + 4 * lane);
+                ov[0] *= 1.0f / (1.0f + expf(-gv.x));
+                ov[1] *= 1.0f / (1.0f + expf(-gv.y));
+                ov[2] *= 1.0f / (1.0f + expf(-gv.z));
+                ov[3] *= 1.0f / (1.0f + expf(-gv.w));
+            }
+            *reinterpret_cast<float4*>(out + qoff + 4 * lane) = make_float4(ov[0], ov[1], ov[2], ov[3]);
+        }
+    } else if (tid < kWidth) {
         float v = 0.0f;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) v += sh[w][tid] * sw[w];
@@ -7700,6 +8171,12 @@ inline void launch_gqa_paged_batched_decode(
                     d_page_tables, max_pages_per_slot, page_size,
                     B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
                 break;
+            case KvCacheFmt::Wht4:
+                detail::dispatch_paged_batched_decode_impl<KvCacheFmt::Wht4, true>(
+                    q, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos,
+                    d_page_tables, max_pages_per_slot, page_size,
+                    B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
+                break;
         }
     } else {
         switch (fmt) {
@@ -7735,6 +8212,12 @@ inline void launch_gqa_paged_batched_decode(
                 break;
             case KvCacheFmt::NvFp4:
                 detail::dispatch_paged_batched_decode_impl<KvCacheFmt::NvFp4, false>(
+                    q, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos,
+                    d_page_tables, max_pages_per_slot, page_size,
+                    B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
+                break;
+            case KvCacheFmt::Wht4:
+                detail::dispatch_paged_batched_decode_impl<KvCacheFmt::Wht4, false>(
                     q, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos,
                     d_page_tables, max_pages_per_slot, page_size,
                     B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);

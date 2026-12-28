@@ -299,6 +299,7 @@ def main():
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--keep-pin-scales", action="store_true")
     ap.add_argument("--nano-kv-fp8", action="store_true", help="Override --kv-fp8 1 on nano preset for apples-to-apples KV A/B")
+    ap.add_argument("--ds4-mbind0", action="store_true", help="Override DS4_MBIND_BIND=0 in DS4 RAM-pin config (MPOL_PREFERRED, 0 swap on dual-socket)")
     ap.add_argument("--min-avail-gib", type=float, default=10.0)
     ap.add_argument("--max-swap-delta-mib", type=float, default=384.0)
     args = ap.parse_args()
@@ -339,6 +340,24 @@ def main():
         with open(fp8_cfg, "w") as cf:
             json.dump(cfg, cf, indent=2)
         cmd = [fp8_cfg if x.endswith("nemochonk-nano-1m.json") else x for x in cmd]
+    if args.preset == "ds4" and args.ds4_mbind0:
+        cfg = json.load(open(f"{ROOT}/configs/ds4/maya-ds4-1214-1m-rampin.json"))
+        cfg.setdefault("env", {})["DS4_MBIND_BIND"] = "0"
+        for kv in args.env:
+            k, v = kv.split("=", 1)
+            cfg["env"][k] = v
+        ds4_cfg = f"{out_dir}/ds4_mbind0_{args.label}.json"
+        with open(ds4_cfg, "w") as cf:
+            json.dump(cfg, cf, indent=2)
+        cmd = [
+            "/usr/bin/numactl", "--interleave=0,1",
+            "/home/gopi/project-maya/.venv/bin/python",
+            f"{ROOT}/serve/server.py",
+            "--engine", "maya",
+            "--config", ds4_cfg,
+            "--port", str(args.port),
+            "--open",
+        ]
 
     log_f = open(log_path, "wb")
     proc = subprocess.Popen(

@@ -2541,11 +2541,11 @@ int main(int argc, char** argv) {
         else if (a == "--kv-spill-dir") o.kv_spill_dir = next();
         else if (a == "--kv") {
             const std::string v = next();
-            if (v != "auto" && v != "f16" && v != "q8") {
-                std::fprintf(stderr, "--kv: auto, f16 or q8\n");
+            if (v != "auto" && v != "f16" && v != "q8" && v != "wht4") {
+                std::fprintf(stderr, "--kv: auto, f16, q8 or wht4\n");
                 return 2;
             }
-            o.kv = v == "auto" ? -1 : v == "q8" ? 1 : 0;
+            o.kv = v == "auto" ? -1 : v == "wht4" ? 2 : v == "q8" ? 1 : 0;
         }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();

@@ -110,10 +110,10 @@ Each engine uses specialized GPU + CPU kernels tuned to specific tensor areas. T
 
 | Engine | Input Format | Packer Needed? | Routed MoE / FFN Quants | Dense / Attention Quants | KV Cache Formats | Drafter Formats | Vision Format |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **`maya-ds4`** | EXL3 Safetensors or GGUF | Yes (`tools/ds4/pack*.py`, zero-copy index) | EXL3 (`1..8`, `1.5/2.5/3.5` bpw), GGUF `MXFP4`, `Q2_K–Q8_0`, `IQ1–IQ4` | `BF16`, `F16`, `F32`, EXL3, GGUF `Q2_K–Q8_0`, `IQ1–IQ4` | `FP16`/`BF16` MLA latent (`1M`) | DSpark (EXL3/BF16/GGUF), DFly2, Suffix | `BF16` ViT (`shard 1` / `vision_pack.py`) |
-| **`maya-hy4`** | Multi-shard GGUF (`hy_v4_flash`) | Yes (`tools/hy4/pack_gguf.py`, zero-copy index) | `BF16`, `Q8_0`, mixed `BF16+Q8_0` (`Mix-256G`), `Q2_K–Q6_K`, `IQ1–IQ4` | `BF16`, `F16`, `F32`, `F8_E4M3`, `Q5_0`, `Q5_1`, `Q2_K–Q8_0`, `IQ1–IQ4` | **`q8`** (default `1M`, TC/Flash) or **`f16`** | **DFly2.1** (`Q8_0`/`BF16`), **MTP** (GGUF), Suffix | GGUF `mmproj` (`BF16`/`F16`) |
+| **`maya-ds4`** | EXL3 Safetensors or GGUF | Yes (`tools/ds4/pack*.py`, zero-copy index) | EXL3 (`1..8`, `1.5/2.5/3.5` bpw), GGUF `MXFP4`, `Q2_K–Q8_0`, `IQ1–IQ4` | `BF16`, `F16`, `F32`, EXL3, GGUF `Q2_K–Q8_0`, `IQ1–IQ4` | `FP4`/`BF16` MLA latent (`1M`) + opt-in **HKV Zero-Drop Residual** (`DS4_HKV_RESIDUAL`) | DSpark (EXL3/BF16/GGUF), DFly2, Suffix | `BF16` ViT (`shard 1` / `vision_pack.py`) |
+| **`maya-hy4`** | Multi-shard GGUF (`hy_v4_flash`) | Yes (`tools/hy4/pack_gguf.py`, zero-copy index) | `BF16`, `Q8_0`, mixed `BF16+Q8_0` (`Mix-256G`), `Q2_K–Q6_K`, `IQ1–IQ4` | `BF16`, `F16`, `F32`, `F8_E4M3`, `Q5_0`, `Q5_1`, `Q2_K–Q8_0`, `IQ1–IQ4` | **`q8`** (`672 B/row`), **`f16`** (`1,152 B/row`), or **HKV `wht4`** (`400 B/row`, `--kv wht4` / `HY4_KV_WHT4=1`, `1.68×` smaller than `q8`) | **DFly2.1** (`Q8_0`/`BF16`), **MTP** (GGUF), Suffix | GGUF `mmproj` (`BF16`/`F16`) |
 | **`strata-nemochonk`** | Direct Safetensors **or** Direct GGUF | **No** (reads directly) | `MXFP4` (OCP/BLK/pruned), `FP8_B32`, `BF16`, `Q3_K–Q8_0`, `S2_K–S4_K`, `T3_2`/`U9_2` | `BF16`, `F16`, `F32`, `FP8_B32`, `Q3_K–Q8_0`, `S2_K–S4_K`, `U27_1`→`U27_5` | **`BF16`** (`--kv-fp8 0`), **scaled `FP8-E4M3`** (`--kv-fp8 1`), or **HKV `WHT-4`** (`--kv-wht4 1`, `3.23×` smaller than BF16) | **DFlash2** (Safetensors `BF16`/`FP8`/`MXFP4`), **MTP** (Safetensors or GGUF `BF16`/`Q8_0`/`Q4_K`), Suffix | Built-in 30L `BF16` Pixtral ViT |
-| **`strata-glimmer`** | Direct GGUF (`muse-glimmer`) | **No** (reads directly) | Dense FFN: `F32/F16/BF16`, `Q2_0`, `Q4_0/1`, `Q5_0/1`, `Q8_0/1`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `NVFP4` | Same full 26-type GGUF matrix + Blackwell `NVFP4` / `RepackR4Block` `IQ*` | Global: `fp16`, `q8_0`, `q5_0`, `q4_0`, `q4_1`, `nvfp4`; SWA: `fp16`, `q8_0` | **DFlash-2** GGUF (`dflash`, e.g. `Q4_K_M`), Suffix | GGUF `--mmproj` |
+| **`strata-glimmer`** | Direct GGUF (`muse-glimmer`) | **No** (reads directly) | Dense FFN: `F32/F16/BF16`, `Q2_0`, `Q4_0/1`, `Q5_0/1`, `Q8_0/1`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `NVFP4` | Same full 26-type GGUF matrix + Blackwell `NVFP4` / `RepackR4Block` `IQ*` | Global: `fp16`, `q8_0`, `q5_0`, `q4_0`, `q4_1`, `nvfp4`, **HKV `wht4`** (`272 B/layer/tok`, `3.76×` smaller than FP16); SWA: `fp16`, `q8_0` | **DFlash-2** GGUF (`dflash`, e.g. `Q4_K_M`), Suffix | GGUF `--mmproj` |
 
 ---
 
@@ -291,6 +291,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `DS4_EXL3_STREAM_FP16`, `DS4_EXL3_STREAM_SAIL`, `DS4_MAILBOX` | opt-in (`1`, `1`, `0`) | Verified winners: FP16 peer→host writeback (2× less PCIe) + live startup PCIe H2D `sail()` (`+6.5%` reasoning decode to `24.95 tok/s`, `+2.6%` @ `8.1K`); `DS4_MAILBOX=1` is opt-in for CUDA-Graph decode |
 | `DS4_HUSH`, `DS4_AUTO_THREADS`, `DS4_CPU_GATE_CUT` | opt-in (`1`, `1`, `0.0`) | Foreground NVMe I/O priority gate (`HUSH`), startup DDR-saturation CPU thread auto-benchmark, and opt-in SwiGLU band-skip (`0.0` = 100% lossless) |
 | `DS4_IQ2XXS_FAST`, `DS4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
+| `DS4_HKV_RESIDUAL`, `DS4_INDEX_TC` | opt-in (`0.0`/`1.0`, `1`) | HorizonKV-adapted Absorbed MLA Zero-Drop Latent Moment Residual (`0 B` extra KV cache, `162.7×` RMSE reduction vs hard top-K drop, rewind self-healing) + INT8 Tensor Core DSA Indexer (`430.1 pf tok/s` @ `8.1K`, `83.2%` draft acceptance) |
 
 ---
 
@@ -302,7 +303,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `--pack DIR` | `<model>/maya-hy4` | Zero-copy GGUF pack from `tools/hy4/pack_gguf.py` |
 | `--max-context N` | `1048576` | Max KV context length (`1M`) |
 | `--chunk N\|auto` | `4096` | Prompt prefill chunk size |
-| `--kv auto\|f16\|q8` | `q8` | Latent KV cache format (`q8` = `9.04 GiB` @ `1M`, enables TC/Flash kernels) |
+| `--kv auto\|f16\|q8\|wht4` | `q8` (or `wht4`) | Latent KV cache format (`q8` = `672 B/row`; HorizonKV `wht4` = `400 B/row`, saves `2.86 GB` VRAM @ `1M` -> `+435` permanent VRAM experts!) |
 | `--kv-streaming on\|off\|auto`, `--kv-spill on\|off\|auto` | `off` | Host RAM KV streaming or NVMe spill (`--kv-spill-dir DIR`) |
 | `--layer-split CSV\|auto`, `--main-gpu ID`, `--tp N\|auto` | `13,22,30`, `3`, `1` | Explicit layer split across 4 GPUs (`0–12 / 13–21 / 22–29 / 30–41`) |
 | `--reserve-gb F[,F...]` | `0.35` | Per-GPU VRAM reserve floor in GiB |
@@ -329,6 +330,7 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | `HY4_EG_LRU_MB`, `HY4_HUSH`, `HY4_DRAFT_SHORTLIST` | opt-in (`2048`, `1`, `0`) | Verified winners: 4-way sharded fixed-RAM hot-row LRU cache for SSD-Engram (`+7.1%` code, `+13.3%` post-7.7K dec, `-14.9%` TTFT) + foreground NVMe `HUSH` gate; keep `HY4_DRAFT_SHORTLIST` unset on non-freq-sorted BPE vocabs |
 | `HY4_AUTO_THREADS`, `HY4_CPU_GATE_CUT` | opt-in (`1`, `0.0`) | Startup DDR-saturation CPU thread auto-benchmark and opt-in SwiGLU gate-sparsity pruning (`0.0` = 100% lossless) |
 | `HY4_IQ2XXS_FAST`, `HY4_LUT_WIDE` | opt-in (`1`, `1`) | Branchless AVX-2 `IQ2_XXS` `N=1..4` multi-token dot & AVX-2 `vpshufb` 64-row WIDE LUT GEMV for `IQ1_S` GGUF experts |
+| `HY4_KV_WHT4` | opt-in (`1`) | Enables HorizonKV-adapted RHT-512 + Lloyd-Max 4-bit latent KV (`400 B/row` vs `672 B` Q8; **`+435` permanent VRAM experts**, **`22.86 tok/s`** post-`7.7K` decode = `+19.7%` vs baseline / `+5.7%` vs Q8, `40.2%` hit rate) |
 
 ---
 
@@ -382,14 +384,14 @@ Every engine optimization is controlled via CLI flags or opt-in environment vari
 | --- | --- | --- |
 | `--model MODEL.gguf`, `--draft DRAFT.gguf`, `--mmproj PATH` | `UD-Q6_K_XL` + `dflash-Q4_K_M` | Target GGUF, DFlash-2 draft GGUF, and optional vision mmproj |
 | `--gpus 1..8`, `--split-layer N` | `4` (auto DP minimax split) | Multi-GPU layer partitioning (`0,18,29,41,52` on 4-GPU rig) |
-| `--ctx\|--capacity N`, `--kv MODE`, `--kv-swa MODE` | `131072` (`fp16`) / `524288` (`q4_1`) | Context & global/SWA KV quantization (`fp16`, `q8_0`, `q5_0`, `q4_0`, `q4_1`, `nvfp4`) |
+| `--ctx\|--capacity N`, `--kv MODE`, `--kv-swa MODE` | `131072` (`fp16`) / `524288` (`q4_1`/`wht4`) | Context & global/SWA KV quantization (`fp16`, `q8_0`, `q5_0`, `q4_0`, `q4_1`, `nvfp4`, **HKV `wht4`** = `272 B/layer/tok`, `1.58×` faster than `q8_0` on 128K decode) |
 | `--elastic 0\|1`, `--kv-init N`, `--kv-spill-dir DIR` | optional | Elastic KV allocation and disk spill |
 | `--cpu-ffn auto\|N`, `--host-selector auto\|0\|1` | `0` (100% GPU) | Offload FFN groups to CPU when VRAM is tight |
 | `--draft-k 4\|8\|15`, `--suffix auto\|0\|1` | `8`, `auto` | DFlash-2 draft offer length and suffix lookup |
 | `--prefill-fp8 auto\|0\|1`, `--prefill-chunk N` | `auto` | FP8 prefill on `sm_89+`/`sm_120` (falls back to BF16 when `CUDA0` is `sm_86`) |
 | `--parallel\|--batch N`, `--bench-batch C`, `--serve`, `--serve-stdio` | `1..64` | Concurrent batching, batch benchmark, and Maya `--serve` protocol |
 | `--vision-mode auto\|cpu\|gpu`, `--mmproj-ram 0\|1` | `auto`, `1` | Vision compute device and RAM residency |
-| `GLIMMER_KV_SPLIT`, `GLIMMER_PREFILL_MXFP8`, `GLIMMER_BF16_PREFILL`, `GLIMMER_DISABLE_IQ_REPACK`, `GLIMMER_PROFILE` | optional | Low-level attention split, prefill precision, IQ repack, and kernel profiling toggles |
+| `GLIMMER_KV_WHT4`, `GLIMMER_KV_SPLIT`, `GLIMMER_PREFILL_MXFP8`, `GLIMMER_BF16_PREFILL`, `GLIMMER_DISABLE_IQ_REPACK`, `GLIMMER_PROFILE` | optional | HorizonKV `WHT-4` override (`1`), attention split, prefill precision, IQ repack, and kernel profiling toggles |
 
 ---
 

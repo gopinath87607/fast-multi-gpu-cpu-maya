@@ -28,55 +28,73 @@ constexpr uint64_t kDefaultWhtSeed = 0x484B565F57485431ULL;
 
 // Optimal symmetric Lloyd-Max quantization centroids & decision thresholds for N(0, 1).
 // 4-bit (16 levels): MSE = 0.0095, SNR = 20.22 dB (3.88x smaller than FP16/BF16, 1.94x smaller than FP8/INT8).
+// Uses odd symmetry (8 positive magnitudes + sign) via branchless register SELP tree so NVCC NEVER spills to local memory!
 HKV_HD float lloyd4_centroid(int idx) {
-    constexpr float kC[16] = {
-        -2.732589f, -2.069015f, -1.618048f, -1.256157f,
-        -0.942343f, -0.656756f, -0.388049f, -0.128400f,
-         0.128400f,  0.388049f,  0.656756f,  0.942343f,
-         1.256157f,  1.618048f,  2.069015f,  2.732589f,
-    };
-    return kC[idx & 15];
+    const int i = idx & 15;
+    const bool pos = (i >= 8);
+    const int m = pos ? (i - 8) : (7 - i);
+    const float a0 = (m & 1) ? 0.388049f : 0.128400f;
+    const float a1 = (m & 1) ? 0.942343f : 0.656756f;
+    const float a2 = (m & 1) ? 1.618048f : 1.256157f;
+    const float a3 = (m & 1) ? 2.732589f : 2.069015f;
+    const float b0 = (m & 2) ? a1 : a0;
+    const float b1 = (m & 2) ? a3 : a2;
+    const float mag = (m & 4) ? b1 : b0;
+    return pos ? mag : -mag;
 }
 
+#ifdef __CUDACC__
+// 1-instruction warp-register LUT for Lloyd-Max 4-bit centroids when all 32 lanes are active!
+// Preload once before hot KV loop: `const float c4_lut = maya::hkv::lloyd4_warp_lut_init(lane);`
+__device__ __forceinline__ float lloyd4_warp_lut_init(int lane) {
+    return lloyd4_centroid(lane & 15);
+}
+__device__ __forceinline__ float lloyd4_centroid_shfl(float c4_lut, uint32_t idx) {
+    return __shfl_sync(0xffffffffu, c4_lut, static_cast<int>(idx & 15u));
+}
+#endif
+
 // Branchless 4-step binary search into optimal 4-bit Lloyd-Max thresholds (returns 0..15).
+// Pure register comparisons (zero array indexing / zero local memory spill on CUDA).
 HKV_HD uint32_t lloyd4_quantize(float u) {
-    constexpr float kT[15] = {
-        -2.400802f, -1.843531f, -1.437102f, -1.099250f,
-        -0.799550f, -0.522403f, -0.258225f,  0.000000f,
-         0.258225f,  0.522403f,  0.799550f,  1.099250f,
-         1.437102f,  1.843531f,  2.400802f,
-    };
-    uint32_t idx = (u >= kT[7]) ? 8u : 0u;
-    idx += (u >= kT[idx + 3u]) ? 4u : 0u;
-    idx += (u >= kT[idx + 1u]) ? 2u : 0u;
-    idx += (u >= kT[idx])      ? 1u : 0u;
-    return idx;
+    const bool pos = (u >= 0.0f);
+    const float a = pos ? u : -u;
+    uint32_t m = (a >= 1.099250f) ? 4u : 0u;
+    if (m == 0u) {
+        m += (a >= 0.522403f) ? 2u : 0u;
+        m += (a >= ((m == 2u) ? 0.799550f : 0.258225f)) ? 1u : 0u;
+    } else {
+        m += (a >= 1.843531f) ? 2u : 0u;
+        m += (a >= ((m == 6u) ? 2.400802f : 1.437102f)) ? 1u : 0u;
+    }
+    return pos ? (8u + m) : (7u - m);
 }
 
 // 3-bit (8 levels): MSE = 0.0345, SNR = 14.62 dB.
 HKV_HD float lloyd3_centroid(int idx) {
-    constexpr float kC[8] = {
-        -2.1519457f, -1.3439093f, -0.7560052f, -0.2450942f,
-         0.2450942f,  0.7560052f,  1.3439093f,  2.1519457f,
-    };
-    return kC[idx & 7];
+    const int i = idx & 7;
+    const bool pos = (i >= 4);
+    const int m = pos ? (i - 4) : (3 - i);
+    const float a0 = (m & 1) ? 0.7560052f : 0.2450942f;
+    const float a1 = (m & 1) ? 2.1519457f : 1.3439093f;
+    const float mag = (m & 2) ? a1 : a0;
+    return pos ? mag : -mag;
 }
 
 HKV_HD uint32_t lloyd3_quantize(float u) {
-    constexpr float kT[7] = {
-        -1.7479275f, -1.0499572f, -0.5005497f, 0.0f,
-         0.5005497f,  1.0499572f,  1.7479275f,
-    };
-    uint32_t idx = (u >= kT[3]) ? 4u : 0u;
-    idx += (u >= kT[idx + 1u]) ? 2u : 0u;
-    idx += (u >= kT[idx])      ? 1u : 0u;
-    return idx;
+    const bool pos = (u >= 0.0f);
+    const float a = pos ? u : -u;
+    uint32_t m = (a >= 1.0499572f) ? 2u : 0u;
+    m += (a >= ((m == 2u) ? 1.7479275f : 0.5005497f)) ? 1u : 0u;
+    return pos ? (4u + m) : (3u - m);
 }
 
 // 2-bit (4 levels): MSE = 0.1175, SNR = 9.30 dB.
 HKV_HD float lloyd2_centroid(int idx) {
-    constexpr float kC[4] = {-1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f};
-    return kC[idx & 3];
+    const int i = idx & 3;
+    const bool pos = (i >= 2);
+    const float mag = ((i == 0) || (i == 3)) ? 1.5104176f : 0.4527800f;
+    return pos ? mag : -mag;
 }
 
 HKV_HD uint32_t lloyd2_quantize(float u) {
@@ -148,6 +166,164 @@ __device__ __forceinline__ void inverse_rht256_warp(float v[8], int lane, uint64
     const uint32_t base = static_cast<uint32_t>(lane * 8);
     #pragma unroll
     for (int j = 0; j < 8; ++j) v[j] *= rademacher_sign(seed, base + static_cast<uint32_t>(j));
+}
+
+// ============================================================================
+// CUDA Warp-Parallel Register-Only RHT-128 (32 lanes x 4 floats = 128 dims)
+// For Muse-Glimmer / GQA head_dim=128 KV caches.
+// ============================================================================
+__device__ __forceinline__ void fwht128_warp_inplace(float v[4], int lane) {
+    // Stage 0 (stride 1), Stage 1 (stride 2) in registers
+    {
+        float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a0 - b0;
+        v[2] = a1 + b1; v[3] = a1 - b1;
+    }
+    {
+        float a0 = v[0], a1 = v[1], b0 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a1 + b1;
+        v[2] = a0 - b0; v[3] = a1 - b1;
+    }
+    // Stages 2..6 (strides 4, 8, 16, 32, 64) across warp lanes
+    #pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const bool is_lo = ((lane & m) == 0);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float p = __shfl_xor_sync(0xFFFFFFFFu, v[j], m);
+            v[j] = is_lo ? (v[j] + p) : (p - v[j]);
+        }
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f; // 1 / sqrt(128)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= kInvSqrt128;
+}
+
+__device__ __forceinline__ void forward_rht128_warp(float v[4], int lane, uint64_t seed = kDefaultWhtSeed) {
+    const uint32_t base = static_cast<uint32_t>(lane * 4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= rademacher_sign(seed, base + static_cast<uint32_t>(j));
+    fwht128_warp_inplace(v, lane);
+}
+
+__device__ __forceinline__ void inverse_rht128_warp(float v[4], int lane, uint64_t seed = kDefaultWhtSeed) {
+    fwht128_warp_inplace(v, lane);
+    const uint32_t base = static_cast<uint32_t>(lane * 4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= rademacher_sign(seed, base + static_cast<uint32_t>(j));
+}
+
+// ============================================================================
+// CUDA Warp-Parallel Register-Only RHT-512 (32 lanes x 16 floats = 512 dims)
+// & 256-Thread Shared-Memory Block RHT-512 (for MLA kv_lora=512 in Hy4 / DS4).
+// ============================================================================
+__device__ __forceinline__ void fwht512_warp_inplace(float v[16], int lane) {
+    // Stages 0..3 (strides 1, 2, 4, 8) in registers
+    #pragma unroll
+    for (int i = 0; i < 16; i += 2) {
+        float a = v[i], b = v[i + 1];
+        v[i] = a + b; v[i + 1] = a - b;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 4) {
+        float a0 = v[i], a1 = v[i + 1], b0 = v[i + 2], b1 = v[i + 3];
+        v[i] = a0 + b0; v[i + 1] = a1 + b1; v[i + 2] = a0 - b0; v[i + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; i += 8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = v[i + j], b = v[i + j + 4];
+            v[i + j] = a + b; v[i + j + 4] = a - b;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float a = v[j], b = v[j + 8];
+        v[j] = a + b; v[j + 8] = a - b;
+    }
+    // Stages 4..8 (strides 16, 32, 64, 128, 256) across warp lanes
+    #pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const bool is_lo = ((lane & m) == 0);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float p = __shfl_xor_sync(0xFFFFFFFFu, v[j], m);
+            v[j] = is_lo ? (v[j] + p) : (p - v[j]);
+        }
+    }
+    constexpr float kInvSqrt512 = 0.04419417382415922f; // 1 / sqrt(512)
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] *= kInvSqrt512;
+}
+
+__device__ __forceinline__ void forward_rht512_warp(float v[16], int lane, uint64_t seed = kDefaultWhtSeed) {
+    const uint32_t base = static_cast<uint32_t>(lane * 16);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] *= rademacher_sign(seed, base + static_cast<uint32_t>(j));
+    fwht512_warp_inplace(v, lane);
+}
+
+__device__ __forceinline__ void inverse_rht512_warp(float v[16], int lane, uint64_t seed = kDefaultWhtSeed) {
+    fwht512_warp_inplace(v, lane);
+    const uint32_t base = static_cast<uint32_t>(lane * 16);
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] *= rademacher_sign(seed, base + static_cast<uint32_t>(j));
+}
+
+// 256-thread block in-place RHT-512 on shared memory array `s[512]`.
+__device__ __forceinline__ void fwht512_block256_inplace(float* s, int tid) {
+    #pragma unroll
+    for (int half = 1; half < 512; half <<= 1) {
+        const int blk = tid / half;
+        const int off = tid % half;
+        const int i0 = blk * (half << 1) + off;
+        const int i1 = i0 + half;
+        const float a = s[i0];
+        const float b = s[i1];
+        s[i0] = a + b;
+        s[i1] = a - b;
+        __syncthreads();
+    }
+    constexpr float kInvSqrt512 = 0.04419417382415922f;
+    s[tid]       *= kInvSqrt512;
+    s[tid + 256] *= kInvSqrt512;
+    __syncthreads();
+}
+
+__device__ __forceinline__ void forward_rht512_block256(float* s, int tid, uint64_t seed = kDefaultWhtSeed) {
+    s[tid]       *= rademacher_sign(seed, static_cast<uint32_t>(tid));
+    s[tid + 256] *= rademacher_sign(seed, static_cast<uint32_t>(tid + 256));
+    __syncthreads();
+    fwht512_block256_inplace(s, tid);
+}
+
+__device__ __forceinline__ void inverse_rht512_block256(float* s, int tid, uint64_t seed = kDefaultWhtSeed) {
+    fwht512_block256_inplace(s, tid);
+    s[tid]       *= rademacher_sign(seed, static_cast<uint32_t>(tid));
+    s[tid + 256] *= rademacher_sign(seed, static_cast<uint32_t>(tid + 256));
+    __syncthreads();
+}
+
+// 512-thread block in-place inverse RHT-512 on shared memory array `s[512]` (all 512 threads hit __syncthreads).
+__device__ __forceinline__ void inverse_rht512_block512(float* s, int tid, uint64_t seed = kDefaultWhtSeed) {
+    #pragma unroll
+    for (int half = 1; half < 512; half <<= 1) {
+        if (tid < 256) {
+            const int blk = tid / half;
+            const int off = tid % half;
+            const int i0 = blk * (half << 1) + off;
+            const int i1 = i0 + half;
+            const float a = s[i0];
+            const float b = s[i1];
+            s[i0] = a + b;
+            s[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    constexpr float kInvSqrt512 = 0.04419417382415922f;
+    s[tid] *= kInvSqrt512 * rademacher_sign(seed, static_cast<uint32_t>(tid));
+    __syncthreads();
 }
 #endif
 

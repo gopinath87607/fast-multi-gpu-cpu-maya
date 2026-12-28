@@ -2003,10 +2003,14 @@ struct Model::Impl {
         f1 = (int) ((int64_t) nb * (m + 1) / N) * bv;
     }
 
-    // the latent cache: 8-bit rows (Options::kv: the latent int8 in blocks of 32 with F16 scales, the rotated part F16)
-    // or F16, its bytes a position
+    // the latent cache: 8-bit rows (Options::kv: the latent int8 in blocks of 32 with F16 scales, the rotated part F16),
+    // HorizonKV WHT-4 rows (Options::kv == 2: RHT-512 + Lloyd-Max 4-bit, 400 B/row), or F16, its bytes a position
     bool kv_q8 = false;
-    size_t kv_rb() const { return kv_q8 ? k::kv_q8_row_bytes(g.kv_lora, g.rope) : (size_t) g.kv_row() * 2; }
+    bool kv_wht4 = false;
+    size_t kv_rb() const {
+        return kv_wht4 ? k::kv_wht4_row_bytes(g.kv_lora, g.rope)
+                       : kv_q8 ? k::kv_q8_row_bytes(g.kv_lora, g.rope) : (size_t) g.kv_row() * 2;
+    }
     // KV streaming: the indexed layers' rows in VRAM (0: every position's - off, or a context no larger), and what an
     // indexed layer's rows take there (rb bytes a row; a ring's tags with it)
     int kv_res() const {
@@ -2334,7 +2338,10 @@ struct Model::Impl {
     bool kv_q8_rows() const { return g.kv_lora == 512 && g.rope == 64; }
     // every layer's caches at this context, in GB, in 8-bit rows or F16 (the plan's INFO line)
     double cache_gb(bool q8) const {
-        const double rb = q8 ? (double) k::kv_q8_row_bytes(g.kv_lora, g.rope) : (double) g.kv_row() * 2, pb = q8 ? 2 : 4;
+        const double rb = (q8 && kv_wht4) ? (double) k::kv_wht4_row_bytes(g.kv_lora, g.rope)
+                          : q8            ? (double) k::kv_q8_row_bytes(g.kv_lora, g.rope)
+                                          : (double) g.kv_row() * 2;
+        const double pb = q8 ? 2 : 4;
         double b = 0;
         for (int il = 0; il < g.n_layer; ++il)
             b += g.swa[(size_t) il] ? ring * rb
@@ -5265,10 +5272,13 @@ struct Model::Impl {
         };
         const bool chunk_auto = o.prefill_chunk <= 0;
         set_chunk(chunk_auto ? kChunkBase : o.prefill_chunk);
-        kv_q8 = o.kv == 1;
+        if (const char* e = std::getenv("HY4_KV_WHT4"))
+            if (*e && std::atoi(e) != 0) o.kv = 2;
+        kv_wht4 = o.kv == 2;
+        kv_q8 = o.kv == 1 || o.kv == 2;
         if (kv_q8 && (g.kv_lora % 32 || g.kv_lora != 512 || g.rope != 64)) {
-            err = "--kv q8: a latent row of " + std::to_string(g.kv_lora) + " + " + std::to_string(g.rope) +
-                  " values (the 8-bit rows take 512 + 64)";
+            err = std::string(kv_wht4 ? "--kv wht4" : "--kv q8") + ": a latent row of " + std::to_string(g.kv_lora) +
+                  " + " + std::to_string(g.rope) + " values (compressed rows take 512 + 64)";
             return false;
         }
         // the vision tower's geometry (its room is planned on the main GPU; it loads after the model)
@@ -5326,7 +5336,8 @@ struct Model::Impl {
                     gp.sH = 64;
                     gp.sFF = 0;
                 }
-                kv_q8 = o.kv == 1;
+                kv_wht4 = o.kv == 2;
+                kv_q8 = o.kv == 1 || o.kv == 2;
                 vgeo = vgeo0;
                 vis_room = room0;
                 o.vision = vision0;
@@ -5630,7 +5641,8 @@ struct Model::Impl {
                 info.push_back(cb);
             }
         }
-        if (o.kv == 1) info.push_back("INFO the latent cache in 8-bit rows (--kv q8)");
+        if (o.kv == 2) info.push_back("INFO the latent cache in 4-bit HorizonKV WHT-4 rows (--kv wht4)");
+        else if (o.kv == 1) info.push_back("INFO the latent cache in 8-bit rows (--kv q8)");
         if (!o.profile.empty()) {
             std::ifstream f(o.profile, std::ios::binary);
             std::vector<uint32_t> v((size_t) g.n_layer * g.n_expert);
@@ -6657,7 +6669,7 @@ struct Model::Impl {
                 if (kv_q8)
                     k::kv_deq(l.kv, st ? l.res : l.ring, KL, g.rope, (int) dq.hi, (int) (k1 - dq.hi),
                               gp.kbuf + (size_t) (dq.hi - dq.base) * KR, gp.s, nullptr, 1, 0,
-                              st ? l.hs() : k::KvHost{});
+                              st ? l.hs() : k::KvHost{}, kv_wht4);
                 else
                     k::kv_gather(l.kv, l.res, KR, (int) dq.hi, (int) (k1 - dq.hi),
                                  gp.kbuf + (size_t) (dq.hi - dq.base) * KR, gp.s, nullptr, 1, 0, l.hs());
@@ -6741,7 +6753,7 @@ struct Model::Impl {
         dq.base = -1;   // (kbuf's dequantized rows are gone)
         // (KV streaming: l.res the ring, a row outside it read from the host's copy - the same bits; else as before)
         spill_need(l, gp, nullptr, 0, nullptr, 0, list, KP, (int) k1, 0, np);
-        if (kv_q8) k::kv_deq(l.kv, l.res, KL, g.rope, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs());
+        if (kv_q8) k::kv_deq(l.kv, l.res, KL, g.rope, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs(), kv_wht4);
         else k::kv_gather(l.kv, l.res, KR, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs());
         if (rows8 > rows &&
             cudaMemsetAsync(gp.kbuf + (size_t) rows * KR, 0, sizeof(uint16_t) * (rows8 - rows) * KR, gp.s) != cudaSuccess)
@@ -6846,7 +6858,7 @@ struct Model::Impl {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+                        l.hs(), kv_wht4);
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -6880,7 +6892,7 @@ struct Model::Impl {
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        kv_q8, l.hs());
+                        kv_q8, l.hs(), kv_wht4);
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else {
@@ -6912,7 +6924,7 @@ struct Model::Impl {
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
         if (!afork)
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+                        l.hs(), kv_wht4);
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // q: q_pe rotated in place, q_nope into the latent space through k_b, both side by side in qcat
@@ -7026,7 +7038,7 @@ struct Model::Impl {
                 if (fl_b > fl_a &&
                     !k::attn_flash(gp.qcat + (size_t) fl_a * H * KR, fl_b - fl_a, H, KL, R, l.kv, 0,
                                    gp.keys + (size_t) fl_a * maxk, maxk, gp.knk + fl_a, gp.pos + fl_a, 0, scale, l.sinks,
-                                   gp.o + (size_t) fl_a * H * KL, s, kv_q8)) {
+                                   gp.o + (size_t) fl_a * H * KL, s, kv_q8, kv_wht4)) {
                     err = "layer " + std::to_string(l.il) + ": attn_flash did not take the prompt's picks";
                     ok = false;
                 }
@@ -7039,11 +7051,11 @@ struct Model::Impl {
                 if (wm_b > wm_a &&
                     !k::attention_wmma(gp.qcat + (size_t) wm_a * H * KR, wm_b - wm_a, H, KL, R, l.kv, 0,
                                        gp.keys + (size_t) wm_a * maxk, maxk, gp.knk + wm_a, scale, l.sinks,
-                                       gp.o + (size_t) wm_a * H * KL, s, kv_q8))
+                                       gp.o + (size_t) wm_a * H * KL, s, kv_q8, kv_wht4))
                     for (int a = wm_a; a < wm_b; a += kSub)   // (not taken: the gathering kernel, a sub-batch's ws each)
                         k::attention(gp.qcat + (size_t) a * H * KR, std::min(kSub, wm_b - a), H, KL, R, l.kv, 0,
                                      gp.keys + (size_t) a * maxk, maxk, nullptr, gp.knk + a, maxk, scale, l.sinks,
-                                     gp.ws, gp.o + (size_t) a * H * KL, s, kv_q8);
+                                     gp.ws, gp.o + (size_t) a * H * KL, s, kv_q8, k::Q8Out{}, kv_wht4);
                 wm_a = wm_b = 0;
             };
             // ... its attention over them
@@ -7097,12 +7109,12 @@ struct Model::Impl {
                                              gp.kpick, s, l.hs());
                             k::attention(gp.qcat + (size_t) pc.first * H * KR, pc.second, H, KL, R, gp.kpick, 0,
                                          gp.pkeys, maxk, nullptr, gp.knk + pc.first, maxk, scale, l.sinks, gp.ws,
-                                         gp.o + (size_t) pc.first * H * KL, s, kv_q8);
+                                         gp.o + (size_t) pc.first * H * KL, s, kv_q8, k::Q8Out{}, kv_wht4);
                             continue;
                         }
                         k::attention(gp.qcat + (size_t) pc.first * H * KR, pc.second, H, KL, R, l.kv, 0,
                                      gp.keys + (size_t) pc.first * maxk, maxk, nullptr, gp.knk + pc.first, maxk, scale,
-                                     l.sinks, gp.ws, gp.o + (size_t) pc.first * H * KL, s, kv_q8);
+                                     l.sinks, gp.ws, gp.o + (size_t) pc.first * H * KL, s, kv_q8, k::Q8Out{}, kv_wht4);
                     }
                     return;
                 }
@@ -7116,7 +7128,7 @@ struct Model::Impl {
                         const bool vo = vb8 && t0 == 0 && ts == T;
                         k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, gp.kpick, 0, gp.pkeys, maxk, nullptr,
                                      gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                                     q8o(vo, gp.xq, gp.xd));
+                                     q8o(vo, gp.xq, gp.xd), kv_wht4);
                         vb_pre = vb_pre || vo;
                     }
                     return;
@@ -7130,7 +7142,7 @@ struct Model::Impl {
                         const bool vo = vb8 && t0 == 0 && ts == T;
                         k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, gp.kpick, 0, nullptr, 0, gp.plo,
                                      gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                                     q8o(vo, gp.xq, gp.xd));
+                                     q8o(vo, gp.xq, gp.xd), kv_wht4);
                         vb_pre = vb_pre || vo;
                     }
                     return;
@@ -7139,7 +7151,7 @@ struct Model::Impl {
                     const bool vo = vb8 && t0 == 0 && ts == T;
                     k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, gp.keys + (size_t) t0 * maxk, maxk,
                                  nullptr, gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                                 q8o(vo, gp.xq, gp.xd));
+                                 q8o(vo, gp.xq, gp.xd), kv_wht4);
                     vb_pre = vb_pre || vo;
                 }
             };
@@ -7184,11 +7196,11 @@ struct Model::Impl {
                     if (T > W && all &&
                         ((fl_on && swa_flash_on() &&
                           k::attn_flash(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, nullptr, 0, nullptr,
-                                        gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8)) ||
+                                        gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8, kv_wht4)) ||
                          attn_prompt(l, gp, t0, ts, p0, true, scale, dq) ||
                          (fl_on &&
                           k::attn_flash(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, nullptr, 0, nullptr,
-                                        gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8)))) {
+                                        gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8, kv_wht4)))) {
                         // (made there too where the DFly2 drafter needs this layer's picks: see attend)
                         const int dsl = df.on && t0 + ts == T ? df.slot(l.il) : -1;
                         if (dsl >= 0) {
@@ -7222,27 +7234,27 @@ struct Model::Impl {
         } else if (l.ext) {   // (a DFly2 draft layer: the drafter's lists over its trunk layer's cache; T <= W)
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
-                         df.cur_ws ? df.cur_ws : gp.ws, gp.o, s, kv_q8);
+                         df.cur_ws ? df.cur_ws : gp.ws, gp.o, s, kv_q8, k::Q8Out{}, kv_wht4);
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: cuBLAS TC attn_prompt on SWA by default; HY4_SWA_FLASH=1 uses attn_flash)
             const bool fl = T > W && !l.wrapped() && flash_on() && swa_flash_on() &&
                             k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
-                                          l.sinks, gp.o, s, kv_q8);
+                                          l.sinks, gp.o, s, kv_q8, kv_wht4);
             if (fl) part(gp, "attn: one pass (flash)", T);
             for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
                 const int ts = std::min(kSub, T - t0);
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
                 if (T > W && !l.wrapped() && flash_on() &&
                     k::attn_flash(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr,
-                                  gp.pos + t0, g.n_swa, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8)) {
+                                  gp.pos + t0, g.n_swa, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s, kv_q8, kv_wht4)) {
                     part(gp, "attn: one pass (flash)", T);
                     continue;
                 }
                 const bool vo = vb8 && t0 == 0 && ts == T;
                 k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
                              gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
-                             q8o(vo, gp.xq, gp.xd));
+                             q8o(vo, gp.xq, gp.xd), kv_wht4);
                 vb_pre = vb_pre || vo;
                 part(gp, "attn: gathering kernel", T);
             }
@@ -14028,7 +14040,8 @@ struct Model::Impl {
             const int64_t cap = (int64_t) deq_rows();
             for (int64_t a = 0; a < n; a += cap) {
                 const int64_t m = std::min(cap, n - a);
-                k::kv_deq(kv, 0, g.kv_lora, g.rope, (int) (p0 + a), (int) m, hg.kbuf, hg.s);
+                k::kv_deq(kv, 0, g.kv_lora, g.rope, (int) (p0 + a), (int) m, hg.kbuf, hg.s, nullptr, 1, 0, k::KvHost{},
+                          kv_wht4);
                 cudaStreamSynchronize(hg.s);
                 cudaMemcpy(h.data() + (size_t) a * KR, hg.kbuf, (size_t) m * KR * 2, cudaMemcpyDeviceToHost);
             }
@@ -17692,7 +17705,7 @@ std::string Model::slot_identity() const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
                      " embd=" + std::to_string(I.g.n_embd) + " kv=" + std::to_string(I.g.kv_row()) +
-                     (I.kv_q8 ? "q8" : "f16") + " swa=" + std::to_string(I.g.n_swa) + " ix=" +
+                     (I.kv_wht4 ? "wht4" : I.kv_q8 ? "q8" : "f16") + " swa=" + std::to_string(I.g.n_swa) + " ix=" +
                      std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) + " mtp=" + (I.M.mtp ? "1" : "0");
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;

@@ -1536,6 +1536,7 @@ bool parse_kv_mode(const std::string& v, KvMode& out, bool swa_only) {
     if (v == "q4_0" || v == "q4" || v == "Q4_0" || v == "Q4") { out = KvMode::Q4_0; return true; }
     if (v == "q4_1" || v == "Q4_1") { out = KvMode::Q4_1; return true; }
     if (v == "nvfp4" || v == "NVFP4" || v == "fp4" || v == "FP4") { out = KvMode::NvFp4; return true; }
+    if (v == "wht4" || v == "WHT4" || v == "hkv" || v == "HKV") { out = KvMode::Wht4; return true; }
     return false;
 }
 
@@ -1560,7 +1561,7 @@ void print_usage() {
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1..8] [--capacity|--ctx N] [--split-layer N]\n"
-              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
+              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4|wht4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"

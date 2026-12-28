@@ -85,6 +85,8 @@ bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int*
 /// instead - the kv_lora values as int8 in blocks of 32 (ggml's Q8_0 rounding), the blocks' F16 scales, then the
 /// rotated part's values in F16 - kv_q8_row_bytes a row (512 + 64 values: 672 bytes, against F16's 1152)
 size_t kv_q8_row_bytes(int kv_lora, int n_rot);
+/// HorizonKV-adapted WHT-4 row bytes: 512 Lloyd-Max 4-bit nibbles (256 B) + float scale (4 B) + pad (12 B) + 64 F16 RoPE (128 B) = 400 B (1.68x smaller than q8, 2.88x smaller than f16)
+size_t kv_wht4_row_bytes(int kv_lora, int n_rot);
 /// KV streaming (an indexed layer's rows beyond the VRAM): the VRAM cache a ring whose slot p % ring holds position
 /// tag[slot] (-1: none), and every position's row in host memory as well (rows: pinned and mapped, a row a position in
 /// the cache's own format).  A reader takes a row from VRAM where the tag is the position, else from the host - the
@@ -111,7 +113,7 @@ void kv_need(const int* keys, int ldk, const int* nk, int T, const int* list, in
 /// drop[2i + 1] (the slots given back); set and drop in host memory (mapped)
 void kv_hidx(const int* set, int n_set, const int* drop, int n_drop, int* hidx, cudaStream_t s);
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{});
+              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{}, bool wht4 = false);
 /// The picked rows of a sub-batch side by side: dst[t * ldk + j] = the cache row (row_bytes bytes, F16 or 8-bit: as
 /// stored) of position keys[t * ldk + j], j < nk[t] - the attention then reads dst as a cache of consecutive rows
 /// (lo[t] = t * ldk), each row fetched once whichever heads read it.
@@ -133,14 +135,14 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
 /// (q8: the cache's rows are kv_store's Q8_0 rows, dequantized as they are read)
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
-               float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+               float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {}, bool wht4 = false);
 /// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
 /// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
 /// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
 /// heads' sinks.  false: not taken here (AMD, HY4_ATTN_FLASH=0, a shape it does not take) - the caller's path instead
 bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                 int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
-                cudaStream_t s, bool q8);
+                cudaStream_t s, bool q8, bool wht4 = false);
 /// The same over keys[t][0 .. nk[t]) on an RDNA GPU's matrix cores (gfx11; HY4_ATTN_WMMA=0 off, =1 also gfx12): a
 /// prompt's tokens past the dense span - within rounding of attention's sums (F16 products of a split query and
 /// split probabilities, in another order), so never a token window's.  false: not taken (another GPU, H not a
@@ -148,7 +150,7 @@ bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint
 bool attn_wmma_on();
 bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring,
                     const int* keys, int ldk, const int* nk, float scale, const float* sinks, float* out,
-                    cudaStream_t s, bool q8 = false);
+                    cudaStream_t s, bool q8 = false, bool wht4 = false);
 
 /// x *= sigmoid(g), n values
 bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8 = {});
@@ -289,7 +291,7 @@ void kv_gather(const uint16_t* cache, int ring, int row, int k0, int n, uint16_t
                const int* list = nullptr, int kpool = 1, int kend = 0, const KvHost& hs = KvHost{});
 /// ... from a q8 cache (kv_store's 8-bit rows): dst[j] the F16 row of position k0 + j
 void kv_deq(const uint16_t* cache, int ring, int kv_lora, int n_rot, int k0, int n, uint16_t* dst, cudaStream_t s,
-            const int* list = nullptr, int kpool = 1, int kend = 0, const KvHost& hs = KvHost{});
+            const int* list = nullptr, int kpool = 1, int kend = 0, const KvHost& hs = KvHost{}, bool wht4 = false);
 /// The pools the keys of T tokens name (ix_select's keys: whole pools, kpool positions each, then the token's own
 /// pool up to itself) among [0, n_pool): col[g] = pool g's rank among them in index order (-1: not named),
 /// list[rank] = g, *n = how many

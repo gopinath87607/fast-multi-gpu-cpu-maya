@@ -49,7 +49,8 @@ enum class KvMode {
     Q5_0 = 2,
     Q4_0 = 3,
     Q4_1 = 4,   // Meta QAD-native asymmetric INT4 global KV (group 32, 320 B/layer/tok)
-    NvFp4 = 5   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
+    NvFp4 = 5,  // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
+    Wht4 = 6    // HorizonKV (MIT, ashhart/HKV) RHT-128 + Lloyd-Max 4-bit global KV (68 B/head, 272 B/layer/tok)
 };
 
 enum class VisionDeviceMode {

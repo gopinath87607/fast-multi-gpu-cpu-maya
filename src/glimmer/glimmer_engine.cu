@@ -376,6 +376,7 @@ inline GlimmerKvFormat kv_mode_to_planner_fmt(KvMode m) noexcept {
         case KvMode::Q4_0:  return GlimmerKvFormat::Q4_0;
         case KvMode::Q4_1:  return GlimmerKvFormat::Q4_1;
         case KvMode::NvFp4: return GlimmerKvFormat::Nvfp4;
+        case KvMode::Wht4:  return GlimmerKvFormat::Wht4;
         default:            return GlimmerKvFormat::Auto;
     }
 }
@@ -388,6 +389,7 @@ inline KvMode planner_fmt_to_kv_mode(GlimmerKvFormat f) noexcept {
         case GlimmerKvFormat::Q4_0:  return KvMode::Q4_0;
         case GlimmerKvFormat::Q4_1:  return KvMode::Q4_1;
         case GlimmerKvFormat::Nvfp4: return KvMode::NvFp4;
+        case GlimmerKvFormat::Wht4:  return KvMode::Wht4;
         default:                     return KvMode::Fp16;
     }
 }
@@ -400,6 +402,7 @@ inline kernels::KvCacheFmt kv_mode_to_kernel_fmt(KvMode m) noexcept {
         case KvMode::Q4_0:  return kernels::KvCacheFmt::Q4_0;
         case KvMode::Q4_1:  return kernels::KvCacheFmt::Q4_1;
         case KvMode::NvFp4: return kernels::KvCacheFmt::NvFp4;
+        case KvMode::Wht4:  return kernels::KvCacheFmt::Wht4;
         default:            return kernels::KvCacheFmt::Fp16;
     }
 }
@@ -412,6 +415,7 @@ inline const char* kv_mode_name(KvMode m) noexcept {
         case KvMode::Q4_0:  return "q4_0";
         case KvMode::Q4_1:  return "q4_1";
         case KvMode::NvFp4: return "nvfp4";
+        case KvMode::Wht4:  return "wht4";
         default:            return "auto";
     }
 }
@@ -423,6 +427,7 @@ inline size_t kv_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
         case KvMode::Q4_0:  return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, false));
         case KvMode::Q4_1:  return static_cast<size_t>(kernels::kv_q4_1_stride(n_kv, head_dim));
         case KvMode::NvFp4: return static_cast<size_t>(kernels::kv_nvfp4_stride(n_kv, head_dim));
+        case KvMode::Wht4:  return static_cast<size_t>(kernels::kv_wht4_stride(n_kv, head_dim));
         case KvMode::Fp16:
         default:            return static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim) * sizeof(__half);
     }
@@ -1580,8 +1585,11 @@ struct GlimmerEngine::Impl {
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
-        // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
-        if (opts.kv_mode != KvMode::Auto) {
+        // 2. Resolve final runtime options (honoring explicit user overrides and GLIMMER_KV_WHT4=1 over Auto).
+        const char* env_wht4 = std::getenv("GLIMMER_KV_WHT4");
+        if (env_wht4 && *env_wht4 && std::atoi(env_wht4) != 0) {
+            global_kv_mode = KvMode::Wht4;
+        } else if (opts.kv_mode != KvMode::Auto) {
             global_kv_mode = opts.kv_mode;
         } else {
             global_kv_mode = planner_fmt_to_kv_mode(plan.global_kv_format);
@@ -3928,6 +3936,12 @@ struct GlimmerEngine::Impl {
                     reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
                     w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
                 break;
+            case KvMode::Wht4:
+                kernels::k_qk_norm_rope_kv_wht4<<<g, blk, 0, w.stream>>>(
+                    nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                    reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+                    w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                break;
             case KvMode::Fp16:
             default:
                 kernels::k_qk_norm_rope_kv<<<g, blk, 0, w.stream>>>(
@@ -3981,6 +3995,12 @@ struct GlimmerEngine::Impl {
                     break;
                 case KvMode::NvFp4:
                     kernels::k_qk_norm_rope_kv_nvfp4<<<g, blk, 0, w.stream>>>(
+                        w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                    break;
+                case KvMode::Wht4:
+                    kernels::k_qk_norm_rope_kv_wht4<<<g, blk, 0, w.stream>>>(
                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                         reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
@@ -4206,6 +4226,28 @@ struct GlimmerEngine::Impl {
                         T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
                 } else {
                     kernels::k_gqa_attention_nvfp4_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
+                }
+                break;
+            }
+            case KvMode::Wht4: {
+                auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+                auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+                if (do_split && T <= 16) {
+                    if (use_fast_exp2) {
+                        kernels::k_gqa_attention_wht4_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                    } else {
+                        kernels::k_gqa_attention_wht4_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                    }
+                    kernels::k_gqa_attention_wht4_split_s2<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 32, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        cfg.n_head, cfg.head_dim, splits, splits);
+                } else {
+                    kernels::k_gqa_attention_wht4_w<<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
                 }
                 break;

@@ -2134,7 +2134,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                                                                const int* __restrict__ sel, int sel_stride,
                                                                AttnRows ar, const float* __restrict__ sink, int heads,
                                                                int d, float scale, float* __restrict__ out,
-                                                               Finish fin = Finish()) {
+                                                               Finish fin = Finish(),
+                                                               const float* __restrict__ hkv_mu = nullptr,
+                                                               const float* __restrict__ hkv_logn = nullptr,
+                                                               float hkv_alpha = 0.0f) {
     pdl_wait();
     pdl_trigger();
     // d == 512: a thread owns 2 output values, a lane 16 of a row's dot
@@ -2154,7 +2157,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     __shared__ float qs[512];
     __shared__ float sc[kAttTile];
     __shared__ const uint16_t* rows[kAttTile];
-    __shared__ float m_run_s, tile_scale_s, den_s;
+    __shared__ float m_run_s, tile_scale_s, den_s, res_w_s;
+    __shared__ float res_red_s[kThreads / 32];
     for (int i = threadIdx.x; i < d; i += blockDim.x) qs[i] = q[((size_t) t * heads + h) * d + i];
     if (threadIdx.x == 0) {
         m_run_s = -1e30f;
@@ -2255,6 +2259,31 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
                 o1 += sc[j] * bf16f((uint16_t) (pr >> 16));
             }
         __syncthreads();
+    }
+    // HorizonKV (MIT, ashhart/HKV) absorbed MLA zero-drop latent moment residual for pruned cold compressed rows
+    if (hkv_mu != nullptr && hkv_logn != nullptr && hkv_logn[t] > -1e20f) {
+        const int cr = threadIdx.x * 2;
+        const float* mu = hkv_mu + (size_t) t * d;
+        const float m0 = mu[cr], m1 = mu[cr + 1];
+        float dsum = warp_sum(qs[cr] * m0 + qs[cr + 1] * m1);
+        if (lane == 0) res_red_s[wp] = dsum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < kThreads / 32; ++w) tot += res_red_s[w];
+            const float z_res = tot * scale + hkv_logn[t];
+            const float m_old = m_run_s;
+            const float m_new = fmaxf(m_old, z_res);
+            const float cs = expf(m_old - m_new);
+            const float w_res = expf(z_res - m_new) * hkv_alpha;
+            tile_scale_s = cs;
+            res_w_s = w_res;
+            den_s = den_s * cs + w_res;
+            m_run_s = m_new;
+        }
+        __syncthreads();
+        o0 = o0 * tile_scale_s + res_w_s * m0;
+        o1 = o1 * tile_scale_s + res_w_s * m1;
     }
     const float den = den_s + expf(sink[h] - m_run_s);
     const int c = threadIdx.x * 2;
@@ -2361,7 +2390,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
                                                                       const uint8_t* __restrict__ ckv,
                                                                       const int* __restrict__ sel, int sel_stride,
                                                                       AttnRows ar, const float* __restrict__ sink,
-                                                                      int heads, float scale, float* __restrict__ out) {
+                                                                      int heads, float scale, float* __restrict__ out,
+                                                                      const float* __restrict__ hkv_mu = nullptr,
+                                                                      const float* __restrict__ hkv_logn = nullptr,
+                                                                      float hkv_alpha = 0.0f) {
     pdl_wait();
     pdl_trigger();
     constexpr int d = 512, W = 8 / G;   // (kThreads / 32 warps)
@@ -2498,6 +2530,38 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
                 }
             }
             __syncthreads();
+        }
+    }
+    if (hkv_mu != nullptr && hkv_logn != nullptr && hkv_logn[t] > -1e20f) {
+        float* mu_s = (float*) tile;
+        const float* msrc = hkv_mu + (size_t) t * d;
+        mu_s[c] = msrc[c];
+        mu_s[c + 1] = msrc[c + 1];
+        __syncthreads();
+        float* resw = sc[0];
+        if (wr == 0) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int x = 0; x < 16; ++x) dot += qr[x] * mu_s[lane * 16 + x];
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                const float z_res = dot * scale + hkv_logn[t];
+                const float m_old = m_run_s[gw];
+                const float m_new = fmaxf(m_old, z_res);
+                const float cs = expf(m_old - m_new);
+                const float w_res = expf(z_res - m_new) * hkv_alpha;
+                tile_scale_s[gw] = cs;
+                resw[gw] = w_res;
+                den_s[gw] = den_s[gw] * cs + w_res;
+                m_run_s[gw] = m_new;
+            }
+        }
+        __syncthreads();
+        const float m0 = mu_s[c], m1 = mu_s[c + 1];
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            o0[g] = o0[g] * tile_scale_s[g] + resw[g] * m0;
+            o1[g] = o1[g] * tile_scale_s[g] + resw[g] * m1;
         }
     }
 #pragma unroll
@@ -2806,7 +2870,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
                                                                    const uint8_t* __restrict__ ckv,
                                                                    const int* __restrict__ sel, int sel_stride,
                                                                    AttnRows ar, const float* __restrict__ sink,
-                                                                   int heads, float scale, float* __restrict__ out) {
+                                                                   int heads, float scale, float* __restrict__ out,
+                                                                   const float* __restrict__ hkv_mu = nullptr,
+                                                                   const float* __restrict__ hkv_logn = nullptr,
+                                                                   float hkv_alpha = 0.0f) {
     pdl_wait();
     pdl_trigger();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2943,6 +3010,45 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
         }
         __syncthreads();
     }
+    if (hkv_mu != nullptr && hkv_logn != nullptr && hkv_logn[t] > -1e20f) {
+        float* mu_s = (float*) tile;
+        const float* msrc = hkv_mu + (size_t) t * d;
+        mu_s[threadIdx.x] = msrc[threadIdx.x];
+        mu_s[threadIdx.x + 256] = msrc[threadIdx.x + 256];
+        __syncthreads();
+        float* resw = pr;
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = wp * 2 + hh;
+            const float* qh = q + ((size_t) t * heads + hb + h) * d;
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) s += qh[lane * 16 + k] * mu_s[lane * 16 + k];
+            s = warp_sum(s);
+            if (lane == 0) {
+                const float z_res = s * scale + hkv_logn[t];
+                const float m_old = m_run[h];
+                const float m_new = fmaxf(m_old, z_res);
+                const float cs = expf(m_old - m_new);
+                const float w_res = expf(z_res - m_new) * hkv_alpha;
+                tsc[h] = cs;
+                resw[h] = w_res;
+                den[h] = den[h] * cs + w_res;
+                m_run[h] = m_new;
+            }
+        }
+        __syncthreads();
+        const float cs0 = tsc[g], cs1 = tsc[g + 8];
+        const float rw0 = resw[g], rw1 = resw[g + 8];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int dim0 = wp * 64 + nt * 8 + c2;
+            const float m0 = mu_s[dim0], m1 = mu_s[dim0 + 1];
+            acc[nt][0] = acc[nt][0] * cs0 + rw0 * m0;
+            acc[nt][1] = acc[nt][1] * cs0 + rw0 * m1;
+            acc[nt][2] = acc[nt][2] * cs1 + rw1 * m0;
+            acc[nt][3] = acc[nt][3] * cs1 + rw1 * m1;
+        }
+    }
     const float dn0 = den[g] + expf(sink[hb + g] - m_run[g]);
     const float dn1 = den[g + 8] + expf(sink[hb + g + 8] - m_run[g + 8]);
     float* o0 = out + ((size_t) t * heads + hb + g) * d + wp * 64 + c2;
@@ -2954,6 +3060,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
     }
 #else
     (void) q, (void) win, (void) ckv, (void) sel, (void) sel_stride, (void) ar, (void) sink, (void) heads, (void) scale, (void) out;
+    (void) hkv_mu, (void) hkv_logn, (void) hkv_alpha;
 #endif
 }
 #endif   // !MAYA_USE_HIP
@@ -5603,6 +5710,208 @@ static bool attn_mma_now() {
 #endif
 }
 
+// ---------------------------------------------------------------- HorizonKV (MIT, ashhart/HKV) absorbed MLA zero-drop
+// latent moment residual (DS4_HKV_RESIDUAL=<float>, default 0 = off):
+//   Maintains a 2 KiB GPU-resident exact FP32 sum of all compressed FP4 ckv rows per (device, ckv ptr) with automatic
+//   rewind/overwrite detection, computes mu_P[t] = (S_total - S_sel) / n_pruned for every query where n_comp > n_sel,
+//   and merges the pruned tail via online log-sum-exp directly inside sparse_attn_kernel / packed / mma.
+struct HkvSumState {
+    float sum[512];
+    int n_done;
+    uint32_t tail_fp;
+    int pad[2];
+};
+
+__global__ void __launch_bounds__(kThreads) hkv_update_sum_kernel(const uint8_t* __restrict__ ckv, AttnRows ar, int T,
+                                                                  HkvSumState* __restrict__ st) {
+    pdl_wait();
+    pdl_trigger();
+    const int tid = threadIdx.x;
+    const size_t crow = kv_row_bytes(kKvFp4, 512);
+    int n_comp_max = 0;
+    if (ar.gen) {
+        n_comp_max = ar.R > 0 ? (int) ((ar.p0 + (long long) ar.t0 + (long long) T) / ar.R) : 0;
+    } else {
+        const int lim = T < kWin ? T : kWin;
+        for (int tt = 0; tt < lim; ++tt) n_comp_max = max(n_comp_max, ar.ncomp[tt]);
+    }
+    const int old_n = st->n_done;
+    bool reset = (n_comp_max < old_n);
+    if (!reset && old_n > 0) {
+        const uint32_t cur_fp = *(const uint32_t*) (ckv + (size_t) (old_n - 1) * crow + 256);
+        if (cur_fp != st->tail_fp) reset = true;
+    }
+    float s0 = reset ? 0.0f : st->sum[2 * tid];
+    float s1 = reset ? 0.0f : st->sum[2 * tid + 1];
+    const int start = reset ? 0 : old_n;
+    for (int r = start; r < n_comp_max; ++r) {
+        const uint8_t* rr = ckv + (size_t) r * crow;
+        const uint8_t b = rr[tid];
+        const float ks = e4m3_value(rr[256 + (tid >> 3)]) * 16384.0f;
+        s0 += e2m1_val14(b) * ks;
+        s1 += e2m1_val14(b >> 4) * ks;
+    }
+    st->sum[2 * tid] = s0;
+    st->sum[2 * tid + 1] = s1;
+    if (tid == 0) {
+        st->n_done = n_comp_max;
+        st->tail_fp = n_comp_max > 0 ? *(const uint32_t*) (ckv + (size_t) (n_comp_max - 1) * crow + 256) : 0u;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) hkv_build_residual_kernel(const uint8_t* __restrict__ ckv,
+                                                                      const HkvSumState* __restrict__ st,
+                                                                      const uint16_t* __restrict__ scr_rows,
+                                                                      int scr_cap, const int* __restrict__ sel,
+                                                                      int sel_stride, AttnRows ar,
+                                                                      float* __restrict__ out_mu,
+                                                                      float* __restrict__ out_logn) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x, tid = threadIdx.x;
+    int n_comp = 0, n_sel = 0;
+    if (ar.gen) {
+        const long long pa = ar.p0 + (long long) ar.t0 + t;
+        n_comp = ar.R > 0 ? (int) ((pa + 1) / ar.R) : 0;
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (long long) n_comp) : 0;
+    } else {
+        n_comp = ar.ncomp[t];
+        n_sel = ar.nsel[t];
+    }
+    const int n_pruned = n_comp - n_sel;
+    if (n_pruned <= 0) {
+        if (tid == 0) out_logn[t] = -INFINITY;
+        return;
+    }
+    const size_t crow = kv_row_bytes(kKvFp4, 512);
+    float r0 = st->sum[2 * tid];
+    float r1 = st->sum[2 * tid + 1];
+    const int n_done = st->n_done;
+    for (int r = n_comp; r < n_done; ++r) {
+        const uint8_t* rr = ckv + (size_t) r * crow;
+        const uint8_t b = rr[tid];
+        const float ks = e4m3_value(rr[256 + (tid >> 3)]) * 16384.0f;
+        r0 -= e2m1_val14(b) * ks;
+        r1 -= e2m1_val14(b >> 4) * ks;
+    }
+    if (scr_rows != nullptr) {
+        const uint16_t* sr = scr_rows + (size_t) t * scr_cap * 512 + 2 * tid;
+        for (int i = 0; i < n_sel; ++i) {
+            const uint32_t pr = *(const uint32_t*) (sr + (size_t) i * 512);
+            r0 -= bf16f((uint16_t) (pr & 0xffffu));
+            r1 -= bf16f((uint16_t) (pr >> 16));
+        }
+    } else {
+        const int* sl = sel + (size_t) t * sel_stride;
+        for (int i = 0; i < n_sel; ++i) {
+            const uint8_t* rr = ckv + (size_t) sl[i] * crow;
+            const uint8_t b = rr[tid];
+            const float ks = e4m3_value(rr[256 + (tid >> 3)]) * 16384.0f;
+            r0 -= e2m1_val14(b) * ks;
+            r1 -= e2m1_val14(b >> 4) * ks;
+        }
+    }
+    const float inv_p = 1.0f / (float) n_pruned;
+    float* dst = out_mu + (size_t) t * 512;
+    dst[2 * tid] = r0 * inv_p;
+    dst[2 * tid + 1] = r1 * inv_p;
+    if (tid == 0) out_logn[t] = logf((float) n_pruned);
+}
+
+static float hkv_residual_alpha() {
+    static const float alpha = [] {
+        const char* e = std::getenv("DS4_HKV_RESIDUAL");
+        if (!e || !*e) return 0.0f;
+        float v = std::strtof(e, nullptr);
+        if (v < 0.0f) v = 0.0f;
+        if (v > 0.0f)
+            std::fprintf(stderr, "INFO DS4_HKV_RESIDUAL=%.4g active (HorizonKV MIT absorbed MLA zero-drop latent moment residual)\n",
+                         (double) v);
+        return v;
+    }();
+    return alpha;
+}
+
+namespace {
+constexpr int kHkvMaxDevs = 16;
+constexpr int kHkvMaxSlots = 32;
+constexpr int kHkvInitT = 2048;
+struct HkvDevPool {
+    std::mutex mu;
+    bool inited = false;
+    HkvSumState* states = nullptr;
+    const void* keys[kHkvMaxSlots] = {};
+    int used = 0;
+    float* out_mu = nullptr;
+    float* out_logn = nullptr;
+    int cap_t = 0;
+};
+HkvDevPool g_hkv_pool[kHkvMaxDevs];
+}   // namespace
+
+static bool hkv_prepare_residual(const uint8_t* ckv, const int* sel, int sel_stride, const AttnRows& a, int T,
+                                 const uint16_t* scr_rows, int scr_cap, cudaStream_t s, const float*& out_mu,
+                                 const float*& out_logn) {
+    out_mu = nullptr;
+    out_logn = nullptr;
+    if (ckv == nullptr || T <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kHkvMaxDevs) return false;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    (void) cudaStreamIsCapturing(s, &cap_st);
+    const bool capturing = (cap_st != cudaStreamCaptureStatusNone);
+    HkvDevPool& p = g_hkv_pool[dev];
+    HkvSumState* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p.mu);
+        if (!p.inited) {
+            if (capturing) return false;
+            const int ct = std::max(T, kHkvInitT);
+            if (cudaMalloc(&p.states, sizeof(HkvSumState) * kHkvMaxSlots) != cudaSuccess ||
+                cudaMalloc(&p.out_mu, (size_t) ct * 512 * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&p.out_logn, (size_t) ct * sizeof(float)) != cudaSuccess) {
+                return false;
+            }
+            (void) cudaMemsetAsync(p.states, 0, sizeof(HkvSumState) * kHkvMaxSlots, s);
+            p.cap_t = ct;
+            p.inited = true;
+        }
+        if (T > p.cap_t) {
+            if (capturing) return false;
+            float* nm = nullptr;
+            float* nl = nullptr;
+            if (cudaMalloc(&nm, (size_t) T * 512 * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&nl, (size_t) T * sizeof(float)) != cudaSuccess) {
+                if (nm) cudaFree(nm);
+                return false;
+            }
+            cudaFree(p.out_mu);
+            cudaFree(p.out_logn);
+            p.out_mu = nm;
+            p.out_logn = nl;
+            p.cap_t = T;
+        }
+        int idx = -1;
+        for (int i = 0; i < p.used; ++i)
+            if (p.keys[i] == (const void*) ckv) {
+                idx = i;
+                break;
+            }
+        if (idx < 0) {
+            if (p.used >= kHkvMaxSlots) return false;
+            idx = p.used++;
+            p.keys[idx] = (const void*) ckv;
+        }
+        st = p.states + idx;
+        out_mu = p.out_mu;
+        out_logn = p.out_logn;
+    }
+    pdl_launch(hkv_update_sum_kernel, 1, kThreads, 0, s, ckv, a, T, st);
+    pdl_launch(hkv_build_residual_kernel, T, kThreads, 0, s, ckv, (const HkvSumState*) st, scr_rows, scr_cap, sel,
+               sel_stride, a, const_cast<float*>(out_mu), const_cast<float*>(out_logn));
+    return true;
+}
+
 // the few-queries path's scratch takes T queries of sel_stride rows
 static bool attn_scr_fits(int T, int sel_stride, const AttnScratch* scr) {
     return scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap;
@@ -5622,9 +5931,11 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     }
     if (ckv_fmt == kKvBf16) {
         pdl_launch(sparse_attn_kernel<false>, dim3(heads, T), kThreads, 0, s, q, win, (const uint16_t*) ckv, sel, sel_stride, a,
-                   sink, heads, d, scale, out, Finish());
+                   sink, heads, d, scale, out, Finish(), (const float*) nullptr, (const float*) nullptr, 0.0f);
         return;
     }
+    const float hkv_alpha = hkv_residual_alpha();
+    const float *hkv_mu = nullptr, *hkv_logn = nullptr;
     if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
@@ -5639,14 +5950,16 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             return;
         }
 #if !defined(MAYA_USE_HIP)
-        if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
+        if (hkv_alpha == 0.0f && a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
             pdl_launch(sparse_attn_v7_kernel, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win, (const uint8_t*) ckv, sel,
                        sel_stride, a, sink, heads, scale, out);
             return;
         }
         if (attn_mma_now() && heads % 16 == 0) {
+            if (hkv_alpha > 0.0f)
+                hkv_prepare_residual((const uint8_t*) ckv, sel, sel_stride, a, T, nullptr, 0, s, hkv_mu, hkv_logn);
             pdl_launch(sparse_attn_mma_kernel, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel,
-                       sel_stride, a, sink, heads, scale, out);
+                       sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
             return;
         }
 #endif
@@ -5658,22 +5971,26 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (few && attn_scr_fits(T, sel_stride, scr)) {
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
+        if (hkv_alpha > 0.0f)
+            hkv_prepare_residual((const uint8_t*) ckv, sel, sel_stride, a, T, scr->rows, scr->cap, s, hkv_mu, hkv_logn);
 #if !defined(MAYA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                       heads, d, scale, out, Finish());
+                       heads, d, scale, out, Finish(), hkv_mu, hkv_logn, hkv_alpha);
         else
 #endif
         if (fin != nullptr && fin->pdst == nullptr && fin->q8 == nullptr && fin->vpp >= 1 && d <= kFinMax * kThreads) {
             pdl_launch(sparse_attn_kernel<true, 0, true>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
-                       scr->cap, a, sink, heads, d, scale, out, *fin);   // (DS4_FIN_FOLD: the output's finish in it)
+                       scr->cap, a, sink, heads, d, scale, out, *fin, hkv_mu, hkv_logn, hkv_alpha);   // (DS4_FIN_FOLD: the output's finish in it)
             if (fin_done != nullptr) *fin_done = true;
         } else
             pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                       heads, d, scale, out, Finish());
+                       heads, d, scale, out, Finish(), hkv_mu, hkv_logn, hkv_alpha);
         return;
     }
     // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
+    if (hkv_alpha > 0.0f)
+        hkv_prepare_residual((const uint8_t*) ckv, sel, sel_stride, a, T, nullptr, 0, s, hkv_mu, hkv_logn);
     int G = heads_per_block;
     if (G != 1 && G != 2 && G != 4 && G != 8) {
         G = 8;
@@ -5685,17 +6002,17 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 #if defined(MAYA_USE_HIP)
     const char* swizzle = std::getenv("DS4_HIP_ATTN_SWIZZLE");
     if (swizzle && std::atoi(swizzle) == 1) {
-        if (G == 8) pdl_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-        else if (G == 4) pdl_launch(sparse_attn_packed_kernel<4, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-        else if (G == 2) pdl_launch(sparse_attn_packed_kernel<2, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-        else pdl_launch(sparse_attn_packed_kernel<1, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        if (G == 8) pdl_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+        else if (G == 4) pdl_launch(sparse_attn_packed_kernel<4, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+        else if (G == 2) pdl_launch(sparse_attn_packed_kernel<2, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+        else pdl_launch(sparse_attn_packed_kernel<1, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
         return;
     }
 #endif
-    if (G == 8) pdl_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else if (G == 4) pdl_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else if (G == 2) pdl_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else pdl_launch(sparse_attn_packed_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+    if (G == 8) pdl_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+    else if (G == 4) pdl_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+    else if (G == 2) pdl_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
+    else pdl_launch(sparse_attn_packed_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, hkv_mu, hkv_logn, hkv_alpha);
 }
 
 // (DS4_MULTI_ATTN) sparse_attn's few-queries launches for rows of several conversations: the unpack with each row's own
@@ -5709,13 +6026,13 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 #if !defined(MAYA_USE_HIP)
     if (one)
         pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                   heads, d, scale, out, Finish());
+                   heads, d, scale, out, Finish(), (const float*) nullptr, (const float*) nullptr, 0.0f);
     else
 #else
     (void) one;
 #endif
         pdl_launch(sparse_attn_kernel<true, 0>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
-                   heads, d, scale, out, Finish());
+                   heads, d, scale, out, Finish(), (const float*) nullptr, (const float*) nullptr, 0.0f);
     return true;
 }
 
