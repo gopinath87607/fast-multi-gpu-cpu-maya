@@ -21,6 +21,7 @@
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -46,7 +47,26 @@ public:
         unsigned entries = 16;
         while ((int) entries < qd && entries < 256) entries <<= 1;
         io_uring_params p{};
-        const int fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+        const char* sqp_env = std::getenv("HY4_EG_SQPOLL");
+        const bool want_sqpoll = sqp_env && *sqp_env && std::atoi(sqp_env) != 0;
+        const char* fix_env = std::getenv("HY4_EG_IOURING_FIXED");
+        want_fixed_ = fix_env && *fix_env && std::atoi(fix_env) != 0;
+        int fd = -1;
+#ifdef IORING_SETUP_SQPOLL
+        if (want_sqpoll) {
+            p.flags = IORING_SETUP_SQPOLL;
+            p.sq_thread_idle = 2000;
+            fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            if (fd >= 0) {
+                sqpoll_ = true;
+            } else {
+                std::memset(&p, 0, sizeof(p));
+            }
+        }
+#else
+        (void) want_sqpoll;
+#endif
+        if (fd < 0) fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
         if (fd < 0) return false;
         ring_fd_ = fd;
         sq_entries_ = p.sq_entries;
@@ -90,6 +110,7 @@ public:
         uint8_t* cqb = (uint8_t*) cq_ptr_;
         sq_head_ = (uint32_t*) (sqb + p.sq_off.head);
         sq_tail_ = (uint32_t*) (sqb + p.sq_off.tail);
+        sq_flags_ = (uint32_t*) (sqb + p.sq_off.flags);
         sq_mask_ = *(uint32_t*) (sqb + p.sq_off.ring_mask);
         sq_array_ = (uint32_t*) (sqb + p.sq_off.array);
 
@@ -98,8 +119,26 @@ public:
         cq_mask_ = *(uint32_t*) (cqb + p.cq_off.ring_mask);
         cqes_ = (io_uring_cqe*) (cqb + p.cq_off.cqes);
 
-        // Pre-allocate scratch slot buffers (kMaxSpan bytes each) so zero heap allocations occur per chunk.
-        buf_.resize((size_t) qd_ * kMaxSpan);
+        // Pre-allocate 4 KiB-aligned scratch slot buffers (kMaxSpan bytes each) so zero heap allocations occur per
+        // chunk and IORING_REGISTER_BUFFERS (HY4_EG_IOURING_FIXED=1) pins pages once at init.
+        buf_bytes_ = (size_t) qd_ * kMaxSpan;
+        void* raw_buf = nullptr;
+        if (::posix_memalign(&raw_buf, 4096, buf_bytes_) != 0 || raw_buf == nullptr) {
+            close_ring();
+            return false;
+        }
+        buf_ptr_ = (uint8_t*) raw_buf;
+        std::memset(buf_ptr_, 0, buf_bytes_);
+#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_BUFFERS) && defined(IORING_OP_READ_FIXED)
+        if (want_fixed_) {
+            struct iovec iov{};
+            iov.iov_base = buf_ptr_;
+            iov.iov_len = buf_bytes_;
+            if (::syscall(__NR_io_uring_register, ring_fd_, IORING_REGISTER_BUFFERS, &iov, 1) == 0) {
+                buf_reg_ = true;
+            }
+        }
+#endif
         slot_span_.assign((size_t) qd_, -1);
         free_slots_.resize((size_t) qd_);
         for (int i = 0; i < qd_; ++i) free_slots_[(size_t) i] = i;
@@ -128,6 +167,20 @@ public:
                     const std::atomic<bool>* cancel = nullptr) {
 #if defined(__linux__) && defined(__NR_io_uring_enter)
         if (ring_fd_ < 0 || fd < 0 || n_spans <= 0) return n_spans <= 0;
+#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_FILES) && defined(IOSQE_FIXED_FILE)
+        if ((want_fixed_ || sqpoll_) && reg_fd_ != fd) {
+            if (file_reg_) {
+                (void) ::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0);
+                file_reg_ = false;
+                reg_fd_ = -1;
+            }
+            int fds[1] = {fd};
+            if (::syscall(__NR_io_uring_register, ring_fd_, IORING_REGISTER_FILES, fds, 1) == 0) {
+                file_reg_ = true;
+                reg_fd_ = fd;
+            }
+        }
+#endif
         free_slots_.clear();
         for (int i = qd_ - 1; i >= 0; --i) free_slots_.push_back(i);
         int next_s = 0;
@@ -163,10 +216,28 @@ public:
                     const uint32_t idx = tail & sq_mask_;
                     io_uring_sqe& sqe = sqes_[idx];
                     std::memset(&sqe, 0, sizeof(sqe));
+#if defined(IORING_OP_READ_FIXED)
+                    if (buf_reg_) {
+                        sqe.opcode = IORING_OP_READ_FIXED;
+                        sqe.buf_index = 0;
+                    } else {
+                        sqe.opcode = IORING_OP_READ;
+                    }
+#else
                     sqe.opcode = IORING_OP_READ;
+#endif
+#if defined(IOSQE_FIXED_FILE)
+                    if (file_reg_) {
+                        sqe.flags |= IOSQE_FIXED_FILE;
+                        sqe.fd = 0;
+                    } else {
+                        sqe.fd = fd;
+                    }
+#else
                     sqe.fd = fd;
+#endif
                     sqe.off = sp.off;
-                    sqe.addr = (uint64_t) (uintptr_t) (buf_.data() + (size_t) slot * kMaxSpan);
+                    sqe.addr = (uint64_t) (uintptr_t) (buf_ptr_ + (size_t) slot * kMaxSpan);
                     sqe.len = sp.len;
                     sqe.user_data = (uint64_t) (uint32_t) slot;
                     sq_array_[idx] = idx;
@@ -184,10 +255,20 @@ public:
                 in_flight > 0 ? (uint32_t) std::min(in_flight, (next_s >= n_spans || cancelling) ? in_flight
                                                                                                   : std::max(1, qd_ / 4))
                               : 0u;
-            if (to_submit > 0 || min_complete > 0) {
-                const unsigned flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0u;
+            bool need_enter = (to_submit > 0 || min_complete > 0);
+            unsigned enter_flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0u;
+            uint32_t enter_submit = to_submit;
+#if defined(IORING_SQ_NEED_WAKEUP) && defined(IORING_ENTER_SQ_WAKEUP)
+            if (sqpoll_) {
+                const bool wakeup = (__atomic_load_n(sq_flags_, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) != 0;
+                if (wakeup) enter_flags |= IORING_ENTER_SQ_WAKEUP;
+                enter_submit = 0;
+                need_enter = wakeup || (min_complete > 0 && (*cq_head_ == __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE)));
+            }
+#endif
+            if (need_enter) {
                 for (;;) {
-                    const long r = ::syscall(__NR_io_uring_enter, ring_fd_, to_submit, min_complete, flags, nullptr, 0);
+                    const long r = ::syscall(__NR_io_uring_enter, ring_fd_, enter_submit, min_complete, enter_flags, nullptr, 0);
                     if (r < 0) {
                         if (errno == EINTR) continue;
                         ok = false;
@@ -210,7 +291,7 @@ public:
                     const int si = slot_span_[(size_t) slot];
                     slot_span_[(size_t) slot] = -1;
                     --in_flight;
-                    uint8_t* ptr = buf_.data() + (size_t) slot * kMaxSpan;
+                    uint8_t* ptr = buf_ptr_ + (size_t) slot * kMaxSpan;
                     if (!cancelling && si >= 0) {
                         if (res == (int32_t) spans[si].len) {
                             on_span(si, ptr);
@@ -234,6 +315,16 @@ public:
 
     void close_ring() {
 #if defined(__linux__)
+#if defined(__NR_io_uring_register)
+        if (ring_fd_ >= 0) {
+#ifdef IORING_UNREGISTER_FILES
+            if (file_reg_) (void) ::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_FILES, nullptr, 0);
+#endif
+#ifdef IORING_UNREGISTER_BUFFERS
+            if (buf_reg_) (void) ::syscall(__NR_io_uring_register, ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+#endif
+        }
+#endif
         if (sqes_) {
             ::munmap(sqes_, sqes_sz_);
             sqes_ = nullptr;
@@ -251,8 +342,18 @@ public:
             ring_fd_ = -1;
         }
 #endif
+        if (buf_ptr_) {
+            std::free(buf_ptr_);
+            buf_ptr_ = nullptr;
+        }
+        buf_bytes_ = 0;
         sq_entries_ = cq_entries_ = 0;
         qd_ = 0;
+        want_fixed_ = false;
+        buf_reg_ = false;
+        file_reg_ = false;
+        sqpoll_ = false;
+        reg_fd_ = -1;
     }
 
 private:
@@ -261,6 +362,8 @@ private:
     uint32_t sq_entries_ = 0, cq_entries_ = 0;
     size_t sq_ring_sz_ = 0, cq_ring_sz_ = 0, sqes_sz_ = 0;
     bool single_mmap_ = false;
+    bool want_fixed_ = false, buf_reg_ = false, file_reg_ = false, sqpoll_ = false;
+    int reg_fd_ = -1;
     void* sq_ptr_ = nullptr;
     void* cq_ptr_ = nullptr;
 #if defined(__linux__)
@@ -269,12 +372,14 @@ private:
 #endif
     uint32_t* sq_head_ = nullptr;
     uint32_t* sq_tail_ = nullptr;
+    uint32_t* sq_flags_ = nullptr;
     uint32_t sq_mask_ = 0;
     uint32_t* sq_array_ = nullptr;
     uint32_t* cq_head_ = nullptr;
     uint32_t* cq_tail_ = nullptr;
     uint32_t cq_mask_ = 0;
-    std::vector<uint8_t> buf_;
+    uint8_t* buf_ptr_ = nullptr;
+    size_t buf_bytes_ = 0;
     std::vector<int> slot_span_;
     std::vector<int> free_slots_;
 };

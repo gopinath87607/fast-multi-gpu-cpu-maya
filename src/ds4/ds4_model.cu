@@ -1232,6 +1232,7 @@ struct Layer {
     std::vector<unsigned> rc_gen;               // a filling slot's fill (the gen rc_done says when done)
     std::deque<std::vector<int>> rc_hist;       // the CPU-lane experts of the layer's last ticks (a fill's rule)
     std::vector<unsigned> rc_stamp;             // the tick that last used it
+    std::vector<float> rc_score;                // (DS4_RECENT_SCORE: HybriMoE/FineMoE decaying weight*freq score per expert)
     std::vector<cudaEvent_t> rc_ev;             // [slot][member]: the fill's copies done
     unsigned long long* rc_pin = nullptr;       // pinned: [slot][member] the slot's address, then a 0
     // DS4_KV_GROW (Impl::kg_setup): recent slots past the layer's own rc_n0, in the unused tails of the conversations'
@@ -1661,6 +1662,7 @@ struct Model::Impl {
     // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
     // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
     float route_prior = 0.0f;
+    float draft_prior = 0.0f;   // DS4_DRAFT_PRIOR (100% lossless: applies ONLY to DSpark l.mtp drafter blocks)
     float prior_now = 0.0f;
     struct PriorScope {   // prior_now = v for a scope, then back
         float& at;
@@ -1669,8 +1671,29 @@ struct Model::Impl {
         ~PriorScope() { at = was; }
     };
     // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
-    // round the scores differently)
-    float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
+    // round the scores differently).  DS4_DRAFT_PRIOR applies strictly to DSpark drafter blocks (l.mtp) so target
+    // trunk verification remains 100% lossless.
+    float prior_for(const Layer& l) const {
+        if (l.mtp && draft_prior > 0.0f && l.n_vram < l.n_exp) return draft_prior;
+        return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f;
+    }
+    // DS4_RECENT_SCORE=1|2 (opt-in, 100% lossless: HybriMoE/FineMoE decaying routing-weight*frequency eviction +
+    // admission guard for DS4_RECENT & DS4_KV_GROW slots; 0 = classic pure LRU).
+    static int recent_score_mode() {
+        static const int m = [] {
+            const char* v = ds4_env("DS4_RECENT_SCORE");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
+        return m;
+    }
+    static float recent_score_admit() {
+        static const float a = [] {
+            const char* v = ds4_env("DS4_RECENT_SCORE_ADMIT");
+            if (v != nullptr && *v) return std::max(0.0f, (float) std::atof(v));
+            return recent_score_mode() >= 2 ? 1.0f : 0.85f;
+        }();
+        return a;
+    }
     // verify windows run: for a drafter's drafts (DSpark blocks or the DFly2 stages' greedy drafts), or for prompt
     // lookup's (Options::lookup) without one.  (M4) DFly2 has n_mtp == 0, so its verify still needs d_ints/d_specq,
     // h_idx and the target layers' ring/compressor backups (spec_bufs)
@@ -3247,8 +3270,14 @@ struct Model::Impl {
     }
     // ... and the VRAM slots past n_slots a run of chunks may read: every strip's (the dead ones hold no expert)
     static int kg_slots(const Layer& l) { return l.kg.empty() ? 0 : l.rc_n - l.rc_n0; }
-    // a run of chunks' VRAM slots: its own, then DS4_KV_GROW's (the first streamed expert's virtual slot)
-    static int pve(const Layer& l) { return l.pv_n + kg_slots(l); }
+    // a run of chunks' VRAM slots: its own, then DS4_KV_GROW's (the first streamed expert's virtual slot).
+    // When KV-grow strips are active alongside DS4_EXL3_LEND (l.pv_n < l.n_slots), virtual indices [0, pv_n) hold
+    // un-lent VRAM slots, [pv_n, n_slots) stay empty (lent to chunk buffers -> streamed via host_list), and
+    // [n_slots, n_slots + kg_slots) hold live KV-grow slots in the compressed-KV tails.
+    static int pve(const Layer& l) { return l.kg.empty() ? l.pv_n : l.n_slots + kg_slots(l); }
+    static bool slot_in_vram_prefill(const Layer& l, int sl) {
+        return (sl >= 0 && sl < l.pv_n) || (!l.kg.empty() && sl >= l.n_slots && sl < l.n_slots + kg_slots(l));
+    }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
     // heads and 8 groups: 9 -> 8, 7 or 6 -> 4, 5 -> 4, 3 -> 2); the first members the rest, only their FFN share
     int head_members(int nm) const {
@@ -4942,6 +4971,23 @@ struct Model::Impl {
                                      "in VRAM with %g more on its routing score, weights unchanged (changes the "
                                      "answers; prompts route as before)\n", route_prior, route_prior);
         }
+        if (const char* v = ds4_env("DS4_DRAFT_PRIOR")) {   // (MAYA_DS4_DRAFT_PRIOR: 100% lossless, DSpark only)
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(f) || f < 0.0f) {
+                err = std::string("DS4_DRAFT_PRIOR=") + v + ": a number >= 0 (0 = off)";
+                return false;
+            }
+            draft_prior = f;
+            if (draft_prior > 0.0f)
+                std::fprintf(stderr, "ds4: DS4_DRAFT_PRIOR=%g: DSpark drafter blocks prefer VRAM-resident experts "
+                                     "(+%g selection bias; target trunk layers untouched -> 100%% lossless)\n",
+                             draft_prior, draft_prior);
+        }
+        if (recent_score_mode() > 0)
+            std::fprintf(stderr, "ds4: DS4_RECENT_SCORE=%d (admit=%.2f): HybriMoE/FineMoE decaying score eviction + "
+                                 "admission guard on recent/KV-grow slots (100%% lossless)\n",
+                         recent_score_mode(), recent_score_admit());
         if (helper_id >= 0 && !helper_open(err)) return false;
         if (helper_shared) {
             for (Dev& d : devs) if (d.id == helper_id) {
@@ -9310,7 +9356,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // vram_base and xbase), through run_set with layer l's layout
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
-        const int e1 = L0.kg.empty() ? i1 : std::min(i1, L0.n_slots);
+        const int e1 = std::min(i1, L0.pv_n);
         const int m = std::min(e1, L0.n_main), t0 = std::max(i0, L0.n_main);
         if (i0 < m && !run_set(d, c, l, x.vram_base, 0, unit(x), c.bounds, b, i0, m, T, err)) return false;
         if (t0 < e1 && !run_set(d, c, l, x.xbase, L0.n_main, x.xstep, c.bounds, b, t0, e1, T, err)) return false;
@@ -11146,6 +11192,18 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 l.rc_lq.assign((size_t) l.rc_n, 0);
                 l.rc_gen.assign((size_t) l.rc_n, 0u);
                 l.rc_stamp.assign((size_t) l.rc_n, 0u);
+                if (recent_score_mode() > 0) {
+                    l.rc_score.assign((size_t) l.n_exp, 0.0f);
+                    const size_t pbase = (size_t) l.il * (size_t) g.n_exp;
+                    if (pbase + (size_t) l.n_exp <= prof_load.size()) {
+                        uint32_t pmax = 0u;
+                        for (int e = 0; e < l.n_exp; ++e) pmax = std::max(pmax, prof_load[pbase + (size_t) e]);
+                        if (pmax > 0u) {
+                            const float inv = 1.0f / (float) pmax;
+                            for (int e = 0; e < l.n_exp; ++e) l.rc_score[(size_t) e] = (float) prof_load[pbase + (size_t) e] * inv;
+                        }
+                    }
+                }
                 if (!halloc(l.rc_pin, (size_t) l.rc_n * l.nm + 1, err)) return false;
                 l.rc_ev.assign((size_t) l.rc_n * l.nm, nullptr);
                 for (int i = 0; i < l.rc_n; ++i)
@@ -15950,8 +16008,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (v == nullptr || std::atoi(v) == 0) return;
         const char* why = nullptr;
         if (recent_n <= 0 || !o.expert_cache) why = "no recent slots (the expert cache off, or DS4_RECENT=0)";
-        else if (pk.gguf || file_experts) why = "only for an EXL3 pack whose CPU-lane experts are in RAM";
-        else if (exl3_lend_on() || tp_borrow_on() || lent) why = "not with DS4_EXL3_LEND / DS4_TP_BORROW";
+        else if (pk.gguf ? !copy_mode : file_experts) why = "only for an EXL3 or RAM-copied GGUF pack whose CPU-lane experts are in RAM";
+        else if (tp_borrow_on() || lent) why = "not with DS4_TP_BORROW";
         else if (part_link()) why = "not with part servers";
         if (why != nullptr) {
             std::fprintf(stderr, "ds4: DS4_KV_GROW: off - %s\n", why);
@@ -15966,7 +16024,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::vector<Layer*> ls;
             for (Layer& l : L) {
                 if (l.mtp || l.grp != (int) gi || l.rc_n <= 0 || l.nm != (int) mem.size() || !l.maddr.empty() ||
-                    l.n_main != l.n_slots || l.pv_n != l.n_slots || l.rc_pin == nullptr)
+                    (!exl3_lend_on() && l.n_main != l.n_slots) || l.pv_n != l.n_slots || l.rc_pin == nullptr)
                     continue;
                 bool same = true;
                 for (int m = 0; m < l.nm; ++m)
@@ -16004,7 +16062,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     for (int k = 0; k < ka.n; ++k) {
                         Layer& l = *la[a][(size_t) k];
                         Layer::KgStrip s;
-                        const int max_add = std::max(0, 2048 - 1 - l.n_exp - pve(l));   // (c.bounds / bounds_pin hold 2048 ints)
+                        const int max_add = std::max(0, 2048 - 1 - l.n_exp - (l.n_slots + kg_slots(l)));   // (c.bounds / bounds_pin hold 2048 ints)
                         s.cap = std::min(max_add, ka.cells > k ? (ka.cells - k - 1) / ka.n + 1 : 0);
                         if (s.cap <= 0) continue;
                         if (l.kg.empty()) l.rc_n0 = l.rc_n;
@@ -16059,6 +16117,44 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
     // (DS4_CHECK_KV_GROW) recent slot ri's expert e, as VRAM holds it, against the model file
     bool kg_verify(Layer& l, int ri, int e) {
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            std::vector<uint8_t> want(l.blob);
+            if (!read_mx_file(l, e, want.data())) return false;
+            const int nm = l.nm;
+            if (nm == 1) {
+                std::vector<uint8_t> dev(l.blob);
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                if (cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) ri], l.blob, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return false;
+                bool ok = true;
+                for (int r = 0; r < 3; ++r)
+                    ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
+                                           mx_part_bytes(l, r)) == 0;
+                return ok;
+            }
+            bool ok = true;
+            for (int m = 0; m < nm && ok; ++m) {
+                const Layer& x = member(l, m);
+                std::vector<uint8_t> h(x.hblob);
+                cudaSetDevice(devs[(size_t) x.dev].id);
+                if (cudaMemcpy(h.data(), (const void*) l.rc_pin[(size_t) ri * nm + m], x.hblob,
+                               cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return false;
+                for (int r = 0; r < 2 && ok; ++r) {
+                    const size_t gr = mx_row_b(l, r);
+                    ok = std::memcmp(h.data() + x.hlay.trellis[r],
+                                     want.data() + l.lay.trellis[r] + (size_t) x.ff0 * gr,
+                                     (size_t) x.ffn * gr) == 0;
+                }
+                const size_t pitch = mx_row_b(l, 2);
+                const size_t d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ff0);
+                const size_t dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), x.ffn);
+                for (int row = 0; row < g.dim && ok; ++row)
+                    ok = std::memcmp(h.data() + x.hlay.trellis[2] + (size_t) row * dh,
+                                     want.data() + l.lay.trellis[2] + (size_t) row * pitch + d0, dh) == 0;
+            }
+            return ok;
+        }
         std::vector<uint8_t> reg(l.region_bytes[(size_t) e]), want(l.blob), dev(l.blob);
         pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
         repack(l, e, reg.data(), want.data());
@@ -16198,12 +16294,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         bool any = false;
         for (size_t i = 0; i < kg_arr.size(); ++i) any = any || hard[i] < kg_arr[i].live;
         if (!any) return;   // (nothing under them: the next tick sees the floor)
-        if (rc_cs.empty()) {
-            // (kg_idle_step ran before the first decode tick: no rc_cs / rc_loop yet, so give slots back on the
-            //  legacy stream without creating non-blocking copy streams ahead of the first decode (#609))
+        if (rc_cs.empty() || lent) {
+            // (kg_idle_step ran before the first decode tick, OR borrow_begin already set lent=true where rc_tick
+            //  would return early: flush any pending fills if rc_cs exists, then give slots back synchronously on
+            //  the legacy stream before plan_streams/KV writes touch them)
+            if (!rc_cs.empty()) kg_pre();
             tick_begin();
             kg_apply();
-            kg_sync_upd(win_now.load(std::memory_order_acquire) > 0 || st.tokens > 0 || pos > 0);
+            kg_sync_upd(lent || win_now.load(std::memory_order_acquire) > 0 || st.tokens > 0 || pos > 0);
             return;
         }
         kg_pre();
@@ -16273,7 +16371,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::vector<int> exps;
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || e == l.sw_in || filling[(size_t) e] || helper_owned(l, e)) continue;
-                if ((size_t) e >= l.hh.size() || l.hh[(size_t) e].empty() || l.hh[(size_t) e][0] == nullptr) continue;
+                const bool has_ram = l.lay.fmt == gg::kFmtMXFP4
+                                         ? ((copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0) ||
+                                            pk.at(l.mx_file[0], 0) != nullptr)
+                                         : ((size_t) e < l.hh.size() && !l.hh[(size_t) e].empty() && l.hh[(size_t) e][0] != nullptr);
+                if (!has_ram) continue;
                 exps.push_back(e);
             }
             if (exps.empty()) continue;
@@ -16459,6 +16561,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::vector<RcJob>& jobs = tick_jobs;
         for (Layer& l : L) {
             if (l.rc_n == 0) continue;
+            const bool use_score = recent_score_mode() > 0 && l.rc_score.size() >= (size_t) l.n_exp;
+            if (use_score) {
+                for (float& sc : l.rc_score) sc *= 0.985f;
+            }
             const int nm = l.nm;
             auto set_tab = [&](int e, int i) {   // (i < 0: out of VRAM)
                 for (int m = 0; m < nm; ++m) {
@@ -16569,15 +16675,35 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 bool filling = false;
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 if (filling) continue;
-                int v = -1;   // an empty slot, else the least recently used one not filling
+                int v = -1;   // an empty slot, else victim by HybriMoE/FineMoE score (DS4_RECENT_SCORE) or LRU
                 for (int i = 0; i < l.rc_n && v < 0; ++i)
                     if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0 && !kg_closing(l, i))
                         v = i;
-                if (v < 0)
-                    for (int i = 0; i < l.rc_n; ++i)
-                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && !kg_closing(l, i) &&
-                            (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
-                            v = i;
+                if (v < 0) {
+                    if (use_score) {
+                        float best_val = 0.0f;
+                        for (int i = 0; i < l.rc_n; ++i) {
+                            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0 || kg_closing(l, i)) continue;
+                            const int old = l.rc_exp[(size_t) i];
+                            const unsigned age = now >= l.rc_stamp[(size_t) i] ? (now - l.rc_stamp[(size_t) i]) : 0u;
+                            const float sc = (old >= 0 && old < l.n_exp) ? l.rc_score[(size_t) old] : 0.0f;
+                            const float val = sc / (1.0f + 0.02f * (float) age);
+                            if (v < 0 || val < best_val ||
+                                (val == best_val && l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v])) {
+                                v = i;
+                                best_val = val;
+                            }
+                        }
+                        if (v >= 0 && l.rc_exp[(size_t) v] >= 0 &&
+                            l.rc_score[(size_t) e] < best_val * recent_score_admit())
+                            continue;   // (HybriMoE/W-TinyLFU admission guard: protect hot resident expert)
+                    } else {
+                        for (int i = 0; i < l.rc_n; ++i)
+                            if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && !kg_closing(l, i) &&
+                                (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
+                                v = i;
+                    }
+                }
                 if (v < 0) break;
                 if (l.rc_exp[(size_t) v] >= 0) {   // (out: its table entry, before the next window)
                     const int old = l.rc_exp[(size_t) v];
@@ -20335,6 +20461,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
                         l.heat[(size_t) e] += 1.0f;
+                        if (!l.rc_score.empty()) {
+                            const float wn = (r.w[t][i] > 0.0f && g.route_scale > 0.0f) ? (r.w[t][i] / g.route_scale) : 0.0f;
+                            l.rc_score[(size_t) e] += 1.0f + wn;
+                        }
                         if (fl != nullptr) {
                             ++st.ahead_picks;
                             st.ahead_hit_k += fl[e] & 1;
@@ -22598,9 +22728,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         // publish two different vram_tab[e] values in one unordered tab_set batch.
         if (!ln_land || l.rc_n == 0 || l.nm != 1 || e == l.sw_in) return 0ull;
         if (lend_held.load(std::memory_order_relaxed)) return 0ull;   // (a prompt's room kept: its recent slots too)
+        const bool use_score = recent_score_mode() > 0 && l.rc_score.size() >= (size_t) l.n_exp;
+        const unsigned now = use_score ? rc_clock.load(std::memory_order_relaxed) : 0u;
         int v = -1;
+        float best_val = 0.0f;
         for (int i = 0; i < l.rc_n; ++i) {
-            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
+            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0 || kg_closing(l, i)) continue;
             const int old = l.rc_exp[(size_t) i];
             bool used = false;
             for (int t = 0; t < T && !used && old >= 0; ++t)
@@ -22610,7 +22743,17 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 v = i;
                 break;
             }
-            if (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]) v = i;
+            if (use_score) {
+                const unsigned age = now >= l.rc_stamp[(size_t) i] ? (now - l.rc_stamp[(size_t) i]) : 0u;
+                const float val = l.rc_score[(size_t) old] / (1.0f + 0.02f * (float) age);
+                if (v < 0 || val < best_val ||
+                    (val == best_val && l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v])) {
+                    v = i;
+                    best_val = val;
+                }
+            } else if (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]) {
+                v = i;
+            }
         }
         if (v < 0) return 0ull;
         l.rc_land[(size_t) v] = e;
@@ -26395,7 +26538,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (l.mtp || l.vs_pin == nullptr) continue;
             l.host_list.clear();
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= pve(l)) l.host_list.push_back(e);
+                if (!slot_in_vram_prefill(l, l.slot[(size_t) e])) l.host_list.push_back(e);
             if (by_prof && (size_t) l.il * g.n_exp + g.n_exp <= prof_load.size()) {
                 const uint32_t* pr = prof_load.data() + (size_t) l.il * g.n_exp;
                 std::stable_sort(l.host_list.begin(), l.host_list.end(), [pr](int a, int b) {
@@ -26406,7 +26549,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
                 Layer& x = member(l, m);
                 for (int e = 0; e < l.n_exp; ++e)
-                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < pve(l) ? l.slot[(size_t) e] : -1;
+                    x.vs_pin[e] = slot_in_vram_prefill(l, l.slot[(size_t) e]) ? l.slot[(size_t) e] : -1;
                 int j = 0;
                 for (int e : l.host_list) x.vs_pin[e] = pve(l) + j++;
             }
@@ -27715,7 +27858,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (l.lent_copy.empty()) l.lent_copy.assign((size_t) l.n_exp, -1);
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < pv) continue;
+                if (sl < pv || sl >= l.n_slots) continue;
                 int k = l.lent_copy[(size_t) e];
                 if (k < 0) {
                     k = lc_grab();
@@ -27789,7 +27932,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (l.mtp || l.n_main >= l.n_slots || (l.lay.fmt == gg::kFmtMXFP4 && !l_x3l)) continue;
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
-                    if (sl < l.n_main) continue;
+                    if (sl < l.n_main || sl >= l.n_slots) continue;
                     for (int m = 0; m < l.nm; ++m) {
                         const Layer& x = member(l, m);
                         LentCheck k{l.il, e, sl, m, std::vector<uint8_t>(unit(x))};
@@ -27891,7 +28034,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                                chunks[(size_t) l.dev]->x3_lend;
             if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4 || (l_x3l && copy_mode)) continue;
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] >= l.pv_n &&
+                if (l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] < l.n_slots &&
                     !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
                     for (int r = 0; r < 3; ++r)   // (DS4_LENT_RAM_GB: one with a RAM copy goes back from it, not read)
                         rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
@@ -27967,7 +28110,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (l.lend_mark.size() != (size_t) l.n_exp) l.lend_mark.assign((size_t) l.n_exp, 0);
             for (int e = 0; e < l.n_exp; ++e) {
                 const int sl = l.slot[(size_t) e];
-                if (sl < l.pv_n) continue;   // (in VRAM before the buffers, or the CPU lane's already)
+                if (sl < l.pv_n || sl >= l.n_slots) continue;   // (in VRAM before the buffers, KV-grow tail, or CPU lane)
                 held_list.push_back({l.il, e, sl});
                 l.lend_mark[(size_t) e] = 1;
                 l.slot[(size_t) e] = -1;
@@ -28049,7 +28192,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         for (Layer& l : L) {
             if (l.pv_n < l.n_slots)
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] >= l.pv_n) jobs.push_back({l.il, e});
+                    if (l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] < l.n_slots) jobs.push_back({l.il, e});
             l.pv_n = l.n_slots;
         }
         if (jobs.empty()) {
@@ -31719,7 +31862,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], (!mbox_st.ready && lead && self_answer) ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l));
+                              prior_for(l), l.mtp);
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {

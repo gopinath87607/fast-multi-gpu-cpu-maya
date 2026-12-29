@@ -4732,17 +4732,37 @@ ResidentSkip resident_skip() {
     }();
     return rs;
 }
+// DS4_DRAFT_RESIDENT_SKIP_W / DS4_DRAFT_RESIDENT_TOPK (100% lossless on verified tokens: applies strictly inside
+// DSpark drafter blocks l.mtp, never target trunk layers; MoE-Spec draft budgeting).
+ResidentSkip draft_resident_skip() {
+    static const ResidentSkip rs = [] {
+        ResidentSkip r{0.0f, 0};
+        const char* vw = std::getenv("MAYA_DS4_DRAFT_RESIDENT_SKIP_W");
+        if (vw == nullptr) vw = std::getenv("DS4_DRAFT_RESIDENT_SKIP_W");
+        if (vw != nullptr) r.w = std::max(0.0f, std::min(0.9f, (float) std::atof(vw)));
+        const char* vk = std::getenv("MAYA_DS4_DRAFT_RESIDENT_TOPK");
+        if (vk == nullptr) vk = std::getenv("DS4_DRAFT_RESIDENT_TOPK");
+        if (vk != nullptr) r.k = std::max(0, std::min(kPicks, std::atoi(vk)));
+        return r;
+    }();
+    return rs;
+}
 }  // namespace
 
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior) {
+                   unsigned* count, float prior, bool is_draft) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
-    const ResidentSkip rs = resident_skip();
+    ResidentSkip rs = resident_skip();
+    if (is_draft) {
+        const ResidentSkip drs = draft_resident_skip();
+        if (drs.w > 0.0f) rs.w = drs.w;
+        if (drs.k > 0) rs.k = drs.k;
+    }
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f);
     if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);

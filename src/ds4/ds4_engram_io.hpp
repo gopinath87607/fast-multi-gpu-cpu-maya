@@ -11,6 +11,13 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #endif
+#if defined(__linux__)
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include "ds4_os.hpp"
 #include "../core/lmx_cpu_opt.hpp"
@@ -252,8 +259,11 @@ public:
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
-        // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
-        const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
+        // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock).
+        // With DS4_EG_IOURING=1, size runs up to the worker ring's QD so each worker submits concurrent NVMe reads.
+        const int max_step = iouring_on() ? iouring_qd() : 32;
+        const int div = iouring_on() ? std::max(1, (int) th_.size() * 2) : std::max(1, (int) th_.size() * 4);
+        const int step = std::max(1, std::min(max_step, n / div));
         int jobs = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -444,6 +454,142 @@ public:
     }
 
 private:
+    static bool iouring_on() {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_DS4_EG_IOURING");
+            if (v == nullptr) v = std::getenv("DS4_EG_IOURING");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+#else
+        return false;
+#endif
+    }
+    static int iouring_qd() {
+        static const int qd = [] {
+            const char* v = std::getenv("DS4_EG_IOURING_QD");
+            const int n = v != nullptr ? std::atoi(v) : 32;
+            return std::max(8, std::min(128, n));
+        }();
+        return qd;
+    }
+    static bool iouring_sqpoll() {
+        static const bool on = [] {
+            const char* v = std::getenv("DS4_EG_IOURING_SQPOLL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+    // Per-worker zero-dependency Linux io_uring reader (DS4_EG_IOURING=1):
+    // submits up to QD concurrent Engram row reads per syscall using registered buffers (IORING_OP_READ_FIXED)
+    // to eliminate per-read get_user_pages overhead, with seamless fallback to read() on any partial/error row.
+    struct Ds4IoRing {
+        static constexpr uint32_t kMaxRow = 16384;
+        int ring_fd = -1;
+        int qd = 0;
+        uint32_t sq_entries = 0, cq_entries = 0;
+        size_t sq_ring_sz = 0, cq_ring_sz = 0, sqes_sz = 0;
+        bool single_mmap = false, buf_reg = false, sqpoll = false;
+        void* sq_ptr = nullptr;
+        void* cq_ptr = nullptr;
+        io_uring_sqe* sqes = nullptr;
+        io_uring_cqe* cqes = nullptr;
+        uint32_t *sq_head = nullptr, *sq_tail = nullptr, *sq_flags = nullptr, *sq_array = nullptr;
+        uint32_t *cq_head = nullptr, *cq_tail = nullptr;
+        uint32_t sq_mask = 0, cq_mask = 0;
+        uint8_t* buf_ptr = nullptr;
+        size_t buf_bytes = 0;
+        std::vector<int> slot_idx;
+        std::vector<int> free_slots;
+
+        ~Ds4IoRing() { close_ring(); }
+        bool ready() const { return ring_fd >= 0; }
+        uint8_t* slot_ptr(int slot) const { return buf_ptr + (size_t) slot * kMaxRow; }
+
+        bool init(int want_qd, bool want_sqpoll) {
+            close_ring();
+            want_qd = std::max(8, std::min(128, want_qd));
+            unsigned entries = 16;
+            while ((int) entries < want_qd && entries < 256) entries <<= 1;
+            io_uring_params p{};
+            int fd = -1;
+#ifdef IORING_SETUP_SQPOLL
+            if (want_sqpoll) {
+                p.flags = IORING_SETUP_SQPOLL;
+                p.sq_thread_idle = 2000;
+                fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+                if (fd >= 0) sqpoll = true;
+                else std::memset(&p, 0, sizeof(p));
+            }
+#else
+            (void) want_sqpoll;
+#endif
+            if (fd < 0) fd = (int) ::syscall(__NR_io_uring_setup, entries, &p);
+            if (fd < 0) return false;
+            ring_fd = fd;
+            sq_entries = p.sq_entries;
+            cq_entries = p.cq_entries;
+            qd = std::min(want_qd, (int) sq_entries);
+            sq_ring_sz = (size_t) p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
+            cq_ring_sz = (size_t) p.cq_off.cqes + (size_t) p.cq_entries * sizeof(io_uring_cqe);
+            single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+            if (single_mmap) sq_ring_sz = cq_ring_sz = std::max(sq_ring_sz, cq_ring_sz);
+            sq_ptr = ::mmap(nullptr, sq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+            if (sq_ptr == MAP_FAILED) { sq_ptr = nullptr; close_ring(); return false; }
+            if (single_mmap) cq_ptr = sq_ptr;
+            else {
+                cq_ptr = ::mmap(nullptr, cq_ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+                if (cq_ptr == MAP_FAILED) { cq_ptr = nullptr; close_ring(); return false; }
+            }
+            sqes_sz = (size_t) p.sq_entries * sizeof(io_uring_sqe);
+            sqes = (io_uring_sqe*) ::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQES);
+            if (sqes == MAP_FAILED) { sqes = nullptr; close_ring(); return false; }
+            uint8_t* sqb = (uint8_t*) sq_ptr;
+            uint8_t* cqb = (uint8_t*) cq_ptr;
+            sq_head = (uint32_t*) (sqb + p.sq_off.head);
+            sq_tail = (uint32_t*) (sqb + p.sq_off.tail);
+            sq_flags = (uint32_t*) (sqb + p.sq_off.flags);
+            sq_mask = *(uint32_t*) (sqb + p.sq_off.ring_mask);
+            sq_array = (uint32_t*) (sqb + p.sq_off.array);
+            cq_head = (uint32_t*) (cqb + p.cq_off.head);
+            cq_tail = (uint32_t*) (cqb + p.cq_off.tail);
+            cq_mask = *(uint32_t*) (cqb + p.cq_off.ring_mask);
+            cqes = (io_uring_cqe*) (cqb + p.cq_off.cqes);
+            buf_bytes = (size_t) qd * kMaxRow;
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, 4096, buf_bytes) != 0 || raw == nullptr) { close_ring(); return false; }
+            buf_ptr = (uint8_t*) raw;
+            std::memset(buf_ptr, 0, buf_bytes);
+#if defined(__NR_io_uring_register) && defined(IORING_REGISTER_BUFFERS) && defined(IORING_OP_READ_FIXED)
+            struct iovec iov{buf_ptr, buf_bytes};
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_BUFFERS, &iov, 1) == 0) buf_reg = true;
+#endif
+            slot_idx.assign((size_t) qd, -1);
+            free_slots.reserve((size_t) qd);
+            return true;
+        }
+
+        void close_ring() {
+#if defined(__NR_io_uring_register) && defined(IORING_UNREGISTER_BUFFERS)
+            if (ring_fd >= 0 && buf_reg)
+                (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+#endif
+            if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
+            if (cq_ptr && !single_mmap) ::munmap(cq_ptr, cq_ring_sz);
+            cq_ptr = nullptr;
+            if (sq_ptr) { ::munmap(sq_ptr, sq_ring_sz); sq_ptr = nullptr; }
+            if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
+            if (buf_ptr) { std::free(buf_ptr); buf_ptr = nullptr; }
+            buf_bytes = 0;
+            qd = 0;
+            buf_reg = sqpoll = false;
+        }
+    };
+#endif
+
     struct RamRange { int file; uint64_t off, n; uint8_t* base; size_t mapped, delta; };
     struct MapRange { int file; uint64_t off, n; const uint8_t* base; size_t len; };
     std::vector<RamRange> ram_;
@@ -468,6 +614,10 @@ private:
         std::vector<os::fd_t> ufds(paths_.size(), os::kBadFd);  // (and its unbuffered ones)
         std::vector<uint8_t> buf, abuf(3 * os::kDirectAlign);
         uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+        Ds4IoRing ring;
+        bool ring_tried = false;
+#endif
         for (;;) {
             Job job;
             bool is_fg = true;
@@ -488,8 +638,27 @@ private:
                 read_zone(fds, ufds, buf, b, job);
                 done = (int) job.rows.size();
             } else {
-                for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
-                done = job.i1 - job.i0;
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+                if (!ram_only_ && iouring_on() && (job.i1 - job.i0) >= 2 && std::getenv("DS4_EG_CHECK") == nullptr) {
+                    if (!ring_tried) {
+                        ring_tried = true;
+                        (void) ring.init(iouring_qd(), iouring_sqpoll());
+                    }
+                    if (ring.ready()) {
+                        read_batch_uring(ring, fds, ufds, al, b, job.i0, job.i1, buf);
+                        done = job.i1 - job.i0;
+                    } else {
+                        for (int i = job.i0; i < job.i1; ++i)
+                            b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                        done = job.i1 - job.i0;
+                    }
+                } else
+#endif
+                {
+                    for (int i = job.i0; i < job.i1; ++i)
+                        b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                    done = job.i1 - job.i0;
+                }
             }
             const int64_t t = now_ns();
             for (int64_t prev = b.t1.load(); t > prev && !b.t1.compare_exchange_weak(prev, t);) {
@@ -502,6 +671,153 @@ private:
         for (os::fd_t f : fds) os::close_fd(f);
         for (os::fd_t f : ufds) os::close_fd(f);
     }
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+    void read_batch_uring(Ds4IoRing& ring, std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al,
+                          EgBatch& b, int i0, int i1, std::vector<uint8_t>& buf) {
+        auto get_fd = [&](int file) -> int {
+            if (file < 0 || file >= (int) fds.size()) return -1;
+            if (fds[(size_t) file] == os::kBadFd) {
+                fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
+                static const bool eg_random = [] {
+                    const char* v = std::getenv("MAYA_DS4_EG_RANDOM");
+                    if (v == nullptr) v = std::getenv("DS4_EG_RANDOM");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (eg_random && fds[(size_t) file] != os::kBadFd)
+                    (void) posix_fadvise(fds[(size_t) file], 0, 0, POSIX_FADV_RANDOM);
+            }
+            return (int) fds[(size_t) file];
+        };
+        ring.free_slots.clear();
+        for (int s = ring.qd - 1; s >= 0; --s) ring.free_slots.push_back(s);
+        int next_i = i0;
+        int in_flight = 0;
+        bool ring_ok = true;
+        while (next_i < i1 || in_flight > 0) {
+            uint32_t to_submit = 0;
+            if (ring_ok) {
+                uint32_t tail = *ring.sq_tail;
+                const uint32_t head = __atomic_load_n(ring.sq_head, __ATOMIC_ACQUIRE);
+                while (next_i < i1 && !ring.free_slots.empty() && (tail - head) < ring.sq_entries) {
+                    const int i = next_i++;
+                    const EgRead& r = b.reads[(size_t) i];
+                    const int f = (r.n > 0 && r.n <= Ds4IoRing::kMaxRow) ? get_fd(r.file) : -1;
+                    if (f < 0) {
+                        b.ok[(size_t) i] = read(fds, ufds, al, r, buf) ? 1 : 0;
+                        continue;
+                    }
+                    const int slot = ring.free_slots.back();
+                    ring.free_slots.pop_back();
+                    const uint32_t idx = tail & ring.sq_mask;
+                    io_uring_sqe& sqe = ring.sqes[idx];
+                    std::memset(&sqe, 0, sizeof(sqe));
+#if defined(IORING_OP_READ_FIXED)
+                    if (ring.buf_reg) {
+                        sqe.opcode = IORING_OP_READ_FIXED;
+                        sqe.buf_index = 0;
+                    } else {
+                        sqe.opcode = IORING_OP_READ;
+                    }
+#else
+                    sqe.opcode = IORING_OP_READ;
+#endif
+                    sqe.fd = f;
+                    sqe.off = r.off;
+                    sqe.addr = (uint64_t) (uintptr_t) ring.slot_ptr(slot);
+                    sqe.len = r.n;
+                    sqe.user_data = (uint64_t) (uint32_t) slot;
+                    ring.sq_array[idx] = idx;
+                    ring.slot_idx[(size_t) slot] = i;
+                    ++tail;
+                    ++to_submit;
+                    ++in_flight;
+                }
+                if (to_submit > 0) __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
+            } else {
+                while (next_i < i1) {
+                    const int i = next_i++;
+                    b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                }
+            }
+            if (in_flight == 0) break;
+            const uint32_t min_complete =
+                (uint32_t) std::min(in_flight, (next_i >= i1 || !ring_ok) ? in_flight : std::max(1, ring.qd / 4));
+            bool need_enter = (to_submit > 0 || min_complete > 0);
+            unsigned flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0u;
+            uint32_t enter_submit = to_submit;
+#if defined(IORING_SQ_NEED_WAKEUP) && defined(IORING_ENTER_SQ_WAKEUP)
+            if (ring.sqpoll) {
+                const bool wake = (__atomic_load_n(ring.sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) != 0;
+                if (wake) flags |= IORING_ENTER_SQ_WAKEUP;
+                enter_submit = 0;
+                need_enter = wake || (min_complete > 0 && (*ring.cq_head == __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE)));
+            }
+#endif
+            if (need_enter) {
+                for (;;) {
+                    const long rc = ::syscall(__NR_io_uring_enter, ring.ring_fd, enter_submit, min_complete, flags, nullptr, 0);
+                    if (rc < 0) {
+                        if (errno == EINTR) continue;
+                        ring_ok = false;
+                        break;
+                    }
+                    break;
+                }
+                if (!ring_ok && in_flight > 0) {
+                    // Drain any remaining uncompleted rows synchronously via read()
+                    for (int s = 0; s < ring.qd; ++s) {
+                        const int ri = ring.slot_idx[(size_t) s];
+                        if (ri >= 0) {
+                            ring.slot_idx[(size_t) s] = -1;
+                            b.ok[(size_t) ri] = read(fds, ufds, al, b.reads[(size_t) ri], buf) ? 1 : 0;
+                        }
+                    }
+                    in_flight = 0;
+                    continue;
+                }
+            }
+            uint32_t chead = *ring.cq_head;
+            const uint32_t ctail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
+            while (chead != ctail) {
+                const io_uring_cqe& cqe = ring.cqes[chead & ring.cq_mask];
+                const int slot = (int) (uint32_t) cqe.user_data;
+                const int32_t res = cqe.res;
+                ++chead;
+                if (slot >= 0 && slot < ring.qd) {
+                    const int i = ring.slot_idx[(size_t) slot];
+                    ring.slot_idx[(size_t) slot] = -1;
+                    --in_flight;
+                    if (i >= 0) {
+                        const EgRead& r = b.reads[(size_t) i];
+                        const uint8_t* ptr = ring.slot_ptr(slot);
+                        if (res == (int32_t) r.n) {
+                            if (r.mx8) {
+                                for (uint32_t k = 0; k < r.n / 33; ++k) {
+                                    r.scales[k] = ptr[(size_t) k * 33];
+                                    std::memcpy(r.dst + (size_t) k * 32, ptr + (size_t) k * 33 + 1, 32);
+                                }
+                                b.ok[(size_t) i] = 1;
+                            } else {
+                                std::memcpy(r.dst, ptr, r.n);
+                                if (r.n2 == 0 || copy_map(r.file2, r.off2, r.n2, r.scales)) {
+                                    b.ok[(size_t) i] = 1;
+                                } else {
+                                    const int f2 = get_fd(r.file2);
+                                    b.ok[(size_t) i] =
+                                        (f2 >= 0 && os::pread_full((os::fd_t) f2, r.scales, r.n2, r.off2)) ? 1 : 0;
+                                }
+                            }
+                        } else {
+                            b.ok[(size_t) i] = read(fds, ufds, al, r, buf) ? 1 : 0;
+                        }
+                    }
+                    ring.free_slots.push_back(slot);
+                }
+            }
+            __atomic_store_n(ring.cq_head, chead, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
         if (ram_only_) {
