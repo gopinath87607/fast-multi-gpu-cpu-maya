@@ -59,15 +59,29 @@ if ! pgrep -x pin_scales >/dev/null; then
     exit 1
   fi
 fi
+scale_locked_kb() {
+  local pid lck rss
+  pid=$(pgrep -x pin_scales | head -n 1 || true)
+  if [ -n "$pid" ] && [ -r "/proc/$pid/status" ]; then
+    lck=$(awk '/^VmLck:/ {print $2}' "/proc/$pid/status")
+    rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")
+    lck=${lck:-0}; rss=${rss:-0}
+    if [ "$lck" -lt "$rss" ]; then echo "$lck"; else echo "$rss"; fi
+  else
+    awk '/^Mlocked:/ {print $2}' /proc/meminfo
+  fi
+}
 for _ in $(seq 1 120); do
-  [ "$(awk '/^Mlocked:/ {print $2}' /proc/meminfo)" -ge "$MIN_SCALE_MLOCKED_KB" ] && break
+  [ "$(scale_locked_kb)" -ge "$MIN_SCALE_MLOCKED_KB" ] && break
   pgrep -x pin_scales >/dev/null || { echo "pin_scales exited before locking its pages" >&2; exit 1; }
   sleep 1
 done
-if [ "$(awk '/^Mlocked:/ {print $2}' /proc/meminfo)" -lt "$MIN_SCALE_MLOCKED_KB" ]; then
-  echo "Engram scale pages are not fully locked; see $SCALE_LOG" >&2
+LOCKED_KB=$(scale_locked_kb)
+if [ "$LOCKED_KB" -lt "$MIN_SCALE_MLOCKED_KB" ]; then
+  echo "Engram scale pages are not fully locked (${LOCKED_KB} kB < ${MIN_SCALE_MLOCKED_KB} kB); see $SCALE_LOG" >&2
   exit 1
 fi
+echo "Engram scales locked ($((LOCKED_KB / 1024)) MiB resident in RAM); preparing cache & launching server ..."
 
 # Drop clean page-cache copies of the expert and Engram files before the engine copies
 # 200 GB of experts into anonymous RAM.  This avoids the double-residency swap storm seen
