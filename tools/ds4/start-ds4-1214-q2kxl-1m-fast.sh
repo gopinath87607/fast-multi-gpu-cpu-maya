@@ -1,11 +1,13 @@
 #!/bin/bash
 # Fast 1M DS4 UD-Q2_K_XL GGUF launch (model-only shards 00001..00006 + reused native FP8+E8M0
 # Engram from 2.9bpw/1214 + lossless DSpark drafter + reused BF16 vision tower):
-# RAM-pinned experts (--mmap-experts off, dual-socket DS4_COPY_NUMA=2, DS4_MBIND_BIND=0),
-# 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped for direct reads,
-# multi-GPU Engram prefetch, DS4_DECODE_TRIM=15 (all 4 GGUF decode trim bits),
-# DS4_IQ2XXS_FAST=1 (branchless AVX2 IQ2_XXS fast kernel), DS4_HUSH=1, DS4_INDEX_TC=1,
-# and adaptive CPU+GPU prompt expert prefill.
+# Full lossless EXL3-parity optimization stack for RAM-pinned GGUF (--mmap-experts off,
+# dual-socket DS4_COPY_NUMA=2, DS4_MBIND_BIND=0): 4-GPU VRAM tail lending (DS4_EXL3_LEND=3 +
+# DS4_EXL3_LEND_AUTO=1), two-tier dynamic recent cache (DS4_RECENT=32 + DS4_RECENT_FIT=2,
+# 1,864 VRAM slots across 4 GPUs), NH=2 asynchronous next-layer Copy Engine prefetch
+# (DS4_EXL3_STREAM=1, DS4_EXL3_PREFETCH=2,1,1,2, READY_ONLY=1, T2=4, LAZY=1, SAIL=1),
+# 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped, DS4_DECODE_TRIM=15,
+# DS4_IQ2XXS_FAST=1, DS4_HUSH=1, DS4_INDEX_TC=1, and adaptive CPU+GPU prompt prefill.
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 # Usage: tools/ds4/start-ds4-1214-q2kxl-1m-fast.sh

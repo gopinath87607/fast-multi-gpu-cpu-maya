@@ -31,6 +31,7 @@ PRESETS = {
     ],
     "hy4": [f"{ROOT}/tools/hy4/restart-hy4-1m-ssd-engram.sh"],
     "ds4": [f"{ROOT}/tools/ds4/restart-ds4-1m-clean.sh"],
+    "ds4-q2kxl": [f"{ROOT}/tools/ds4/start-ds4-1214-q2kxl-1m-fast.sh"],
 }
 
 
@@ -115,7 +116,9 @@ def stop_all_servers(keep_pin_scales=False):
 def drop_model_caches():
     patterns = [
         "/mnt/nvme/DeepSeek-V4.1-Flash-*/*.safetensors",
+        "/mnt/nvme/DeepSeek-V4.1-Flash-*/*.gguf",
         "/mnt/nvme/DeepSeek-V4.1-Flash-*/*/*.bin",
+        "/mnt/nvme/DeepSeek-V4.1-Flash-*/*.bin",
         "/mnt/nvme/Hy4.1-flash-abliterated-GGUF/*.gguf",
         "/mnt/nvme/Hy4.1-flash-abliterated-GGUF/*/*.gguf",
         "/mnt/nvme/Hy4.1-flash-abliterated-GGUF/*/*.bin",
@@ -300,6 +303,8 @@ def main():
     ap.add_argument("--keep-pin-scales", action="store_true")
     ap.add_argument("--nano-kv-fp8", action="store_true", help="Override --kv-fp8 1 on nano preset for apples-to-apples KV A/B")
     ap.add_argument("--ds4-mbind0", action="store_true", help="Override DS4_MBIND_BIND=0 in DS4 RAM-pin config (MPOL_PREFERRED, 0 swap on dual-socket)")
+    ap.add_argument("--cpu-threads", type=int, default=0, help="Optional --cpu-threads override for ds4 / ds4-q2kxl presets")
+    ap.add_argument("--long", action="store_true", help="Also run 16K chunked prefill + post-prefill warm decode test")
     ap.add_argument("--min-avail-gib", type=float, default=10.0)
     ap.add_argument("--max-swap-delta-mib", type=float, default=384.0)
     args = ap.parse_args()
@@ -343,6 +348,12 @@ def main():
     if args.preset == "ds4" and args.ds4_mbind0:
         cfg = json.load(open(f"{ROOT}/configs/ds4/maya-ds4-1214-1m-rampin.json"))
         cfg.setdefault("env", {})["DS4_MBIND_BIND"] = "0"
+        if args.cpu_threads > 0:
+            cfg_args = list(cfg["args"])
+            for i, a in enumerate(cfg_args):
+                if a == "--cpu-threads" and i + 1 < len(cfg_args):
+                    cfg_args[i + 1] = str(args.cpu_threads)
+            cfg["args"] = cfg_args
         for kv in args.env:
             k, v = kv.split("=", 1)
             cfg["env"][k] = v
@@ -355,6 +366,49 @@ def main():
             f"{ROOT}/serve/server.py",
             "--engine", "maya",
             "--config", ds4_cfg,
+            "--port", str(args.port),
+            "--open",
+        ]
+    elif args.preset == "ds4-q2kxl":
+        # Ensure reused FP8 Engram scale tables are pinned once and stay pinned when --keep-pin-scales is passed.
+        pin_bin = f"{ROOT}/tools/ds4/pin_scales"
+        if not os.path.isfile(pin_bin):
+            subprocess.run(["gcc", "-O2", "-o", pin_bin, f"{ROOT}/tools/ds4/pin_scales.c"], check=True)
+        if subprocess.run(["pgrep", "-x", "pin_scales"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            pin_log = f"{ROOT}/logs/pin_scales_q2kxl.log"
+            with open(pin_log, "wb") as plf:
+                subprocess.Popen(
+                    ["/usr/bin/numactl", "--interleave=0,1", pin_bin, "/mnt/nvme/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL"],
+                    stdout=plf, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            for _ in range(180):
+                time.sleep(1.0)
+                if os.path.isfile(pin_log) and "pin_scales: done" in open(pin_log, errors="replace").read():
+                    break
+        cfg = json.load(open(f"{ROOT}/configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json"))
+        cfg.setdefault("env", {})
+        cfg["log"] = f"{out_dir}/{args.label}_engine.log"
+        if args.cpu_threads > 0:
+            cfg_args = list(cfg["args"])
+            for i, a in enumerate(cfg_args):
+                if a == "--cpu-threads" and i + 1 < len(cfg_args):
+                    cfg_args[i + 1] = str(args.cpu_threads)
+            cfg["args"] = cfg_args
+        for kv in args.env:
+            k, v = kv.split("=", 1)
+            if v == "__DEL__":
+                cfg["env"].pop(k, None)
+            else:
+                cfg["env"][k] = v
+        q2_cfg = f"{out_dir}/ds4_q2kxl_{args.label}.json"
+        with open(q2_cfg, "w") as cf:
+            json.dump(cfg, cf, indent=2)
+        cmd = [
+            "/usr/bin/numactl", "--interleave=0,1",
+            "/home/gopi/project-maya/.venv/bin/python",
+            f"{ROOT}/serve/server.py",
+            "--engine", "maya",
+            "--config", q2_cfg,
             "--port", str(args.port),
             "--open",
         ]
@@ -435,7 +489,24 @@ def main():
             f"Lck={pm_ready['lck_gib']:.1f}G VmSwap={pm_ready['swap_mib']:.0f}M",
             flush=True,
         )
-        for name, prompt, max_tok in PROMPTS:
+        run_prompts = list(PROMPTS)
+        run_prompts.append((
+            "warm_code_256",
+            "Implement a thread-safe Python 3.11 LRU cache with per-entry TTL expiration using collections.OrderedDict and threading.RLock, supporting get, put, invalidate, and hit/miss stats. Include a concise complexity summary.",
+            256,
+        ))
+        if args.long:
+            long_p = make_4k_prompt()
+            # Build a deterministic ~16K token prompt by repeating distinct numbered sections
+            blocks16 = []
+            for rep in range(4):
+                blocks16.append(f"// ===== SECTION {rep + 1} (bank offset {rep * 64}) =====\n" + long_p.rsplit("\nQuestion:", 1)[0])
+            blocks16.append(
+                "\nQuestion: In Section 1 (bank offset 0), what are the exact initial values of `queue_depth_0` "
+                "and `slab_pages_1`? Reply in 2 concise sentences."
+            )
+            run_prompts.append(("prefill16k_64", "\n".join(blocks16), 64))
+        for name, prompt, max_tok in run_prompts:
             if wd_abort.is_set():
                 raise RuntimeError("Watchdog aborted mid-benchmark")
             res = query_stream(args.port, model_id, prompt, max_tok)

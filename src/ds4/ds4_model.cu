@@ -3192,10 +3192,16 @@ struct Model::Impl {
     // page-cache mapping of the model files (--mmap-experts on); not on one GPU: lent there, the answers came out
     // wrong (not found yet).  Opt-in until a DeepSeek EXL3 pack has run it on our machines (a layer split that lends
     // refuses to load where its layers keep too few recent slots for the chunk)
+    // RAM-pinned GGUF (--mmap-experts off) holds every CPU-lane expert in anonymous pinned RAM (copy_mode), so it can
+    // use the same two-tier recent cache (DS4_RECENT) and RAM-backed tail lending (DS4_EXL3_LEND=1..3 / DS4_GGUF_LEND)
+    // as EXL3 without touching disk.
+    bool gguf_ram_cache() const { return pk.gguf && o.mmap_experts == 0; }
+    bool recent_allowed() const { return !file_experts || !pk.gguf || ln_land || gguf_ram_cache(); }
     int exl3_lend_level() const {
         const char* v = ds4_env("DS4_EXL3_LEND");
+        if (v == nullptr || v[0] == '\0') v = ds4_env("DS4_GGUF_LEND");
         const int lv = v != nullptr ? std::atoi(v) : 0;
-        return (lv > 0 && devs.size() > 1 && !pk.gguf && o.expert_cache && recent_n > 0) ? lv : 0;
+        return (lv > 0 && devs.size() > 1 && (!pk.gguf || o.mmap_experts == 0) && o.expert_cache && recent_n > 0) ? lv : 0;
     }
     bool exl3_lend_on() const { return exl3_lend_level() > 0; }
     static bool tp_borrow_on() {
@@ -5180,7 +5186,7 @@ struct Model::Impl {
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
         // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM; an EXL3 pack
         // in place in the model files: CPU-lane experts are cached in VRAM as well, filled from the page-cache mapping)
-        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || !pk.gguf || ln_land) ? 32.0f : 0.0f));
+        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && recent_allowed() ? 32.0f : 0.0f));
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -7130,13 +7136,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
                         stride = std::max(stride, align256(unit(member(l, m))));
-                        lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : x3l && l.n_cls == 1);
+                        lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? (borrow_on || (x3l && gguf_ram_cache())) : x3l && l.n_cls == 1);
                         x3 = x3 || l.lay.fmt != gg::kFmtMXFP4;
                     }
             c.has_eg = has_eg, c.has_first = has_first;
             c.tp_lend = tp_ok[di] && stride > 0;   // (DS4_TP_BORROW: lend is false here - its layers are a group's)
             c.borrow = (lend || c.tp_lend) && stride > 0;
-            c.x3_lend = c.borrow && x3;
+            c.x3_lend = c.borrow && (x3 || (x3l && gguf_ram_cache()));
             const int x3_lv = (c.x3_lend && !c.tp_lend) ? exl3_lend_level() : 0;
             c.ring_lend = x3_lv >= 2;
             c.own_lend = x3_lv >= 3;
@@ -7503,6 +7509,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (l.nm == 1) {
                 if (src != nullptr)
                     ok = cudaMemcpyAsync(dst, src, l.blob, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                else if (copied && NH == 1 && cp_dma && cp_lay[(size_t) l.il][3] == l.blob &&
+                         cp_lay[(size_t) l.il][0] == l.lay.trellis[0] &&
+                         cp_lay[(size_t) l.il][1] == l.lay.trellis[1] &&
+                         cp_lay[(size_t) l.il][2] == l.lay.trellis[2])
+                    ok = cudaMemcpyAsync(dst, ram_part[(size_t) l.ram[(size_t) e]][0], l.blob,
+                                         cudaMemcpyHostToDevice, cs) == cudaSuccess;
                 else
                     for (int r = 0; r < 3; ++r)
                         ok = ok && copy_rows(r, dst + l.lay.trellis[r], mx_row_b(l, r), 0, mx_n(r), 0, mx_row_b(l, r));
@@ -10291,7 +10303,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             const size_t need = borrow_need(c, chunk);
             const size_t need_p2 = lay_chunk(c, chunk, nullptr, 2);
-            if (!mixed && room_e >= (double) (need + need_p2)) continue;   // (keeps at least need_p2 non-lent static expert room)
+            const bool lend_auto_pre = ds4_env("DS4_EXL3_LEND_AUTO") != nullptr && std::atoi(ds4_env("DS4_EXL3_LEND_AUTO")) != 0;
+            const double min_room = (c.x3_lend && lend_auto_pre) ? (double) need * 1.20 : (double) (need + need_p2);
+            if (!mixed && room_e >= min_room) continue;   // (keeps non-lent static expert room beside the lent tail)
             c.borrow = false;
             c.x3_lend = false;
             const int part = c.own_lend ? 3 : 2;
@@ -10523,10 +10537,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
             // then the queue below with each slot priced at the static it adds (the split keeps recent_n + 1 of a
             // layer's slots for the cache); the floor over the budget, or no recent slots here: as at 1
+            static const bool lend_auto_fit = [] {
+                const char* v = ds4_env("DS4_EXL3_LEND_AUTO");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             bool fitted = false;
             if (recent_fit >= 2 && seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr && recent_n > 0 &&
-                o.expert_cache && (!file_experts || !pk.gguf || ln_land) &&
-                std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends)) {
+                o.expert_cache && recent_allowed() &&
+                (std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends) || lend_auto_fit)) {
                 std::vector<place::QLayer> q;
                 for (const Layer& l : L)
                     if (l.grp == (int) gi && !l.mtp && l.n_cls == 1)
@@ -10854,11 +10872,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }();
                 const int nt = n_tail[(size_t) (&l - &L[0])];
                 int r = 0;
-                if (is_x3l && lend_auto && nt > 0 && (!file_experts || !pk.gguf || ln_land)) {
+                if (is_x3l && lend_auto && nt > 0 && recent_allowed()) {
                     const int want_r = std::max(recent_n, nt);
                     r = l.n_slots - 2 >= nt ? std::min(want_r, l.n_slots - 2) : 0;
                 } else {
-                    r = recent_n > 0 && !l.mtp && (!file_experts || !pk.gguf || ln_land) &&
+                    r = recent_n > 0 && !l.mtp && recent_allowed() &&
                         l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
                 }
                 // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
@@ -10866,7 +10884,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 bool x3l = false;
                 for (int m = 0; m < l.nm && recent_fit > 0; ++m) x3l = x3l || x3_lends(member(l, m).dev);
                 if (recent_fit > 0 && r == 0 && !x3l)
-                    r = place::recent_slots(l.n_slots, recent_n, !l.mtp && (!file_experts || !pk.gguf || ln_land),
+                    r = place::recent_slots(l.n_slots, recent_n, !l.mtp && recent_allowed(),
                                             recent_fit);
                 l.n_vram = l.n_slots - 1 - r;   // (the recent slots: [n_vram, n_vram + r), from the profile's coldest)
                 l.spare_vram = l.n_slots - 1;
@@ -10887,7 +10905,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 const size_t li = (size_t) (&l - &L[0]);
                 const int s0 = li < fit0.size() && fit0[li] >= 0 ? fit0[li] : l.n_slots;
                 const place::Split d = place::split(s0, l.n_exp, o.expert_cache, recent_n,
-                                                    !l.mtp && (!file_experts || (pk.gguf && ln_land)), 0);
+                                                    !l.mtp && recent_allowed(), 0);
                 if (d.recent == 0 && l.rc_n > 0) {
                     ++fit_note.layers;
                     fit_note.rmin = std::min(fit_note.rmin, l.rc_n);
@@ -11739,8 +11757,34 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
                      arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
         // each layer's slots: one block per node of (copies + spare) parts
+        // With NH=1 and DS4_PACKED_INTERLEAVE=2/3, bind whole GGUF layers to NUMA nodes (3 = GPU-NUMA-local,
+        // eliminating cross-QPI PCIe hops on prefill DMA, recent fills, static swaps, tail restores, and x3s streaming).
+        const int cp_inter = [] {
+            const char* v = std::getenv("DS4_PACKED_INTERLEAVE");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        size_t cp_bal_bytes[8] = {};
+        size_t cp_node_cap[8] = {};
+        if (NH == 1 && cp_inter >= 2) {
+            for (int k = 0; k < 8; ++k) {
+                size_t tot_kb = 0;
+#if defined(__linux__)
+                std::ifstream f("/sys/devices/system/node/node" + std::to_string(k) + "/meminfo");
+                std::string tok;
+                while (f >> tok) {
+                    if (tok == "MemTotal:") { f >> tot_kb; break; }
+                }
+#endif
+                const size_t tot_b = tot_kb * 1024ull;
+                const char* g_env = ds4_env("DS4_NUMA_GUARD_GB");
+                const size_t guard_gb = g_env != nullptr && g_env[0] != '\0' ? (size_t) std::max(4, std::atoi(g_env)) : 24ull;
+                const size_t guard_b = guard_gb << 30;   // leave >=24 GiB/node for Engram cache, scales, staging & OS (0 swap)
+                cp_node_cap[k] = tot_b > guard_b ? (tot_b - guard_b) : (tot_b > 0 ? (tot_b * 80) / 100 : (size_t) -1);
+            }
+        }
         bool huge_short = false;   // (the pool ran out: said once)
         double huge_got = 0;       // (the bytes on huge pages)
+        int cp_loc = 0, cp_tot_l = 0;
         std::vector<int> first(L.size(), -1);
         copy_spare.assign(L.size(), -1);
         cs_free.assign(L.size(), -1);
@@ -11752,14 +11796,38 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::array<uint8_t*, kMaxNH> base{};
             bool ok = true;
             for (int X = 0; X < NH && ok; ++X) {
+                int target = X;
+                int n_nodes = NH;
+                if (NH == 1 && cp_inter >= 2 && core_threads.size() > 1) {
+                    const int nn = std::max(1, std::min(8, (int) core_threads.size()));
+                    int best = 0;
+                    if (cp_inter >= 3) {
+                        const int gn = (l.dev >= 0 && (size_t) l.dev < devs.size()) ? gpu_numa_node(devs[(size_t) l.dev].id) : -1;
+                        if (gn >= 0 && gn < nn && cp_bal_bytes[gn] + bytes <= cp_node_cap[gn]) {
+                            best = gn;
+                        } else {
+                            for (int k = 1; k < nn; ++k)
+                                if (cp_bal_bytes[k] < cp_bal_bytes[best]) best = k;
+                        }
+                        if (gn >= 0 && best == gn) ++cp_loc;
+                    } else {
+                        for (int k = 1; k < nn; ++k)
+                            if (cp_bal_bytes[k] < cp_bal_bytes[best]) best = k;
+                    }
+                    target = best;
+                    n_nodes = nn;
+                    cp_bal_bytes[best] += bytes;
+                    l.host_numa = best;
+                    ++cp_tot_l;
+                }
                 size_t got = bytes;   // (on huge pages: rounded up to whole ones, what anon_free takes back)
-                base[(size_t) X] = huge ? (uint8_t*) os::huge_alloc(bytes, X, NH, &got) : nullptr;
+                base[(size_t) X] = huge ? (uint8_t*) os::huge_alloc(bytes, target, n_nodes, &got) : nullptr;
                 if (huge && base[(size_t) X] == nullptr && !huge_short) {
                     std::fprintf(stderr, "ds4: the 2 MB huge-page pool cannot hold more of the copies (reserve more: sysctl "
                                          "vm.nr_hugepages=N) - the rest in the ordinary arena\n");
                     huge_short = true;
                 }
-                if (base[(size_t) X] == nullptr) base[(size_t) X] = (uint8_t*) node_map(bytes, X, NH, arena_thp);
+                if (base[(size_t) X] == nullptr) base[(size_t) X] = (uint8_t*) node_map(bytes, target, n_nodes, arena_thp);
                 else huge_got += (double) got;
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
@@ -11876,6 +11944,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::fprintf(stderr, "ds4: %zu of the CPU lane's %zu experts copied into RAM (%.1f GB, %d NUMA part%s%s) in %.1f s%s\n",
                      jobs.size(), hot.size(), cb / 1e9, NH, NH > 1 ? "s" : "", hp, (now_ms() - t0) / 1000.0,
                      jobs.size() < hot.size() ? "; the others read in place" : "");
+        if (NH == 1 && cp_inter >= 2 && cp_tot_l > 0)
+            std::fprintf(stderr, "ds4: GGUF host experts NUMA bind (DS4_PACKED_INTERLEAVE=%d): %d/%d layers GPU-local (node0: %.1f GB, node1: %.1f GB)\n",
+                         cp_inter, cp_loc, cp_tot_l, cp_bal_bytes[0] / 1e9, cp_bal_bytes[1] / 1e9);
         return true;
     }
 
@@ -16627,34 +16698,79 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     bool swap_in_mx(Layer& l, Swap& sw, SwapBufs& B) {
         uint8_t *sw_a = B.a, *sw_b = B.b, *sw_h = B.h;   // (this thread's)
         const std::vector<cudaStream_t>& copy_st = B.st;
-        // (a copy holds its slot till this swap's switch; an in-place one the RAM store holds: from its slot)
-        const bool prepared = prepare_cache_swap(l.nm, [&] {
-            return copy_mode && !l.ram.empty() && l.ram[(size_t) sw.in] >= 0
-                       ? read_mx(l, sw.in, sw_a)
-                       : store_blob(l, sw.in, sw_a) || read_mx_file(l, sw.in, sw_a);
-        }, [&](int m) {
-            const Layer& x = member(l, m);
-            if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
-            cudaStream_t cs = copy_st[(size_t) x.dev];
-            if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
-            return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
-                                   cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                   cudaStreamSynchronize(cs) == cudaSuccess;
-        });
-        bool ok = prepared;
-        if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
-            bool got = ok;
-            for (int m = 0; m < l.nm && got; ++m) {
-                const Layer& x = member(l, m);
-                got = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
-                cudaStream_t cs = copy_st[(size_t) x.dev];
-                got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)),
-                                      unit(x), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
-                      cudaStreamSynchronize(cs) == cudaSuccess;
-                if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
+        static const bool direct_mx = [] {
+            return env_f("DS4_EXL3_DIRECT_SWAPS", 0) != 0 || env_f("DS4_EXL3_DIRECT_SWAPS_PP", 0) != 0 ||
+                   env_f("DS4_GGUF_DIRECT_SWAPS", 0) != 0;
+        }();
+        const bool direct_ok = direct_mx && copy_mode && NH == 1 && cp_dma && l.nm == 1 &&
+                               !l.ram.empty() && l.ram[(size_t) sw.in] >= 0 &&
+                               cp_lay[(size_t) l.il][3] == l.blob &&
+                               cp_lay[(size_t) l.il][0] == l.lay.trellis[0] &&
+                               cp_lay[(size_t) l.il][1] == l.lay.trellis[1] &&
+                               cp_lay[(size_t) l.il][2] == l.lay.trellis[2];
+        bool ok = false;
+        if (direct_ok) {
+            const int di = l.dev;
+            cudaStream_t cs = copy_st[(size_t) di];
+            while (!copy_open(di, sw.win)) {
+                if (quit.load()) return false;
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
-            if (got) blob_to_ram(l, sw_b, sw.ram);
-            else sw.ram = -1;   // (back to the file's pages then)
+            ok = cudaSetDevice(devs[(size_t) di].id) == cudaSuccess;
+            if (ok) {
+                copy_after_idle(di, cs);
+                const uint8_t* src = ram_part[(size_t) l.ram[(size_t) sw.in]][0];
+                ok = cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), src, l.blob,
+                                     cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            }
+            if (ok && sw.ram >= 0) {
+                const bool ro_pin = tri_of(ds4_env("DS4_COPY_PIN_RO")) == 1;
+                if (!ro_pin) {
+                    uint8_t* dst = ram_part[(size_t) sw.ram][0];
+                    const bool got = cudaMemcpyAsync(dst, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
+                                                     cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                                     cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (!got) sw.ram = -1;
+                } else {
+                    const bool got = cudaMemcpyAsync(sw_b, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
+                                                     cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                                     cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (got) blob_to_ram(l, sw_b, sw.ram);
+                    else sw.ram = -1;
+                }
+            } else if (ok) {
+                ok = cudaStreamSynchronize(cs) == cudaSuccess;
+            }
+        } else {
+            // (a copy holds its slot till this swap's switch; an in-place one the RAM store holds: from its slot)
+            const bool prepared = prepare_cache_swap(l.nm, [&] {
+                return copy_mode && !l.ram.empty() && l.ram[(size_t) sw.in] >= 0
+                           ? read_mx(l, sw.in, sw_a)
+                           : store_blob(l, sw.in, sw_a) || read_mx_file(l, sw.in, sw_a);
+            }, [&](int m) {
+                const Layer& x = member(l, m);
+                if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
+                cudaStream_t cs = copy_st[(size_t) x.dev];
+                if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+                return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
+                                       cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+                       cudaStreamSynchronize(cs) == cudaSuccess;
+            });
+            ok = prepared;
+            if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
+                bool got = ok;
+                for (int m = 0; m < l.nm && got; ++m) {
+                    const Layer& x = member(l, m);
+                    got = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
+                    cudaStream_t cs = copy_st[(size_t) x.dev];
+                    got = got && cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(x)),
+                                          unit(x), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                          cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
+                }
+                if (got) blob_to_ram(l, sw_b, sw.ram);
+                else sw.ram = -1;   // (back to the file's pages then)
+            }
         }
         if (ok && sw.ram < 0 && store_put && store && store->covers(l.il) && !store->has(l.il, sw.out)) {
             // (the RAM store, DS4_STORE_PUT) `out` goes back to the CPU lane, which would read it from the SSD: its blob
@@ -17067,7 +17183,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (n.dev != l0.dev || n.mtp != l0.mtp || n.gate_w == nullptr || n.n_exp > 1024 ||
             (int) n.slot.size() < n.n_exp)
             return nullptr;
-        if (a == 1 && (x3s_ahead_probe || x3s_pf_on) && !l0.mtp && !file_experts && n.lay.fmt == 0 &&
+        if (a == 1 && (x3s_ahead_probe || x3s_pf_on) && !l0.mtp &&
+            ((!file_experts && n.lay.fmt == 0) || (copy_mode && cp_dma && n.lay.fmt == gg::kFmtMXFP4)) &&
             n.n_vram < n.n_exp && (size_t) j < x3s_layer.size() && x3s_layer[(size_t) j] != 0)
             return &n;
         if (!ahead_fmt(n)) return nullptr;
@@ -17084,7 +17201,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             const int m = std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks), j = li + a;
             if (m <= 0 || j >= (int) L.size()) continue;
             const Layer& n = L[(size_t) j];
-            if (n.lay.fmt == 0 && !file_experts) continue;   // RAM-pinned EXL3 uses x3s prefetch, never file_part()
+            if ((n.lay.fmt == 0 && !file_experts) ||
+                (n.lay.fmt == gg::kFmtMXFP4 && copy_mode && cp_dma && x3s_pf_on))
+                continue;   // RAM-pinned EXL3/GGUF uses x3s CE prefetch, never file_part()/page-cache prefetch
             uint8_t* fl = ahead_fl.data() + (size_t) j * 1024;
             uint8_t* rk = ahead_rank.data() + (size_t) j * 1024;
             if (ahead_for[(size_t) j] != seq + (unsigned) a) {
@@ -20795,17 +20914,59 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         double pf_units_saved = 0.0, pf_units_tot = 0.0;
     } x3s_st, x3s_rep;
 
+    bool x3s_has_host(const Layer& l, int e) const {
+        if (l.lay.fmt == gg::kFmtMXFP4)
+            return copy_mode && cp_dma && !l.ram.empty() && l.ram[(size_t) e] >= 0;
+        return l.hh[(size_t) e][0] != nullptr;
+    }
+    const uint8_t* x3s_host_ptr(const Layer& l, int e) const {
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            if (!copy_mode || !cp_dma || NH != 1 || l.ram.empty() || l.ram[(size_t) e] < 0) return nullptr;
+            return ram_part[(size_t) l.ram[(size_t) e]][0];
+        }
+        return l.hh[(size_t) e][0];
+    }
+    // Enqueue async H2D copy of expert e into contiguous VRAM dst on Copy Engine stream st.
+    // Supports NH=1 (EXL3/GGUF single contiguous blob) AND NH>1 GGUF (3 matrices x NH pinned NUMA row halves),
+    // preserving full dual-socket local DDR4 CPU bandwidth alongside asynchronous GPU CE prefetch/streaming!
+    bool x3s_enqueue_h2d(const Layer& l, int e, uint8_t* dst, cudaStream_t st) const {
+        if (l.lay.fmt != gg::kFmtMXFP4) {
+            const uint8_t* src = l.hh[(size_t) e][0];
+            return src != nullptr && cudaMemcpyAsync(dst, src, l.hl.bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
+        }
+        if (!copy_mode || !cp_dma || l.ram.empty() || l.ram[(size_t) e] < 0) return false;
+        const int s = l.ram[(size_t) e];
+        if (NH == 1)
+            return cudaMemcpyAsync(dst, ram_part[(size_t) s][0], l.blob, cudaMemcpyHostToDevice, st) == cudaSuccess;
+        for (int r = 0; r < 3; ++r) {
+            const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+            for (int X = 0; X < NH; ++X) {
+                if (cudaMemcpyAsync(dst + l.lay.trellis[r] + (size_t) X * nb,
+                                    ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r],
+                                    nb, cudaMemcpyHostToDevice, st) != cudaSuccess)
+                    return false;
+            }
+        }
+        return true;
+    }
+    static size_t x3s_blob_bytes(const Layer& l) {
+        return l.lay.fmt == gg::kFmtMXFP4 ? l.blob : l.hl.bytes;
+    }
+
     bool x3s_init(std::string& err) {
         const char* v = ds4_env("DS4_EXL3_STREAM");
+        if (v == nullptr || v[0] == '\0') v = ds4_env("DS4_GGUF_STREAM");
         x3s_mode = v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
         if (x3s_mode == 0) return true;
         if (x3s_mode < 0 || x3s_mode > 2) {
             err = "DS4_EXL3_STREAM: 0 (off), 1 (owning-GPU SM-pull), or 2 (all-GPU cooperative)";
             return false;
         }
-        if (pk.gguf || !host_pinned || !zc_host_ptr() || file_experts || NH != 1 || helper_id >= 0 || rh_lead ||
+        const bool exl3_ok = !pk.gguf && host_pinned && !file_experts && NH == 1;
+        const bool gguf_ok = pk.gguf && copy_mode && cp_dma;
+        if ((!exl3_ok && !gguf_ok) || !zc_host_ptr() || helper_id >= 0 || rh_lead ||
             lane_par || store) {
-            err = "DS4_EXL3_STREAM requires EXL3, NH=1 (DS4_COPY_NUMA=1), pinned host RAM, no helper/store/file_experts";
+            err = "DS4_EXL3_STREAM requires RAM-pinned EXL3 (NH=1) or RAM-pinned GGUF (--mmap-experts off), pinned host RAM, no helper/store";
             return false;
         }
         x3s_layer.assign(L.size(), 0);
@@ -20815,16 +20976,30 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int n_on = 0;
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
-            if ((size_t) l.il != i || l.mtp || l.nm != 1 || l.n_cls != 1 || l.lay.fmt != 0 || l.n_exp <= l.n_vram)
+            if ((size_t) l.il != i || l.mtp || l.nm != 1 || l.n_cls != 1 || l.n_exp <= l.n_vram)
                 continue;
-            // Verify l.hl layout matches l.lay byte-for-byte
-            bool match = l.hl.bytes == l.blob && l.blob > 0 && (l.blob & 15u) == 0u;
-            for (int r = 0; r < 3 && match; ++r)
-                match = l.hl.trellis[r] == l.lay.trellis[r] && l.hl.suh[r] == l.lay.suh[r] &&
-                        l.hl.svh[r] == l.lay.svh[r];
-            if (!match) {
-                err = "DS4_EXL3_STREAM: layer " + std::to_string(l.il) + " host/device blob layout mismatch";
-                return false;
+            if (l.lay.fmt == gg::kFmtMXFP4) {
+                bool match = l.blob > 0 && (l.blob & 15u) == 0u && i < cp_lay.size() && cp_lay[i][3] > 0;
+                if (NH == 1) {
+                    match = match && cp_lay[i][3] == l.blob;
+                    for (int r = 0; r < 3 && match; ++r) match = cp_lay[i][(size_t) r] == l.lay.trellis[r];
+                }
+                if (!match) {
+                    err = "DS4_EXL3_STREAM: GGUF layer " + std::to_string(l.il) + " host/device blob layout mismatch";
+                    return false;
+                }
+            } else if (l.lay.fmt == 0) {
+                // Verify l.hl layout matches l.lay byte-for-byte
+                bool match = l.hl.bytes == l.blob && l.blob > 0 && (l.blob & 15u) == 0u;
+                for (int r = 0; r < 3 && match; ++r)
+                    match = l.hl.trellis[r] == l.lay.trellis[r] && l.hl.suh[r] == l.lay.suh[r] &&
+                            l.hl.svh[r] == l.lay.svh[r];
+                if (!match) {
+                    err = "DS4_EXL3_STREAM: layer " + std::to_string(l.il) + " host/device blob layout mismatch";
+                    return false;
+                }
+            } else {
+                continue;
             }
             x3s_layer[i] = 1;
             x3s_dev[(size_t) l.dev]->on = true;
@@ -20832,7 +21007,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             ++n_on;
         }
         if (n_on == 0) {
-            err = "DS4_EXL3_STREAM: no eligible PP trunk EXL3 layers found";
+            err = "DS4_EXL3_STREAM: no eligible PP trunk layers found";
             return false;
         }
         int slots = x3s_mode == 2 ? 2 : 4;
@@ -20887,6 +21062,17 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             x3s_lazy_warm = (unsigned) std::max(0, lw_ != nullptr ? std::atoi(lw_) : 80);
         }
         if (x3s_zero) x3s_ce = 0;
+        if (pk.gguf && NH > 1) {
+            // With NH>1 (e.g. DS4_COPY_NUMA=2), GGUF host experts are split by row halves across NUMA nodes:
+            // Copy Engine transfers (CE prefetch and CE on-demand/peer DMA) assemble them straight into VRAM via
+            // x3s_enqueue_h2d(), while SM-pull requires contiguous NH=1 blobs.
+            const bool sm_owner = x3s_owner_max > 0 && !(x3s_ce == 1 || x3s_ce == 3);
+            const bool sm_peer = x3s_mode == 2 && x3s_peer_max > 0 && !(x3s_ce == 1 || x3s_ce == 2);
+            if (x3s_zero || sm_owner || sm_peer) {
+                err = "DS4_EXL3_STREAM with GGUF NH>1 requires Copy Engine mode (e.g. DS4_EXL3_STREAM=1 DS4_EXL3_STREAM_MAX=0 DS4_EXL3_PREFETCH=2,1,1,2, or DS4_EXL3_STREAM_CE=1/2)";
+                return false;
+            }
+        }
         if (const char* c_ = ds4_env("DS4_EXL3_STREAM_CPU_MS")) x3s_cpu_ms = std::max(0.02, std::atof(c_));
         if (const char* ov_ = ds4_env("DS4_EXL3_STREAM_PEER_OVH_MS")) x3s_peer_ovh_ms = std::max(0.0, std::atof(ov_));
         if (const char* oov_ = ds4_env("DS4_EXL3_STREAM_OWNER_OVH_MS")) x3s_owner_ovh_ms = std::max(0.0, std::atof(oov_));
@@ -20982,7 +21168,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 bool ok = cudaStreamCreateWithPriority(&XD.pst, cudaStreamNonBlocking, phi) == cudaSuccess &&
                           cudaEventCreateWithFlags(&XD.pev, cudaEventDisableTiming) == cudaSuccess &&
                           cudaEventCreateWithFlags(&XD.oev, cudaEventDisableTiming) == cudaSuccess &&
-                          x3::prepare(XD.pst);
+                          (pk.gguf ? gg::prepare(XD.pst) : x3::prepare(XD.pst));
                 auto da = [&](auto*& ptr, size_t n) {
                     void* p = nullptr;
                     if (!ok || cudaMalloc(&p, align256(n * sizeof(*ptr))) != cudaSuccess) { ok = false; return; }
@@ -21088,10 +21274,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             pf_str += std::to_string(x3s_dev[di]->pf_max);
         }
         std::fprintf(stderr,
-                     "ds4: exl3 stream mode=%d: %d trunk layers, owner_max=%d (slots=%d, zero=%d), peer_max=[%s], "
+                     "ds4: %s stream mode=%d: %d trunk layers, owner_max=%d (slots=%d, zero=%d), peer_max=[%s], "
                      "ce=%d(sync=%d), overlap=%d, numa_peer=%d, fp16=%d, sail=%d, prefetch=[%s](min_tok=%d, probe=%d), "
                      "max_blob=%.2f MB, cpu_ms=%.3f, peer_ovh=%.3f, owner_ovh=%.3f\n",
-                     x3s_mode, n_on, x3s_owner_max, slots, x3s_zero, pm_str.c_str(), x3s_ce, x3s_ce_sync,
+                     pk.gguf ? "gguf" : "exl3", x3s_mode, n_on, x3s_owner_max, slots, x3s_zero, pm_str.c_str(), x3s_ce, x3s_ce_sync,
                      x3s_overlap ? 1 : 0, x3s_numa_peer ? 1 : 0, x3s_fp16 ? 1 : 0, x3s_sail ? 1 : 0,
                      pf_str.c_str(), x3s_pf_min_tok, x3s_ahead_probe ? 1 : 0, max_blob / 1e6, x3s_cpu_ms,
                      x3s_peer_ovh_ms, x3s_owner_ovh_ms);
@@ -21151,7 +21337,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         for (int j = 0; j < n; ++j) ord[j] = j;
         std::sort(ord, ord + n, [&](int a, int b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : ex[a] < ex[b]; });
 
-        const double mb = (double) l.hl.bytes / 1e6;
+        const size_t l_bytes = x3s_blob_bytes(l);
+        const double mb = (double) l_bytes / 1e6;
         double C_units = 0.0;
         for (int j = 0; j < n; ++j) C_units += tps_rows_cost(cnt[j]);
         double C = C_units * x3s_cpu_ms;
@@ -21216,9 +21403,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     x3s_st.pf_units_saved += u_sv;
                     assign[j] = owner;
                     slot_of[j] = pf_hit_n;
-                    P.src[pf_hit_n] = (unsigned long long) l.hh[(size_t) pe][0];
+                    P.src[pf_hit_n] = (unsigned long long) x3s_host_ptr(l, pe);
                     P.dst[pf_hit_n] = (unsigned long long) (OD.pf_vram + (size_t) ev_idx * OD.stride);
-                    P.bytes[pf_hit_n] = (unsigned) l.hl.bytes;
+                    P.bytes[pf_hit_n] = (unsigned) l_bytes;
                     C = std::max(0.0, C - x3s_cpu_ms * u_sv);
                     ++pf_hit_n;
                 } else {
@@ -21240,7 +21427,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const int owner_cap = std::min(x3s_owner_max, x3s::kSlots - pf_hit_n);
         for (int q = 0; q < n && !x3s_off_now; ++q) {
             const int j = ord[q];
-            if (assign[j] >= 0 || l.hh[(size_t) ex[j]][0] == nullptr) continue;
+            if (assign[j] >= 0 || !x3s_has_host(l, ex[j])) continue;
             const double c = x3s_cpu_ms * tps_rows_cost(cnt[j]);
             double best_m = C;
             for (int di = 0; di < nd; ++di) best_m = std::max(best_m, t_lane[di]);
@@ -21289,13 +21476,16 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
 
         // Fill on-demand owner pull slots [pf_hit_n .. pf_hit_n + n_od_owner)
+        int od_exp[x3s::kSlots];
+        for (int sl = 0; sl < x3s::kSlots; ++sl) od_exp[sl] = -1;
         for (int j = 0; j < n; ++j) {
             if (assign[j] == owner && slot_of[j] >= pf_hit_n) {
                 const int sl = slot_of[j];
                 const int od_sl = sl - pf_hit_n;
-                P.src[sl] = (unsigned long long) l.hh[(size_t) ex[j]][0];
+                od_exp[sl] = ex[j];
+                P.src[sl] = (unsigned long long) x3s_host_ptr(l, ex[j]);
                 P.dst[sl] = x3s_zero ? 0ull : (unsigned long long) (OD.vram + (size_t) od_sl * OD.stride);
-                P.bytes[sl] = (unsigned) l.hl.bytes;
+                P.bytes[sl] = (unsigned) l_bytes;
             }
         }
         const int n_owner_tot = pf_hit_n + n_od_owner;
@@ -21311,12 +21501,15 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
 
         // Prepare peer ring slots (publish ALL peer_on GPUs, with n_ex=0 for unused ones!)
         int pex_total = 0;
+        int peer_exp[8][x3s::kPeerSlots];
+        for (int di = 0; di < 8; ++di)
+            for (int ks = 0; ks < x3s::kPeerSlots; ++ks) peer_exp[di][ks] = -1;
         for (int di = 0; di < nd; ++di) {
             if (di == owner || !x3s_dev[(size_t) di]->peer_on) continue;
             X3sDev& PD = *x3s_dev[(size_t) di];
             x3s::PeerPull& J = PD.pring[rslot];
             J.n_ex = (unsigned) n_peer[di];
-            J.bytes = (unsigned) l.hl.bytes;
+            J.bytes = (unsigned) l_bytes;
             J.T = (unsigned) T;
             for (int ks = 0; ks < x3s::kPeerSlots; ++ks) J.src[ks] = 0ull;
             J.x_host = &r.x[0][0];
@@ -21325,7 +21518,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (n_peer[di] > 0) {
                 for (int e = 0; e < ne; ++e) { J.plan_h[e] = 0ull; J.rw_h[e] = 0.0f; }
                 for (int j = 0; j < n; ++j) {
-                    if (assign[j] == di) J.src[slot_of[j]] = (unsigned long long) l.hh[(size_t) ex[j]][0];
+                    if (assign[j] == di) {
+                        peer_exp[di][slot_of[j]] = ex[j];
+                        J.src[slot_of[j]] = (unsigned long long) x3s_host_ptr(l, ex[j]);
+                    }
                 }
                 pex_total += n_peer[di];
             }
@@ -21393,9 +21589,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             OD.o_ce_t0 = now_ms();
             bool ok = true;
             for (int sl = pf_hit_n; sl < n_owner_tot; ++sl) {
-                if (P.src[sl] == 0ull || P.dst[sl] == 0ull || P.bytes[sl] == 0u) continue;
-                if (cudaMemcpyAsync((void*) P.dst[sl], (const void*) P.src[sl],
-                                    (size_t) P.bytes[sl], cudaMemcpyHostToDevice, OD.cst) != cudaSuccess) {
+                if (od_exp[sl] < 0 || P.dst[sl] == 0ull || P.bytes[sl] == 0u) continue;
+                if (!x3s_enqueue_h2d(l, od_exp[sl], (uint8_t*) P.dst[sl], OD.cst)) {
                     ok = false;
                     break;
                 }
@@ -21428,10 +21623,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 bool ok = true;
                 cudaError_t crc = cudaSuccess;
                 for (int sl = 0; sl < n_peer[di]; ++sl) {
-                    if (J.src[sl] == 0ull || J.bytes == 0u) continue;
-                    crc = cudaMemcpyAsync(PD.pvram + (size_t) sl * PD.stride, (const void*) J.src[sl],
-                                          (size_t) J.bytes, cudaMemcpyHostToDevice, PD.cst);
-                    if (crc != cudaSuccess) {
+                    if (peer_exp[di][sl] < 0 || J.bytes == 0u) continue;
+                    if (!x3s_enqueue_h2d(l, peer_exp[di][sl], PD.pvram + (size_t) sl * PD.stride, PD.cst)) {
+                        crc = cudaGetLastError();
                         ok = false;
                         break;
                     }
@@ -21468,7 +21662,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 uint64_t tok_bm[16] = {};
                 for (int i = 0; i < m1; ++i) {
                     const int e = r.ahead[t][i];
-                    if (e < 0 || e >= NL.n_exp || e >= 1024 || NL.slot[(size_t) e] >= 0 || NL.hh[(size_t) e][0] == nullptr)
+                    if (e < 0 || e >= NL.n_exp || e >= 1024 || NL.slot[(size_t) e] >= 0 || !x3s_has_host(NL, e))
                         continue;
                     if ((tok_bm[e >> 6] >> (e & 63)) & 1ull) continue;
                     tok_bm[e >> 6] |= 1ull << (e & 63);
@@ -21539,13 +21733,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     } else {
                         OD.pf_bank_next ^= 1;
                         OD.pf_active_bank = bank;
-                        const double one_ms = mb / std::max(2.0, OD.pf_wire_gbps);
+                        const size_t nl_bytes = x3s_blob_bytes(NL);
+                        const double one_ms = ((double) nl_bytes / 1e6) / std::max(2.0, OD.pf_wire_gbps);
                         const double base_ms = stream_not_ready ? std::max(t_iss, OD.pf_bank_eta_ms[ob]) : t_iss;
                         for (int ps = 0; ps < issue_n; ++ps) {
                             const int e = cand_e[pick_idx[ps]];
                             const int ev_idx = bank * OD.pf_max + ps;
-                            if (cudaMemcpyAsync(OD.pf_vram + (size_t) ev_idx * OD.stride, NL.hh[(size_t) e][0],
-                                                NL.hl.bytes, cudaMemcpyHostToDevice, OD.cst) == cudaSuccess &&
+                            if (x3s_enqueue_h2d(NL, e, OD.pf_vram + (size_t) ev_idx * OD.stride, OD.cst) &&
                                 cudaEventRecord(OD.pf_ev[ev_idx], OD.cst) == cudaSuccess) {
                                 OD.pf_issue_ms[OD.pf_active_n] = base_ms + (double) ps * one_ms;
                                 OD.pf_active_exp[OD.pf_active_n++] = e;
@@ -27527,9 +27721,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
         x3_check.clear();
-        if (check && x3)   // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares)
+        if (check && x3)   // (a cache-tail lender's tail slots as they are, before the room is cleared: borrow_end compares)
             for (const Layer& l : L) {
-                if (l.mtp || l.n_main >= l.n_slots || l.lay.fmt == gg::kFmtMXFP4) continue;
+                const bool l_x3l = l.dev >= 0 && (size_t) l.dev < chunks.size() && chunks[(size_t) l.dev] != nullptr &&
+                                   chunks[(size_t) l.dev]->x3_lend;
+                if (l.mtp || l.n_main >= l.n_slots || (l.lay.fmt == gg::kFmtMXFP4 && !l_x3l)) continue;
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
                     if (sl < l.n_main) continue;
@@ -27630,7 +27826,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         };
         std::vector<Rng> rg;
         for (const Layer& l : L) {
-            if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
+            const bool l_x3l = l.dev >= 0 && (size_t) l.dev < chunks.size() && chunks[(size_t) l.dev] != nullptr &&
+                               chunks[(size_t) l.dev]->x3_lend;
+            if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4 || (l_x3l && copy_mode)) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= l.pv_n &&
                     !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
@@ -27684,8 +27882,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // failed leaves lend_broken (sticky) as borrow_end's do
     bool lend_hold(int64_t at, int next_k, int per) {
         if (!lent || lend_held.load(std::memory_order_relaxed)) return false;
-        for (const Layer& l : L)
-            if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty())) return false;
+        for (const Layer& l : L) {
+            const bool l_x3l = l.dev >= 0 && (size_t) l.dev < chunks.size() && chunks[(size_t) l.dev] != nullptr &&
+                               chunks[(size_t) l.dev]->x3_lend;
+            if (!l.mtp && l.pv_n < l.n_slots && (l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty() || l_x3l)) return false;
+        }
         for (size_t di = 0; di < devs.size(); ++di) {   // (the run's work done: nothing writes the buffers now)
             cudaError_t e = cudaSetDevice(devs[di].id);
             if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
@@ -27801,13 +28002,23 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (!ok) lend_broken = true;
             return ok;
         }
-        if (L[(size_t) jobs[0].layer].lay.fmt != gg::kFmtMXFP4) {   // (DS4_EXL3_LEND) the cache's experts, from RAM
+        const bool x3_ram_restore = [&] {
+            const Layer& l0 = L[(size_t) jobs[0].layer];
+            if (l0.lay.fmt != gg::kFmtMXFP4) return true;
+            return copy_mode && l0.dev >= 0 && (size_t) l0.dev < chunks.size() && chunks[(size_t) l0.dev] != nullptr &&
+                   chunks[(size_t) l0.dev]->x3_lend;
+        }();
+        if (x3_ram_restore) {   // (DS4_EXL3_LEND / RAM-pinned GGUF) the cache's experts, streamed back from RAM
             const double t0 = now_ms();
             std::string e2;
             for (size_t i = 0; i < jobs.size() && !broken; ++i) {
                 const Layer& l = L[(size_t) jobs[i].layer];
                 const int e = jobs[i].e;
-                if (l.lay.fmt == gg::kFmtMXFP4 || l.hh[(size_t) e][0] == nullptr) {   // (no copy in RAM: no cache slot's)
+                const bool has_ram = l.lay.fmt == gg::kFmtMXFP4
+                                         ? ((copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0) ||
+                                            pk.at(l.mx_file[0], 0) != nullptr)
+                                         : (l.hh[(size_t) e][0] != nullptr);
+                if (!has_ram) {   // (no copy in RAM: no cache slot's)
                     broken = true;
                     why = "layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " lent without a copy in RAM";
                     break;
@@ -27832,6 +28043,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             }
             st.lent_back += (int64_t) jobs.size();
             st.lent_back_ms += now_ms() - t0;
+            if (o.verbose)
+                std::fprintf(stderr, "ds4: the prompt path's room handed back: %zu cache experts streamed from RAM in %.0f ms\n",
+                             jobs.size(), now_ms() - t0);
             size_t n_diff = 0;
             for (const LentCheck& k : x3_check) {   // (DS4_CHECK_LEND)
                 const Layer& l = L[(size_t) k.layer];
@@ -31585,7 +31799,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                             pwa.n_embd = D;
                             pwa.n_ff = FF;
                             pwa.limit = g.lim;
-                            x3::win_experts(pwa, PD.pst);
+                            if (lay.fmt == gg::kFmtMXFP4) gg::win_experts(pwa, PD.pst);
+                            else x3::win_experts(pwa, PD.pst);
                             if (x3s_fp16 && PD.phout_f16 != nullptr) {
                                 x3s::peer_push_ring_f16_kernel<<<std::min(16, PD.blocks), 256, 0, PD.pst>>>(
                                     PD.pring, kRing, sq, PD.pout, PD.phout_f16, D, PD.hdone, PD.pcnt);

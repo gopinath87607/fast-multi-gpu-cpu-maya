@@ -120,13 +120,13 @@ Each engine uses specialized GPU + CPU kernels tuned to specific tensor areas. T
 ### 1. DeepSeek-V4.1-Flash (`maya-ds4`)
 
 - **Engine & Packer Code**: [`src/ds4/`](src/ds4/) (`ds4_model.cu`, `ds4_gguf.cu`, `ds4_iq.cu`, `ds4_iq_cpu.cpp`, `ds4_gguf_cpu.hpp`), [`src/kernels/cuda/exl3.cu`](src/kernels/cuda/exl3.cu), [`src/kernels/cpu/exl3_cpu.cpp`](src/kernels/cpu/exl3_cpu.cpp), [`tools/ds4/pack.py`](tools/ds4/pack.py), [`tools/ds4/pack_gguf.py`](tools/ds4/pack_gguf.py).
-- **Verified Checkpoints**: `DeepSeek-V4.1-Flash-1214` EXL3 (`1.60bpw`, `2.25bpw`, `2.9bpw`, `3.5bpw`), Unsloth `DeepSeek-V4.1-Flash-1017` GGUF (`UD-IQ3_XXS`, `UD-IQ2_XS`, `UD-Q8_K_XL`).
+- **Verified Checkpoints**: `DeepSeek-V4.1-Flash-1214` EXL3 (`1.60bpw`, `2.25bpw`, `2.9bpw`, `3.5bpw`), Unsloth `DeepSeek-V4.1-Flash-1214` GGUF (`UD-Q2_K_XL` with reused native `FP8+E8M0` Engram, lossless DSpark & `BF16` vision), Unsloth `DeepSeek-V4.1-Flash-1017` GGUF (`UD-IQ3_XXS`, `UD-IQ2_XS`, `UD-Q8_K_XL`).
 
 | Component Area | Supported Formats & Quantization Types | Implementation / Notes |
 | --- | --- | --- |
 | **Pack / Loader** | Safetensors EXL3 pack (`tools/ds4/pack.py`) or GGUF pack (`tools/ds4/pack_gguf.py`) | Zero-copy index `<model>/maya-ds4/{ds4.txt,tensors.txt,engram.bin,tokenizer/}` |
 | **Dense, Attention & Shared Experts** | `BF16`, `F16`, `F32`, EXL3 (`mul1` `K ∈ {1..8, 1.5, 2.5, 3.5}`), GGUF `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M` | Mixed EXL3 + dense `mv_any()` split (`ds4_iq::mv_supported`) |
-| **Routed MoE Experts (GPU + CPU)** | EXL3 (`K ∈ {1..8, 1.5, 2.5, 3.5}` `mul1` codebook), GGUF `MXFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M` | GPU EXL3 + cooperative peer streaming (`DS4_EXL3_STREAM=2`); AVX-2 `half_span` + Broadwell `W16` CPU lane; `ggml-cpu` / `ds4_iq` native dots |
+| **Routed MoE Experts (GPU + CPU)** | EXL3 (`K ∈ {1..8, 1.5, 2.5, 3.5}` `mul1` codebook), GGUF `MXFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M` | Full lossless EXL3 & RAM-pinned GGUF parity: 4-GPU `LEND=3` + `DS4_RECENT=32` + `DS4_RECENT_FIT=2`, `NH=1/2` async CE prefetch (`DS4_EXL3_STREAM=1|2` + `DS4_EXL3_PREFETCH`), `DS4_PACKED_INTERLEAVE=3`, `DS4_IQ2XXS_FAST=1`, AVX-2 `half_span` + Broadwell `W16` CPU lane |
 | **Embeddings & LM Head** | `BF16`, `F16`, `F32`, plus `ds4_iq` GGUF quant types above | Held on lead/tail GPU |
 | **KV Cache (MLA / YOCO)** | `FP16` / `BF16` compressed latent KV up to `1M` | Optional growable KV (`MAYA_DS4_KV_GROW=1`) & YOCO 2-pass prefill |
 | **Engram N-Gram Tables** | Safetensors `FP8` + `scale_inv` (optional `tools/ds4/pin_scales` direct mmap) **or** GGUF `MXFP8`, `F8_E4M3`, `Q6_K`, `Q5_K`, `IQ4_NL` | Multi-GPU async prefetch (`DS4_ENGRAM_PREFETCH=1`) + lazy RAM row cache (`DS4_ENGRAM_CACHE_MB=20480`) |
@@ -209,7 +209,8 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 | Model & Quant | Engine & Config | Short / Code Decode | Prose / Math / Reasoning | Medium Context Prefill | Long Context Fresh Prefill | Vision | Highlights & RAM / Swap |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **DeepSeek-V4.1-Flash EXL3 `1.60bpw`** (`1M`) | `maya-ds4` (`configs/local/`) | **24.86 tok/s** (`45.6` PF) | **24.89 tok/s** (`44.0` PF) | `21.2K`: **1,101.0 / 23.21 tok/s** (`+23.1%`) | `121.3K`: **1,777.9 tok/s** (**23.99** dec @ `121K`) | **46.6 / 22.80 tok/s** | `93.5K`: **1,663–1,678 tok/s** (`+31%`), `VmSwap: 0 kB` |
-| **DeepSeek-V4.1-Flash EXL3 `2.9bpw`** (`1M`, RAM-pin) | `maya-ds4` [`1m-rampin.json`](configs/ds4/maya-ds4-1214-1m-rampin.json) | **18.36–19.97 tok/s** (mean **18.86**) | **20.16 tok/s** | `10K`: **451.9–521 tok/s** · `21.2K`: **749.9 / 17.28** | `100K`: **1,365 tok/s** · `450K`: **1,169.9 tok/s** (**24.91** dec) | **33.8 / 16.64 tok/s** | `20 GiB` Engram cache + `pin_scales`, `VmSwap: 0 kB` |
+| **DeepSeek-V4.1-Flash `UD-Q2_K_XL`** (`1M`, RAM-pin + full FP8 Engram) | `maya-ds4` [`ud-q2-k-xl-1m-rampin.json`](configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json) | **23.90–24.64 tok/s** (`+20.0%`, beats EXL3 `2.9bpw`) | **26.14 tok/s** (peak **27.29**) | `8.1K`: **455.5–484.0 tok/s** (**25.04–27.29** dec) | `32.3K`: **1,160.5–1,164.9 tok/s** (**25.23** dec) | Reused `BF16` ViT (`0 B` dup) | 100% lossless (`DS4_CHECK_LEND=1` 0/650 err), `1,864` VRAM slots (`LEND=3` + `RECENT=32`), `NH=2` CE prefetch, `VmSwap: 0 kB` |
+| **DeepSeek-V4.1-Flash EXL3 `2.9bpw`** (`1M`, RAM-pin) | `maya-ds4` [`1m-rampin.json`](configs/ds4/maya-ds4-1214-1m-rampin.json) | **18.36–20.59 tok/s** | **20.16–24.95 tok/s** | `8.1K–10K`: **426.4–521 tok/s** · `21.2K`: **749.9 / 17.28** | `100K`: **1,365 tok/s** · `450K`: **1,169.9 tok/s** (**24.91** dec) | **33.8 / 16.64 tok/s** | `20 GiB` Engram cache + `pin_scales`, `VmSwap: 0 kB` |
 | **DeepSeek-V4.1-Flash `UD-IQ3_XXS`** (`1M`) | `maya-ds4` (`--mmap-experts off`) | **17.8 tok/s** | — | — | `248K`: **832.8 tok/s** | — | `474K–888K` ctx: **14.2–15.0 tok/s** |
 | **Hy4.1-Flash `Mix-256G`** (`1M`, **SSD-Engram `io_uring`**) | `maya-hy4` [`ssd-engram.json`](configs/hy4/hy41-flash-abliterated-mix256g-1m-ssd-engram.json) | **20.76–21.09 tok/s** (`1-tok cont 77 ms`, **24.21**) | `4K`: **19.95** · `16K`: **24.88** · `32K`: **28.15 tok/s** | Cold `4K`: **445.7 tok/s** (`+39.2%`) · Cold `16K`: **677.3 tok/s** (**1.93×**) | Warm `16K`: **690.3** · Warm `32K`: **728.8–730.9 tok/s** | `0 B` perm VRAM (`4.19M` px) | **100% lossless** (`HY4_Q4X=0`), `~165 GiB` VmLck, `VmSwap: 0 kB` |
 | **Hy4.1-Flash `Mix-256G`** (`1M`, **100% RAM-Engram**) | `maya-hy4` [`mix256g-1m.json`](configs/hy4/hy41-flash-abliterated-mix256g-1m.json) | **21.1 tok/s** HTTP (**27.6–29.7** edit) | **20.7 tok/s** Math · **20.8** 512-dec · **18.6** 5.5K reasoning | `pp 4K/8K`: **431.5 / 442.3 tok/s** (zero-copy `495.1`) | `24K` NIAH: **442.6 tok/s** (**4.2×**, `23.0` dec) | `384×384`: **15.5 tok/s** (`0 B` perm VRAM) | `2,750` VRAM slots (`2,850` `spec=0`), `0` NVMe I/O, `208.85 GiB` VmLck |
@@ -221,6 +222,7 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 
 ### Detailed Benchmark Reports & Progress Charts
 
+- **DeepSeek-V4.1-Flash `UD-Q2_K_XL` Lossless EXL3-Parity A/B Report (`2026-12-29`)**: [docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md](docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md) (`LEND=3` + `RECENT=32` + `RECENT_FIT=2` + `NH=2` Copy Engine Prefetch: `949 → 1,864` VRAM slots, `+19.0%` avg5 decode to **`24.99 tok/s`**, beats `EXL3 2.9bpw` on every prompt, `1,160.5 tok/s` 32K prefill, `DS4_CHECK_LEND=1` 0/650 bit-exact, `VmSwap=0 MiB`)
 - **3-Model Opt-In Flag + HorizonKV (`WHT-4`) A/B Research (`2026-12-28`)**: [docs/benchmarks/2026-12-28-fastmaya-opt-ab.md](docs/benchmarks/2026-12-28-fastmaya-opt-ab.md) (NemoChonk-Nano-95B **HKV `WHT-4` KV**: `10.00 → 3.09 GiB` KV VRAM, `+2,306` VRAM experts, **`+22.7%` 8.2K PF (`1,392.7 tok/s`)**, **`+10.9%` dec (`58.08 tok/s`)**, bit-identical 128-tok SHA, beats FP8 too; Hy4.1-Flash SSD-Engram `+7.1%` code / `+13.3%` post-7.7K dec; DeepSeek-V4.1-Flash `2.9bpw` `+6.5%` reasoning to **`24.95 tok/s`**; `VmSwap=0 MiB`)
 - **DeepSeek-V4.1-Flash**: [docs/DS4-WORK.md](docs/DS4-WORK.md) · [docs/PREFILL-FIX.md](docs/PREFILL-FIX.md) · [docs/DS4-EXPERT-CACHE-PREFETCH.md](docs/DS4-EXPERT-CACHE-PREFETCH.md) · [docs/DS4-SPEED-OPT.md](docs/DS4-SPEED-OPT.md) · [docs/prefill-progress.svg](docs/prefill-progress.svg)
 - **Hy4.1-Flash (`Mix-256G`)**: [docs/HY4.md](docs/HY4.md) (100% RAM-Engram vs `io_uring` SSD-Engram `677–731 tok/s` prefill progression & hardware ceiling analysis)
@@ -552,14 +554,18 @@ PORT=9000 ./run.sh configs/local/my-custom.json                     # custom por
 
 To create a portable custom config, copy a template from [`configs/examples/`](configs/examples/) into `configs/local/` and update the binary, model/pack, and tokenizer paths.
 
-### DeepSeek-V4.1-Flash (`1M`, 2.9bpw RAM-Pinned)
+### DeepSeek-V4.1-Flash (`1M`, EXL3 `2.9bpw` & GGUF `UD-Q2_K_XL` RAM-Pinned)
 
 ```bash
-# Clean restart (stops prior engine, flushes stale swap, pins 6 GB Engram scales, launches configs/ds4/maya-ds4-1214-1m-rampin.json)
+# EXL3 2.9bpw clean restart (pins 6 GB Engram scales, launches configs/ds4/maya-ds4-1214-1m-rampin.json)
 tools/ds4/restart-ds4-1m-clean.sh
+
+# GGUF UD-Q2_K_XL clean restart (reuses native FP8 Engram + lossless DSpark + BF16 vision, launches configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json)
+tools/ds4/restart-ds4-1214-q2kxl-1m-clean.sh
 
 # Or direct launch without sudo swap flush
 tools/ds4/start-ds4-1m-fast.sh
+tools/ds4/start-ds4-1214-q2kxl-1m-fast.sh
 ```
 
 > [!IMPORTANT]
