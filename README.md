@@ -220,6 +220,20 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 | **TernaryNet T-NemoChonk-422B GGUF** (`1M` + Wave 7 MTP) | `strata-nemochonk` [`ternary-mtp.json`](configs/nemochonk/nemochonk-ternary-flash-422b-1m-mtp.json) | **29.02–30.97 tok/s** CLI (**31.38** warm HTTP; **34.34** suffix) | **28.43 tok/s** CLI (`25.47` HTTP `temp=1.0, max`) | `pp 512`: **125.9 tok/s** (plain `23.55` dec, `90.9%` hit) | `1M` MTP: **+43–46%** vs plain `21.17` | Text-only (`--vision 0`) | `120.6 GiB` host (`PIN_HOST=1`), `2,221/18,944` VRAM slots, `VmSwap: 0 kB` |
 | **Muse-Glimmer 1.5 30B `UD-Q6_K_XL`** (`strata-glimmer` / `llama.cpp`) | `strata-glimmer` (`--gpus 4`) / `llama.cpp` | `glimmer`: **43.59** · `llama -sm layer`: **46.16 tok/s** (`q4_0` @ `524K`) | `4K`: **439.8 / 38.62** (`llama -sm tensor`: **834.4 / 49.57**) | `32K`: **463.9 / 36.50** (`llama tensor`: **882.5 / 49.67**) | `128K`: **384.6 / 26.64** (`llama tensor`: **732.6 / 59.86**); `llama layer 524K f16`: **161.1 / 33.35** | `--mmproj` supported | `27.3–29.3 GiB` VRAM; `llama -sm layer` fits up to **`851,968`** (`q4_0`, **45.90 tok/s**) 100% on GPU |
 
+### DeepSeek-V4.1-Flash Visual Benchmark Charts (Quant Size, Speed, Prefills & Winning Flags)
+
+> All charts below are generated directly from verified measurements on this rig by [`tools/ds4/gen_ds4_graphs.py`](tools/ds4/gen_ds4_graphs.py).  
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607)) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya**
+
+#### 1. DeepSeek-V4.1-Flash Quants: Weight Size vs Decode Speed & Exact Winning Flags
+![DeepSeek-V4.1-Flash Quant Size, Speed & Winning Flags](docs/ds4-quant-overview.svg)
+
+#### 2. DeepSeek-V4.1-Flash Prefill Scaling: Short Prompts (`78–3K`) & Medium/Long Context (`8.1K–450K`)
+![DeepSeek-V4.1-Flash Short, Medium & Long Prefill Scaling](docs/ds4-prefill-short-long.svg)
+
+#### 3. `UD-Q2_K_XL` Lossless Optimization Journey (`M0` → `M18`) & Verify Round Latency (`T=1..6`)
+![DeepSeek-V4.1-Flash UD-Q2_K_XL Lossless Optimization Journey](docs/ds4-q2kxl-evolution.svg)
+
 ### Detailed Benchmark Reports & Progress Charts
 
 - **DeepSeek-V4.1-Flash `UD-Q2_K_XL` Lossless EXL3-Parity & Phase 3 Tuning Report (`2026-12-29`)**: [docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md](docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md) (`LEND=3` + `RECENT=32` + dual-acc AVX-2+F16C IQ kernels + `NH=2` direct swaps + SM-pull peers + CE Prefetch `MIN_TOK=2` + `Q8MV_TC=2`/`BF16_TC=1` + `ATTN_OL=1`/`LATE_POST=1` + `PUB_FOLD=1`/`ROUTE_WARP=1`/`HC_MIX_SPLIT=1` + `CHUNK_AUTO=1`/`FAT_RING=4096`: `+24.0%` avg5 decode to **`26.04 tok/s`** [peak **`28.71`**], beats `EXL3 2.9bpw` by `+15.1%` to `+20.7%` decode & **`+61–70%` 8.1K prefill** [`686.8–722.9 tok/s` @ 8.1K, `1,196.4–1,214.3 tok/s` @ 32.3K], `VmSwap=0 MiB`)

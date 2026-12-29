@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="908" viewBox="0 0 1280 908">
+<rect width="100%" height="100%" fill="#0f172a" rx="12"/>
+<style>
+  text { font-family: 'DejaVu Sans', 'Segoe UI', Arial, sans-serif; fill: #e2e8f0; }
+  .title { font-size: 20px; font-weight: 700; }
+  .sub { font-size: 11.5px; fill: #94a3b8; }
+  .h2 { font-size: 14.5px; font-weight: 700; }
+  .h3 { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+  .lbl { font-size: 11px; fill: #94a3b8; }
+  .axis { font-size: 10.5px; fill: #64748b; }
+  .val { font-size: 11px; font-weight: 700; }
+  .valsm { font-size: 10px; font-weight: 700; }
+  .mono { font-family: 'DejaVu Sans Mono', Consolas, monospace; font-size: 9.6px; fill: #e2e8f0; }
+  .credit { font-size: 11px; font-weight: 600; fill: #e2e8f0; }
+</style>
+<text x="28" y="34" class="title">DeepSeek-V4.1-Flash (maya-ds4) — Quant Size, Speed &amp; Winning Flags</text>
+<text x="28" y="54" class="sub">Every benchmarked quant on the same 4-GPU + dual-socket CPU rig (100% lossless RAM-pinned execution, DSpark speculative decoding)</text>
+<text x="28" y="70" class="axis">Rig: 2× RTX 3060 12 GB (sm_86) + 2× RTX 5060 8 GB (sm_120) [40 GiB VRAM] · 2× Xeon E5-2680 v4 (28c AVX-2+F16C) · 247 GiB DDR4 · 1M ctx · VmSwap = 0 MiB</text>
+<rect x="28" y="86" width="598" height="384" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="114" class="h2">Model Weight Size &amp; Avg Expert Size (Disk / RAM)</text>
+<text x="46" y="132" class="lbl">Trunk weights; shared 211 GB FP8 Engram streams lazily (20 GiB cache + 6 GB mlocked scales)</text>
+<line x1="176.0" y1="150" x2="176.0" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="176.0" y="391" class="axis" text-anchor="middle">0 GB</text>
+<line x1="242.3" y1="150" x2="242.3" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="242.3" y="391" class="axis" text-anchor="middle">50 GB</text>
+<line x1="308.7" y1="150" x2="308.7" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="308.7" y="391" class="axis" text-anchor="middle">100 GB</text>
+<line x1="375.0" y1="150" x2="375.0" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="375.0" y="391" class="axis" text-anchor="middle">150 GB</text>
+<line x1="441.4" y1="150" x2="441.4" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="441.4" y="391" class="axis" text-anchor="middle">200 GB</text>
+<line x1="507.7" y1="150" x2="507.7" y2="374" stroke="#1e293b" stroke-width="1"/>
+<text x="507.7" y="391" class="axis" text-anchor="middle">250 GB</text>
+<text x="166" y="184" class="h3" text-anchor="end">EXL3 1.60bpw</text>
+<rect x="176" y="168" width="146.0" height="24" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="330.0" y="184" class="val" fill="#38bdf8">110 GB</text>
+<text x="176" y="207" class="axis">6.81 MB/exp · ~110 GB RAM</text>
+<text x="166" y="238" class="h3" text-anchor="end">GGUF UD-Q2_K_XL</text>
+<rect x="176" y="222" width="246.8" height="24" rx="4" fill="#34d399" fill-opacity="0.88"/>
+<text x="430.8" y="238" class="val" fill="#34d399">186 GB</text>
+<text x="176" y="261" class="axis">11.6–14.1 MB/exp · 195 GiB peak RSS</text>
+<text x="166" y="292" class="h3" text-anchor="end">EXL3 2.9bpw</text>
+<rect x="176" y="276" width="264.1" height="24" rx="4" fill="#fbbf24" fill-opacity="0.88"/>
+<text x="448.1" y="292" class="val" fill="#fbbf24">199 GB</text>
+<text x="176" y="315" class="axis">12.87 MB/exp · 195.5 GiB peak RSS</text>
+<text x="166" y="346" class="h3" text-anchor="end">GGUF UD-IQ3_XXS</text>
+<rect x="176" y="330" width="311.8" height="24" rx="4" fill="#a78bfa" fill-opacity="0.88"/>
+<text x="495.8" y="346" class="val" fill="#a78bfa">~235 GB</text>
+<text x="176" y="369" class="axis">216.5 GB CPU-lane RAM + VRAM</text>
+<rect x="46" y="404" width="562" height="38" rx="6" fill="#0b1220" stroke="#1e293b"/>
+<text x="58" y="421" class="lbl"><tspan fill="#34d399" font-weight="700">UD-Q2_K_XL</tspan> is 13 GB smaller than EXL3 2.9bpw, reuses 0-copy shared FP8 Engram + BF16 ViT,</text>
+<text x="58" y="435" class="lbl">and holds 1,827–1,856 VRAM slots across 4 GPUs with 300–400 MiB free VRAM &amp; 0 MiB swap.</text>
+<rect x="644" y="86" width="608" height="384" rx="10" fill="#111827" stroke="#334155"/>
+<text x="662" y="114" class="h2">Verified Decode Throughput by Quant (tok/s, higher is better)</text>
+<text x="662" y="132" class="lbl">Greedy / standard single-user decode with DSpark speculative verification (100% lossless)</text>
+<rect x="662" y="142" width="11" height="11" rx="2" fill="#38bdf8"/>
+<text x="678" y="151" class="lbl">Short / Code Decode</text>
+<rect x="840" y="142" width="11" height="11" rx="2" fill="#34d399"/>
+<text x="856" y="151" class="lbl">Reasoning / Peak Decode</text>
+<rect x="1018" y="142" width="11" height="11" rx="2" fill="#fbbf24"/>
+<text x="1034" y="151" class="lbl">Long-Context Decode (21K–450K)</text>
+<line x1="692" y1="390.0" x2="1232" y2="390.0" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="394.0" class="axis" text-anchor="end">0</text>
+<line x1="692" y1="358.6" x2="1232" y2="358.6" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="362.6" class="axis" text-anchor="end">5</text>
+<line x1="692" y1="327.1" x2="1232" y2="327.1" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="331.1" class="axis" text-anchor="end">10</text>
+<line x1="692" y1="295.7" x2="1232" y2="295.7" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="299.7" class="axis" text-anchor="end">15</text>
+<line x1="692" y1="264.3" x2="1232" y2="264.3" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="268.3" class="axis" text-anchor="end">20</text>
+<line x1="692" y1="232.9" x2="1232" y2="232.9" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="236.9" class="axis" text-anchor="end">25</text>
+<line x1="692" y1="201.4" x2="1232" y2="201.4" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="205.4" class="axis" text-anchor="end">30</text>
+<line x1="692" y1="170.0" x2="1232" y2="170.0" stroke="#1e293b" stroke-width="1"/>
+<text x="684" y="174.0" class="axis" text-anchor="end">35</text>
+<line x1="692" y1="201.4" x2="1232" y2="201.4" stroke="#f472b6" stroke-width="1" stroke-dasharray="4 4" opacity="0.65"/>
+<text x="1228" y="197.4" class="valsm" fill="#f472b6" text-anchor="end">30 tok/s ref (T=3..6 rounds hit 33–47 tok/s)</text>
+<rect x="708.5" y="233.7" width="30" height="156.3" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
+<text x="723.5" y="228.7" class="valsm" fill="#38bdf8" text-anchor="middle">24.9</text>
+<rect x="744.5" y="194.9" width="30" height="195.1" rx="3" fill="#34d399" fill-opacity="0.9"/>
+<text x="759.5" y="189.9" class="valsm" fill="#34d399" text-anchor="middle">31.0*</text>
+<rect x="780.5" y="239.2" width="30" height="150.8" rx="3" fill="#fbbf24" fill-opacity="0.9"/>
+<text x="795.5" y="234.2" class="valsm" fill="#fbbf24" text-anchor="middle">24.0</text>
+<text x="759.5" y="408" class="h3" text-anchor="middle">EXL3 1.60bpw</text>
+<text x="759.5" y="423" class="axis" text-anchor="middle">110 GB</text>
+<rect x="843.5" y="233.8" width="30" height="156.2" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
+<text x="858.5" y="228.8" class="valsm" fill="#38bdf8" text-anchor="middle">24.9</text>
+<rect x="879.5" y="209.5" width="30" height="180.5" rx="3" fill="#34d399" fill-opacity="0.9"/>
+<text x="894.5" y="204.5" class="valsm" fill="#34d399" text-anchor="middle">28.7</text>
+<rect x="915.5" y="224.1" width="30" height="165.9" rx="3" fill="#fbbf24" fill-opacity="0.9"/>
+<text x="930.5" y="219.1" class="valsm" fill="#fbbf24" text-anchor="middle">26.4</text>
+<text x="894.5" y="408" class="h3" text-anchor="middle">UD-Q2_K_XL (P3)</text>
+<text x="894.5" y="423" class="axis" text-anchor="middle">186 GB</text>
+<rect x="978.5" y="260.6" width="30" height="129.4" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
+<text x="993.5" y="255.6" class="valsm" fill="#38bdf8" text-anchor="middle">20.6</text>
+<rect x="1014.5" y="233.2" width="30" height="156.8" rx="3" fill="#34d399" fill-opacity="0.9"/>
+<text x="1029.5" y="228.2" class="valsm" fill="#34d399" text-anchor="middle">25.0</text>
+<rect x="1050.5" y="233.4" width="30" height="156.6" rx="3" fill="#fbbf24" fill-opacity="0.9"/>
+<text x="1065.5" y="228.4" class="valsm" fill="#fbbf24" text-anchor="middle">24.9</text>
+<text x="1029.5" y="408" class="h3" text-anchor="middle">EXL3 2.9bpw (3C)</text>
+<text x="1029.5" y="423" class="axis" text-anchor="middle">199 GB</text>
+<rect x="1113.5" y="278.1" width="30" height="111.9" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
+<text x="1128.5" y="273.1" class="valsm" fill="#38bdf8" text-anchor="middle">17.8</text>
+<rect x="1149.5" y="278.1" width="30" height="111.9" rx="3" fill="#34d399" fill-opacity="0.9"/>
+<text x="1164.5" y="273.1" class="valsm" fill="#34d399" text-anchor="middle">17.8</text>
+<rect x="1185.5" y="295.7" width="30" height="94.3" rx="3" fill="#fbbf24" fill-opacity="0.9"/>
+<text x="1200.5" y="290.7" class="valsm" fill="#fbbf24" text-anchor="middle">15.0</text>
+<text x="1164.5" y="408" class="h3" text-anchor="middle">UD-IQ3_XXS</text>
+<text x="1164.5" y="423" class="axis" text-anchor="middle">~235 GB</text>
+<text x="662" y="447" class="axis">*1.60bpw 31.0 = warm code (24.9 cold); UD-Q2_K_XL 28.7 = cold reason_256 (26.0 avg5).</text>
+<text x="662" y="461" class="axis">Long-ctx: 1.60bpw @121K (24.0), UD-Q2_K_XL @32K (26.4), 2.9bpw @450K (24.9), IQ3_XXS @474K+ (15.0).</text>
+<rect x="28" y="486" width="1224" height="358" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="514" class="h2">Winning Settings &amp; Flags That Achieved Each Quant's Speed</text>
+<text x="46" y="532" class="lbl">All presets run --mmap-experts off (RAM-pinned), 28 physical cores, DS4_ENGRAM_CACHE_MB=20480 + pin_scales, VmSwap = 0 MiB</text>
+<rect x="44" y="546" width="1192" height="72" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="44" y="546" width="4" height="72" rx="2" fill="#34d399"/>
+<text x="58" y="563" class="h3" fill="#34d399">GGUF UD-Q2_K_XL (186 GB)  —  24.85 code · 28.71 peak · 26.04 avg5 · 687–723 PF @ 8.1K · 1,196–1,214 PF @ 32.3K</text>
+<text x="58" y="580" class="mono">Decode &amp; Kernels: DS4_COPY_NUMA=2 DS4_MBIND_BIND=0 DS4_EXL3_LEND=3 DS4_EXL3_LEND_AUTO=1 DS4_RECENT=32 DS4_RECENT_FIT=2 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=1 DS4_IQ2XXS_FAST=0</text>
+<text x="58" y="595" class="mono">GPU TC &amp; Fusions: DS4_Q8MV_TC=2 DS4_BF16_TC=1 DS4_HC_STREAM=0 MAYA_DS4_ATTN_OL=1 DS4_LATE_POST=1 DS4_HC_MIX_SPLIT=1 DS4_PUB_FOLD=1 DS4_ROUTE_WARP=1 DS4_INDEX_TC=1 DS4_DECODE_TRIM=15</text>
+<text x="58" y="610" class="mono">Stream &amp; Prefill: DS4_EXL3_STREAM=2 (CE=0,LAZY=1,FP16=1,SAIL=1,PEER=1,1,1,1) PREFETCH=2,1,1,2 (MIN_TOK=2,READY_ONLY=1) CHUNK_AUTO=1 (PG=1,MIN=1024) PREFILL_CPU_MAX_T=8384 FAT_RING=4096</text>
+<rect x="44" y="626" width="1192" height="72" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="44" y="626" width="4" height="72" rx="2" fill="#fbbf24"/>
+<text x="58" y="643" class="h3" fill="#fbbf24">EXL3 2.9bpw (199 GB)  —  20.59 code · 24.95 reasoning · 426–522 PF @ 8–10K · 1,365 PF @ 100K · 1,170 PF / 24.91 dec @ 450K</text>
+<text x="58" y="660" class="mono">Placement &amp; RAM:   --reserve-mib 450  DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3  DS4_SPLIT_CYCLIC=1  DS4_PACKED_INTERLEAVE=3  DS4_MBIND_BIND=0  DS4_EXL3_LEND=3  DS4_RECENT=32  DS4_RECENT_FIT=2</text>
+<text x="58" y="675" class="mono">Stream &amp; Drafter:  DS4_EXL3_STREAM=2 (AUTO=1, CE=0, FP16=1, SAIL=1, PEER_MAX=2,1,1,2)  DS4_EXL3_PREFETCH=2,1,1,2  DS4_MARKOV_MARGIN=12.0  MAYA_DS4_DRAFT_VRAM=32  --dspark-conf 0.60  DS4_HUSH=1</text>
+<text x="58" y="690" class="mono">CPU &amp; Prefill:     MAYA_EXL3_AVX2_SHUF=1  DS4_CPU_W16=1  MAYA_DS4_PREFILL_CPU=1  DS4_PREFILL_CPU_SORT=1  DS4_PREFILL_CPU_CHEAP=1  DS4_CHUNK_MIN=64  DS4_YOCO_MIN=1  DS4_YOCO_CUT_ROWS=1</text>
+<rect x="44" y="706" width="1192" height="72" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="44" y="706" width="4" height="72" rx="2" fill="#38bdf8"/>
+<text x="58" y="723" class="h3" fill="#38bdf8">EXL3 1.60bpw (110 GB)  —  24.86–31.04 code · 24.89 prose · 1,101 PF @ 21.2K · 1,678 PF @ 93.5K · 1,778 PF / 23.99 dec @ 121.3K</text>
+<text x="58" y="740" class="mono">Placement &amp; RAM:   --reserve-mib 300  DS4_SPLIT=4,6,6,5,8@0,2@1,1@2,8@3  DS4_SPLIT_CYCLIC=1  DS4_PACKED_INTERLEAVE=2  DS4_EXL3_LEND=3  DS4_EXL3_LEND_AUTO=1  MAYA_DS4_DRAFT_VRAM=64</text>
+<text x="58" y="755" class="mono">Stream &amp; Kernels:  DS4_EXL3_STREAM=2 (AUTO=1, OVH=0.0, PEER_MAX=2,2,2,2)  MAYA_EXL3_AVX2_SHUF=1  DS4_CPU_W16=1  --dspark-conf 0.60  DS4_RING_MB=512,512,384,512  DS4_X3_FAT_ROWS=64</text>
+<text x="58" y="770" class="mono">Why It Flies:      6.81 MB/expert (half of 2.9bpw) doubles VRAM residency + cuts PCIe bytes/expert in half → 1,778 tok/s @ 121K &amp; 31.04 tok/s warm code.</text>
+<rect x="44" y="786" width="1192" height="56" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="44" y="786" width="4" height="56" rx="2" fill="#a78bfa"/>
+<text x="58" y="803" class="h3" fill="#a78bfa">GGUF UD-IQ3_XXS (~235 GB)  —  17.8 tok/s mean decode · 832.8 PF @ 248K · 14.2–15.0 tok/s decode @ 474K–888K ctx</text>
+<text x="58" y="820" class="mono">Config &amp; Flags:    --mmap-experts off  DS4_SPLIT=5,5,6,24  DS4_TAIL_PREFILL=1  DS4_COPY_NUMA=1  DS4_ENGRAM_CACHE_MB=16384  (216.5 GB CPU-lane experts copied into RAM; 0 NVMe reads during prefill)</text>
+<text x="58" y="835" class="mono">Notes:             Higher-precision IQ3_XXS/IQ2_XS mixed layers fit full 1M context in 247 GiB host RAM; serves 474K–888K context at 14.2–15.0 tok/s with 0 swap.</text>
+<line x1="28" y1="860" x2="1252" y2="860" stroke="#1e293b" stroke-width="1"/>
+<text x="28" y="878" class="axis">Sources: docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md, 2026-12-28-fastmaya-opt-ab.md, docs/DS4-WORK.md, docs/PREFILL-FIX.md</text>
+<text x="28" y="895" class="credit">Benchmarks &amp; optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya</text>
+</svg>

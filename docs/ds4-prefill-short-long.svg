@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="838" viewBox="0 0 1280 838">
+<rect width="100%" height="100%" fill="#0f172a" rx="12"/>
+<style>
+  text { font-family: 'DejaVu Sans', 'Segoe UI', Arial, sans-serif; fill: #e2e8f0; }
+  .title { font-size: 20px; font-weight: 700; }
+  .sub { font-size: 11.5px; fill: #94a3b8; }
+  .h2 { font-size: 14.5px; font-weight: 700; }
+  .h3 { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+  .lbl { font-size: 11px; fill: #94a3b8; }
+  .axis { font-size: 10.5px; fill: #64748b; }
+  .val { font-size: 11px; font-weight: 700; }
+  .valsm { font-size: 10px; font-weight: 700; }
+  .mono { font-family: 'DejaVu Sans Mono', Consolas, monospace; font-size: 9.6px; fill: #e2e8f0; }
+  .credit { font-size: 11px; font-weight: 600; fill: #e2e8f0; }
+</style>
+<text x="28" y="34" class="title">DeepSeek-V4.1-Flash (maya-ds4) — Short, Medium &amp; Long Prefill Scaling</text>
+<text x="28" y="54" class="sub">Measured prompt prefill throughput (tok/s) from 78 tokens up to 450K context across all quants, plus key prefill flag breakthroughs</text>
+<text x="28" y="70" class="axis">Rig: 2× RTX 3060 12 GB (sm_86) + 2× RTX 5060 8 GB (sm_120) [40 GiB VRAM] · 2× Xeon E5-2680 v4 (28c AVX-2+F16C) · 247 GiB DDR4 · 1M ctx · VmSwap = 0 MiB</text>
+<rect x="28" y="86" width="596" height="408" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="114" class="h2">Short Prompts (78 – 3,004 tok): Throughput (tok/s)</text>
+<text x="46" y="132" class="lbl">YOCO intra-chunk cut + cheapest-row CPU offload cuts short TTFT by 36%–54%</text>
+<line x1="46" y1="148" x2="68" y2="148" stroke="#fbbf24" stroke-width="2.5"/>
+<text x="74" y="152" class="lbl">EXL3 2.9bpw (Final: YOCO_MIN+CPU_CHEAP)</text>
+<line x1="342" y1="148" x2="364" y2="148" stroke="#64748b" stroke-width="2.5" stroke-dasharray="5 3"/>
+<text x="370" y="152" class="lbl">EXL3 2.9bpw (Old Baseline: CHUNK_MIN=64)</text>
+<circle cx="52" cy="166" r="4.5" fill="#34d399"/>
+<text x="62" y="170" class="lbl">UD-Q2_K_XL (78 tok = 35.3 / 49.3 warm · 122 tok = 59.8 tok/s — +30% to +42% vs 2.9bpw)</text>
+<line x1="82" y1="436.0" x2="600" y2="436.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="440.0" class="axis" text-anchor="end">0</text>
+<line x1="82" y1="394.3" x2="600" y2="394.3" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="398.3" class="axis" text-anchor="end">60</text>
+<line x1="82" y1="352.7" x2="600" y2="352.7" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="356.7" class="axis" text-anchor="end">120</text>
+<line x1="82" y1="311.0" x2="600" y2="311.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="315.0" class="axis" text-anchor="end">180</text>
+<line x1="82" y1="269.3" x2="600" y2="269.3" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="273.3" class="axis" text-anchor="end">240</text>
+<line x1="82" y1="227.7" x2="600" y2="227.7" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="231.7" class="axis" text-anchor="end">300</text>
+<line x1="82" y1="186.0" x2="600" y2="186.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="190.0" class="axis" text-anchor="end">360</text>
+<line x1="96.4" y1="186" x2="96.4" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="96.4" y="452" class="axis" text-anchor="middle">78</text>
+<line x1="166.6" y1="186" x2="166.6" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="166.6" y="452" class="axis" text-anchor="middle">132</text>
+<line x1="257.0" y1="186" x2="257.0" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="257.0" y="452" class="axis" text-anchor="middle">260</text>
+<line x1="348.5" y1="186" x2="348.5" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="348.5" y="452" class="axis" text-anchor="middle">516</text>
+<line x1="440.4" y1="186" x2="440.4" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="440.4" y="452" class="axis" text-anchor="middle">1K</text>
+<line x1="532.6" y1="186" x2="532.6" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="532.6" y="452" class="axis" text-anchor="middle">2K</text>
+<line x1="583.5" y1="186" x2="583.5" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="583.5" y="452" class="axis" text-anchor="middle">3K</text>
+<polyline points="96.4,417.2 166.6,410.0 348.5,395.9 440.4,383.2 532.6,293.5 583.5,291.0" fill="none" stroke="#64748b" stroke-width="2.2" stroke-dasharray="6 4"/>
+<polyline points="166.6,391.7 257.0,384.8 348.5,358.6 440.4,321.6 494.3,292.2 532.6,242.7 583.5,208.5" fill="none" stroke="#fbbf24" stroke-width="2.8"/>
+<circle cx="96.4" cy="417.2" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<circle cx="166.6" cy="410.0" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<circle cx="348.5" cy="395.9" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<circle cx="440.4" cy="383.2" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<circle cx="532.6" cy="293.5" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<circle cx="583.5" cy="291.0" r="3.5" fill="#64748b" stroke="#111827" stroke-width="1"/>
+<text x="440.4" y="398.2" class="valsm" fill="#94a3b8" text-anchor="middle">76 (13.5s)</text>
+<text x="569.5" y="307.0" class="valsm" fill="#94a3b8" text-anchor="middle">209 (14.4s)</text>
+<circle cx="166.6" cy="391.7" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="178.6" y="381.7" class="valsm" fill="#fbbf24" text-anchor="middle">64</text>
+<circle cx="257.0" cy="384.8" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<circle cx="348.5" cy="358.6" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="344.5" y="348.6" class="valsm" fill="#fbbf24" text-anchor="middle">111</text>
+<circle cx="440.4" cy="321.6" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="436.4" y="311.6" class="valsm" fill="#fbbf24" text-anchor="middle">165 (6.2s)</text>
+<circle cx="494.3" cy="292.2" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<circle cx="532.6" cy="242.7" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="524.6" y="232.7" class="valsm" fill="#fbbf24" text-anchor="middle">278</text>
+<circle cx="583.5" cy="208.5" r="4.2" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="559.5" y="198.5" class="valsm" fill="#fbbf24" text-anchor="middle">328 (9.2s)</text>
+<circle cx="96.4" cy="411.5" r="5" fill="#34d399" stroke="#111827" stroke-width="1.4"/>
+<text x="96.4" y="401.5" class="valsm" fill="#34d399" text-anchor="middle">35.3</text>
+<circle cx="156.1" cy="394.5" r="5" fill="#34d399" stroke="#111827" stroke-width="1.4"/>
+<text x="142.1" y="384.5" class="valsm" fill="#34d399" text-anchor="middle">59.8</text>
+<text x="341.0" y="474" class="lbl" text-anchor="middle">Prompt Length (tokens, log scale)</text>
+<rect x="642" y="86" width="610" height="408" rx="10" fill="#111827" stroke="#334155"/>
+<text x="660" y="114" class="h2">Medium &amp; Long Context Prefill (8.1K – 450K tok, tok/s)</text>
+<text x="660" y="132" class="lbl">4-GPU pipeline auto-chunking + FP16 TC fat-ring + RAM-pinned experts + 20 GiB Engram cache</text>
+<line x1="660" y1="148" x2="678" y2="148" stroke="#38bdf8" stroke-width="2.6"/>
+<text x="683" y="152" class="lbl">EXL3 1.60bpw (110 GB)</text>
+<line x1="854" y1="148" x2="872" y2="148" stroke="#34d399" stroke-width="2.6"/>
+<text x="877" y="152" class="lbl">UD-Q2_K_XL P3 (186 GB)</text>
+<line x1="1048" y1="148" x2="1066" y2="148" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="4 3"/>
+<text x="1071" y="152" class="lbl">UD-Q2_K_XL P2 (M10)</text>
+<line x1="660" y1="165" x2="678" y2="165" stroke="#fbbf24" stroke-width="2.6"/>
+<text x="683" y="169" class="lbl">EXL3 2.9bpw (199 GB)</text>
+<line x1="854" y1="165" x2="872" y2="165" stroke="#a78bfa" stroke-width="2.6"/>
+<text x="877" y="169" class="lbl">UD-IQ3_XXS (~235 GB)</text>
+<line x1="700" y1="436.0" x2="1228" y2="436.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="440.0" class="axis" text-anchor="end">0</text>
+<line x1="700" y1="386.0" x2="1228" y2="386.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="390.0" class="axis" text-anchor="end">400</text>
+<line x1="700" y1="336.0" x2="1228" y2="336.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="340.0" class="axis" text-anchor="end">800</text>
+<line x1="700" y1="286.0" x2="1228" y2="286.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="290.0" class="axis" text-anchor="end">1,200</text>
+<line x1="700" y1="236.0" x2="1228" y2="236.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="240.0" class="axis" text-anchor="end">1,600</text>
+<line x1="700" y1="186.0" x2="1228" y2="186.0" stroke="#1e293b" stroke-width="1"/>
+<text x="692" y="190.0" class="axis" text-anchor="end">2,000</text>
+<line x1="726.7" y1="186" x2="726.7" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="726.7" y="452" class="axis" text-anchor="middle">8.1K</text>
+<line x1="799.5" y1="186" x2="799.5" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="799.5" y="452" class="axis" text-anchor="middle">15K</text>
+<line x1="890.8" y1="186" x2="890.8" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="890.8" y="452" class="axis" text-anchor="middle">32K</text>
+<line x1="1025.2" y1="186" x2="1025.2" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="1025.2" y="452" class="axis" text-anchor="middle">100K</text>
+<line x1="1133.2" y1="186" x2="1133.2" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="1133.2" y="452" class="axis" text-anchor="middle">248K</text>
+<line x1="1204.1" y1="186" x2="1204.1" y2="436" stroke="#1e293b" stroke-width="1"/>
+<text x="1204.1" y="452" class="axis" text-anchor="middle">450K</text>
+<polyline points="726.7,382.7 751.2,370.8 840.6,342.3 1025.2,265.4 1073.4,307.1 1204.1,289.8" fill="none" stroke="#fbbf24" stroke-width="2.5"/>
+<polyline points="726.7,375.7 890.8,290.2" fill="none" stroke="#2dd4bf" stroke-width="2.0" stroke-dasharray="5 3"/>
+<polyline points="726.7,345.6 890.8,284.2" fill="none" stroke="#34d399" stroke-width="3.0"/>
+<polyline points="840.6,298.4 1017.2,226.2 1048.2,213.8" fill="none" stroke="#38bdf8" stroke-width="2.8"/>
+<circle cx="840.6" cy="298.4" r="4.0" fill="#38bdf8" stroke="#111827" stroke-width="1.2"/>
+<text x="824.6" y="288.4" class="valsm" fill="#38bdf8" text-anchor="middle">1,101</text>
+<circle cx="1017.2" cy="226.2" r="4.0" fill="#38bdf8" stroke="#111827" stroke-width="1.2"/>
+<text x="999.2" y="216.2" class="valsm" fill="#38bdf8" text-anchor="middle">1,678</text>
+<circle cx="1048.2" cy="213.8" r="4.0" fill="#38bdf8" stroke="#111827" stroke-width="1.2"/>
+<text x="1070.2" y="205.8" class="valsm" fill="#38bdf8" text-anchor="middle">1,778</text>
+<circle cx="726.7" cy="345.6" r="5.0" fill="#34d399" stroke="#111827" stroke-width="1.2"/>
+<text x="772.7" y="334.6" class="valsm" fill="#34d399" text-anchor="middle">687–723 (+50%)</text>
+<circle cx="890.8" cy="284.2" r="5.0" fill="#34d399" stroke="#111827" stroke-width="1.2"/>
+<text x="938.8" y="288.2" class="valsm" fill="#34d399" text-anchor="middle">1,196–1,214</text>
+<circle cx="726.7" cy="375.7" r="4.0" fill="#2dd4bf" stroke="#111827" stroke-width="1.2"/>
+<text x="764.7" y="364.7" class="valsm" fill="#2dd4bf" text-anchor="middle">483 (M10)</text>
+<circle cx="890.8" cy="290.2" r="4.0" fill="#2dd4bf" stroke="#111827" stroke-width="1.2"/>
+<circle cx="726.7" cy="382.7" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="744.7" y="395.7" class="valsm" fill="#fbbf24" text-anchor="middle">426</text>
+<circle cx="751.2" cy="370.8" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<circle cx="840.6" cy="342.3" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="856.6" y="355.3" class="valsm" fill="#fbbf24" text-anchor="middle">750</text>
+<circle cx="1025.2" cy="265.4" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="1035.2" y="255.4" class="valsm" fill="#fbbf24" text-anchor="middle">1,365</text>
+<circle cx="1073.4" cy="307.1" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="1091.4" y="320.1" class="valsm" fill="#fbbf24" text-anchor="middle">1,031</text>
+<circle cx="1204.1" cy="289.8" r="4.0" fill="#fbbf24" stroke="#111827" stroke-width="1.2"/>
+<text x="1192.1" y="279.8" class="valsm" fill="#fbbf24" text-anchor="middle">1,170</text>
+<circle cx="1133.2" cy="331.9" r="5.0" fill="#a78bfa" stroke="#111827" stroke-width="1.2"/>
+<text x="1133.2" y="347.9" class="valsm" fill="#a78bfa" text-anchor="middle">833 (248K)</text>
+<text x="964.0" y="474" class="lbl" text-anchor="middle">Prompt Context Length (tokens, log scale)</text>
+<rect x="28" y="512" width="1224" height="256" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="540" class="h2">Prefill Breakthroughs: Before vs After &amp; Exact Flags Responsible</text>
+<text x="46" y="558" class="lbl">Measured wins across short (1K), medium (8.1K), and long (32.3K–100K) prompts with zero accuracy loss</text>
+<rect x="46.0" y="574" width="286.5" height="178" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="46.0" y="574" width="286.5" height="4" rx="2" fill="#34d399"/>
+<text x="58.0" y="598" class="h3">UD-Q2_K_XL · 8.1K Prompt</text>
+<text x="58.0" y="618" class="val" fill="#34d399" style="font-size:13px">482.6 → 722.9 tok/s</text>
+<text x="58.0" y="634" class="axis">+49.8% (+69.5% vs 2.9bpw)</text>
+<rect x="58.0" y="644" width="158.4" height="9" rx="2" fill="#64748b"/>
+<rect x="58.0" y="657" width="237.2" height="11" rx="2" fill="#34d399"/>
+<text x="58.0" y="688" class="mono">DS4_CHUNK_AUTO=1</text>
+<text x="58.0" y="703" class="mono">DS4_CHUNK_PER_GROUP=1</text>
+<text x="58.0" y="718" class="mono">DS4_CHUNK_AUTO_MIN=1024</text>
+<text x="58.0" y="733" class="mono">DS4_PREFILL_CPU_MAX_T=8384</text>
+<rect x="346.5" y="574" width="286.5" height="178" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="346.5" y="574" width="286.5" height="4" rx="2" fill="#2dd4bf"/>
+<text x="358.5" y="598" class="h3">UD-Q2_K_XL · 32.3K Prompt</text>
+<text x="358.5" y="618" class="val" fill="#2dd4bf" style="font-size:13px">1,102 → 1,214 tok/s</text>
+<text x="358.5" y="634" class="axis">+10.2% · -50% PCIe (154 GB)</text>
+<rect x="358.5" y="644" width="214.3" height="9" rx="2" fill="#64748b"/>
+<rect x="358.5" y="657" width="236.1" height="11" rx="2" fill="#2dd4bf"/>
+<text x="358.5" y="688" class="mono">DS4_FAT_RING=4096</text>
+<text x="358.5" y="703" class="mono">DS4_CHUNK_AUTO=1</text>
+<text x="358.5" y="718" class="mono">MAYA_IQ_DN_PAIR=1</text>
+<text x="358.5" y="733" class="mono">DS4_YOCO_FLOW=1</text>
+<rect x="647.0" y="574" width="286.5" height="178" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="647.0" y="574" width="286.5" height="4" rx="2" fill="#fbbf24"/>
+<text x="659.0" y="598" class="h3">EXL3 2.9bpw · 1K Short Prompt</text>
+<text x="659.0" y="618" class="val" fill="#fbbf24" style="font-size:13px">76.1 → 164.7 tok/s</text>
+<text x="659.0" y="634" class="axis">2.16× faster (13.5s → 6.24s)</text>
+<rect x="659.0" y="644" width="105.1" height="9" rx="2" fill="#64748b"/>
+<rect x="659.0" y="657" width="227.5" height="11" rx="2" fill="#fbbf24"/>
+<text x="659.0" y="688" class="mono">DS4_CHUNK_MIN=64</text>
+<text x="659.0" y="703" class="mono">DS4_YOCO_MIN=1</text>
+<text x="659.0" y="718" class="mono">DS4_YOCO_CUT_ROWS=1</text>
+<text x="659.0" y="733" class="mono">DS4_PREFILL_CPU_CHEAP=1</text>
+<rect x="947.5" y="574" width="286.5" height="178" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="947.5" y="574" width="286.5" height="4" rx="2" fill="#38bdf8"/>
+<text x="959.5" y="598" class="h3">EXL3 2.9bpw · 100K Long Prompt</text>
+<text x="959.5" y="618" class="val" fill="#38bdf8" style="font-size:13px">725 → 1,365 tok/s</text>
+<text x="959.5" y="634" class="axis">1.88× faster (0 disk stalls)</text>
+<rect x="959.5" y="644" width="126.9" height="9" rx="2" fill="#64748b"/>
+<rect x="959.5" y="657" width="238.9" height="11" rx="2" fill="#38bdf8"/>
+<text x="959.5" y="688" class="mono">--mmap-experts off</text>
+<text x="959.5" y="703" class="mono">pin_scales (6 GB mlock)</text>
+<text x="959.5" y="718" class="mono">DS4_ENGRAM_CACHE_MB=20480</text>
+<text x="959.5" y="733" class="mono">DS4_EXL3_LEND=3</text>
+<line x1="28" y1="790" x2="1252" y2="790" stroke="#1e293b" stroke-width="1"/>
+<text x="28" y="808" class="axis">Note: 150K EXL3 2.9bpw (1,031 tok/s) used an earlier 8 GiB Engram cache on diverse repo text; 100K (1,365 tok/s) &amp; 450K (1,170 tok/s) used 20 GiB cache + pin_scales.</text>
+<text x="28" y="825" class="credit">Benchmarks &amp; optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya</text>
+</svg>
