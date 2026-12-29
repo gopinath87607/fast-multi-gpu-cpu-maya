@@ -16702,12 +16702,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             return env_f("DS4_EXL3_DIRECT_SWAPS", 0) != 0 || env_f("DS4_EXL3_DIRECT_SWAPS_PP", 0) != 0 ||
                    env_f("DS4_GGUF_DIRECT_SWAPS", 0) != 0;
         }();
-        const bool direct_ok = direct_mx && copy_mode && NH == 1 && cp_dma && l.nm == 1 &&
+        const bool direct_ok = direct_mx && copy_mode && cp_dma && l.nm == 1 &&
                                !l.ram.empty() && l.ram[(size_t) sw.in] >= 0 &&
-                               cp_lay[(size_t) l.il][3] == l.blob &&
-                               cp_lay[(size_t) l.il][0] == l.lay.trellis[0] &&
-                               cp_lay[(size_t) l.il][1] == l.lay.trellis[1] &&
-                               cp_lay[(size_t) l.il][2] == l.lay.trellis[2];
+                               (NH > 1 || (cp_lay[(size_t) l.il][3] == l.blob &&
+                                           cp_lay[(size_t) l.il][0] == l.lay.trellis[0] &&
+                                           cp_lay[(size_t) l.il][1] == l.lay.trellis[1] &&
+                                           cp_lay[(size_t) l.il][2] == l.lay.trellis[2]));
         bool ok = false;
         if (direct_ok) {
             const int di = l.dev;
@@ -16719,16 +16719,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             ok = cudaSetDevice(devs[(size_t) di].id) == cudaSuccess;
             if (ok) {
                 copy_after_idle(di, cs);
-                const uint8_t* src = ram_part[(size_t) l.ram[(size_t) sw.in]][0];
-                ok = cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), src, l.blob,
-                                     cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                ok = x3s_enqueue_h2d(l, sw.in, sat(l, l, l.spare_vram, l.blob), cs);
             }
             if (ok && sw.ram >= 0) {
                 const bool ro_pin = tri_of(ds4_env("DS4_COPY_PIN_RO")) == 1;
                 if (!ro_pin) {
-                    uint8_t* dst = ram_part[(size_t) sw.ram][0];
-                    const bool got = cudaMemcpyAsync(dst, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
-                                                     cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                    const bool got = x3s_enqueue_d2h(l, sw.ram, sat(l, l, l.slot[(size_t) sw.out], l.blob), cs) &&
                                      cudaStreamSynchronize(cs) == cudaSuccess;
                     if (!got) sw.ram = -1;
                 } else {
@@ -16794,8 +16790,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             for (int m = 0; m < l.nm && ok; ++m) {
                 const Layer& x = member(l, m);
                 ok = cudaSetDevice(devs[(size_t) x.dev].id) == cudaSuccess;
-                if (ok) ok = cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), sat(l, x, l.spare_vram, unit(x)), unit(x),
-                                        cudaMemcpyDeviceToHost) == cudaSuccess;
+                cudaStream_t cs = copy_st[(size_t) x.dev];
+                if (ok) ok = cudaMemcpyAsync(l.nm > 1 ? h.data() : dev.data(), sat(l, x, l.spare_vram, unit(x)), unit(x),
+                                             cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                             cudaStreamSynchronize(cs) == cudaSuccess;
                 if (ok && l.nm > 1) half_to_blob(l, h.data(), m, dev.data());
             }
             ok = ok && read_mx_file(l, sw.in, file.data());
@@ -20949,6 +20947,25 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         return true;
     }
+    // Enqueue async D2H copy of contiguous VRAM src_vram into pinned RAM slot ram_slot (NH=1 or NH>1 NUMA halves).
+    bool x3s_enqueue_d2h(const Layer& l, int ram_slot, const uint8_t* src_vram, cudaStream_t st) const {
+        if (l.lay.fmt != gg::kFmtMXFP4 || !copy_mode || !cp_dma || ram_slot < 0 ||
+            (size_t) ram_slot >= ram_part.size())
+            return false;
+        if (NH == 1)
+            return cudaMemcpyAsync(ram_part[(size_t) ram_slot][0], src_vram, l.blob,
+                                   cudaMemcpyDeviceToHost, st) == cudaSuccess;
+        for (int r = 0; r < 3; ++r) {
+            const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+            for (int X = 0; X < NH; ++X) {
+                if (cudaMemcpyAsync(ram_part[(size_t) ram_slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r],
+                                    src_vram + l.lay.trellis[r] + (size_t) X * nb,
+                                    nb, cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                    return false;
+            }
+        }
+        return true;
+    }
     static size_t x3s_blob_bytes(const Layer& l) {
         return l.lay.fmt == gg::kFmtMXFP4 ? l.blob : l.hl.bytes;
     }
@@ -20983,6 +21000,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (NH == 1) {
                     match = match && cp_lay[i][3] == l.blob;
                     for (int r = 0; r < 3 && match; ++r) match = cp_lay[i][(size_t) r] == l.lay.trellis[r];
+                } else {
+                    match = match && 3 * NH <= x3s::kPeerSegs;
+                    for (int r = 0; r < 3 && match; ++r) {
+                        const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                        match = (nb & 15u) == 0u && (l.lay.trellis[r] & 15u) == 0u && (cp_lay[i][(size_t) r] & 15u) == 0u;
+                    }
                 }
                 if (!match) {
                     err = "DS4_EXL3_STREAM: GGUF layer " + std::to_string(l.il) + " host/device blob layout mismatch";
@@ -21064,12 +21087,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (x3s_zero) x3s_ce = 0;
         if (pk.gguf && NH > 1) {
             // With NH>1 (e.g. DS4_COPY_NUMA=2), GGUF host experts are split by row halves across NUMA nodes:
-            // Copy Engine transfers (CE prefetch and CE on-demand/peer DMA) assemble them straight into VRAM via
-            // x3s_enqueue_h2d(), while SM-pull requires contiguous NH=1 blobs.
+            // - Next-layer CE prefetch uses x3s_enqueue_h2d() (3*NH async H2D copies on OD.cst).
+            // - Cooperative peer streaming (mode=2) supports BOTH CE=0 segmented SM-pull (peer_pull_ring_kernel
+            //   assembling 3*NH segments into peer VRAM, keeping LAZY=1 deadlock-free & full VRAM slots) AND CE=1/2.
+            // - On-demand owner SM-pull (owner_max>0 with CE=0) and zero-copy require contiguous NH=1 blobs.
             const bool sm_owner = x3s_owner_max > 0 && !(x3s_ce == 1 || x3s_ce == 3);
-            const bool sm_peer = x3s_mode == 2 && x3s_peer_max > 0 && !(x3s_ce == 1 || x3s_ce == 2);
-            if (x3s_zero || sm_owner || sm_peer) {
-                err = "DS4_EXL3_STREAM with GGUF NH>1 requires Copy Engine mode (e.g. DS4_EXL3_STREAM=1 DS4_EXL3_STREAM_MAX=0 DS4_EXL3_PREFETCH=2,1,1,2, or DS4_EXL3_STREAM_CE=1/2)";
+            if (x3s_zero || sm_owner || 3 * NH > x3s::kPeerSegs) {
+                err = "DS4_EXL3_STREAM with GGUF NH>1 requires owner_max=0 (or CE=1/3) and NH<=4; mode=2 CE=0 segmented SM-pull peers + CE prefetch are supported";
                 return false;
             }
         }
@@ -21235,13 +21259,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     }
                     if (best_ms < 1e20) {
                         const double meas = std::max(2.0, std::min(28.0, ((double) probe_sz / 1e6) / best_ms));
+                        const double peer_init = (x3s_ce == 0) ? std::max(2.5, meas * 0.55) : meas;
                         XD.sm_gbps = meas * 0.85;
-                        XD.dma_gbps = meas;
-                        XD.dma_gbps_loc = meas;
-                        XD.dma_gbps_rem = meas * 0.85;
+                        XD.dma_gbps = peer_init;
+                        XD.dma_gbps_loc = peer_init;
+                        XD.dma_gbps_rem = peer_init * 0.85;
                         XD.pf_wire_gbps = meas;
-                        std::fprintf(stderr, "ds4: sail() CUDA%d live PCIe H2D = %.2f GB/s (%.2f ms / %.1f MB)\n",
-                                     d.id, meas, best_ms, (double) probe_sz / 1e6);
+                        std::fprintf(stderr, "ds4: sail() CUDA%d live PCIe H2D = %.2f GB/s (%.2f ms / %.1f MB; peer_init=%.2f)\n",
+                                     d.id, meas, best_ms, (double) probe_sz / 1e6, peer_init);
                     }
                 }
                 if (p_dev) cudaFree(p_dev);
@@ -21511,16 +21536,44 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             J.n_ex = (unsigned) n_peer[di];
             J.bytes = (unsigned) l_bytes;
             J.T = (unsigned) T;
+            J.n_seg = 0u;
             for (int ks = 0; ks < x3s::kPeerSlots; ++ks) J.src[ks] = 0ull;
             J.x_host = &r.x[0][0];
             PD.tmask[rslot] = 0u;
             PD.last_p_local[rslot] = (l.host_numa >= 0 && PD.numa_node == l.host_numa) ? 1u : 0u;
             if (n_peer[di] > 0) {
                 for (int e = 0; e < ne; ++e) { J.plan_h[e] = 0ull; J.rw_h[e] = 0.0f; }
-                for (int j = 0; j < n; ++j) {
-                    if (assign[j] == di) {
-                        peer_exp[di][slot_of[j]] = ex[j];
-                        J.src[slot_of[j]] = (unsigned long long) x3s_host_ptr(l, ex[j]);
+                const bool seg_peer = l.lay.fmt == gg::kFmtMXFP4 && NH > 1;
+                if (seg_peer) {
+                    J.n_seg = (unsigned) (3 * NH);
+                    for (int rm = 0; rm < 3; ++rm) {
+                        const size_t nb = (size_t) (mx_n(rm) / NH) * mx_row_b(l, rm);
+                        for (int X = 0; X < NH; ++X) {
+                            const int seg = rm * NH + X;
+                            J.seg_dst_off[seg] = (unsigned) (l.lay.trellis[rm] + (size_t) X * nb);
+                            J.seg_bytes[seg] = (unsigned) nb;
+                        }
+                    }
+                    for (int j = 0; j < n; ++j) {
+                        if (assign[j] == di) {
+                            const int sl = slot_of[j];
+                            const int rs = l.ram[(size_t) ex[j]];
+                            peer_exp[di][sl] = ex[j];
+                            for (int rm = 0; rm < 3; ++rm) {
+                                for (int X = 0; X < NH; ++X) {
+                                    const int seg = rm * NH + X;
+                                    J.seg_src[sl][seg] = (unsigned long long) (ram_part[(size_t) rs][(size_t) X] +
+                                                                               cp_lay[(size_t) l.il][(size_t) rm]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (int j = 0; j < n; ++j) {
+                        if (assign[j] == di) {
+                            peer_exp[di][slot_of[j]] = ex[j];
+                            J.src[slot_of[j]] = (unsigned long long) x3s_host_ptr(l, ex[j]);
+                        }
                     }
                 }
                 pex_total += n_peer[di];

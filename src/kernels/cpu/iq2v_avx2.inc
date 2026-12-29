@@ -6,6 +6,14 @@
 
 namespace IQ2A_NS {
 
+IQ2A_ATTR IQ2V_FI float h2f_tier(uint16_t h) {
+#if defined(IQ2A_F16C) && IQ2A_F16C
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+#else
+    return h2f(h);
+#endif
+}
+
 struct K2 {
     __m256i keep0, m1, keep1, m2, k0f, pt, tsh, bitsel, k7f, one, one16;
     IQ2A_ATTR K2() {
@@ -188,6 +196,9 @@ IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
+#if defined(IQ2A_F16C) && IQ2A_F16C
+        _mm_prefetch((const char*) (blk + 768), _MM_HINT_T0);
+#endif
         const __m256i Z = nZ;
         const uint16_t* ix = ix2[b & 1];
         nZ = prep2s(K, b + 1 < nbt ? blk + BB : blk, ix2[(b + 1) & 1]);
@@ -202,7 +213,7 @@ IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
         chunk2s<5, NT>(K, blk, ix, Z, y, i, sumi);
         chunk2s<6, NT>(K, blk, ix, Z, y, i, sumi);
         chunk2s<7, NT>(K, blk, ix, Z, y, i, sumi);
-        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        const float dx = h2f_tier((uint16_t) (blk[0] | (blk[1] << 8)));
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
@@ -217,8 +228,143 @@ IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
     }
 }
 
+#if defined(IQ2A_F16C) && IQ2A_F16C
+// ---- IQ2_XXS form 4 (AVX2+F16C): fused L1 scale table (kT.sc32, zero stack store-forwarding) + F16C + prefetch
+IQ2A_ATTR IQ2V_FI __m256i prep2_nosc(const K2& K, const uint8_t* qs) {
+    const __m256i A = _mm256_loadu_si256((const __m256i*) qs), B = _mm256_loadu_si256((const __m256i*) (qs + 32));
+    const __m256i W = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(A), _mm256_castsi256_ps(B), 0xDD));
+    const __m256i v = _mm256_or_si256(_mm256_and_si256(W, K.keep0), _mm256_slli_epi32(_mm256_and_si256(W, K.m1), 2));
+    const __m256i f = _mm256_or_si256(_mm256_and_si256(v, K.keep1), _mm256_slli_epi32(_mm256_and_si256(v, K.m2), 1));
+    const __m256i s = _mm256_or_si256(f, _mm256_shuffle_epi8(K.pt, _mm256_and_si256(_mm256_xor_si256(f, _mm256_srli_epi16(f, 4)), K.k0f)));
+    return _mm256_permute4x64_epi64(_mm256_shuffle_epi8(s, K.tsh), 0xD8);
+}
+template <int C, int NT>
+IQ2A_ATTR IQ2V_FI void chunk2_sc32(const K2& K, const uint8_t* qs, __m256i T, const block_q8_K* const* y, int i, __m256i* sumi) {
+    const uint8_t* q = qs + 8 * C;
+    const __m256i g = tab4(iq2xxs_grid, q[0], q[1], q[2], q[3]);
+    const __m256i S = _mm256_shuffle_epi8(T, _mm256_load_si256((const __m256i*) kT.ctrl[C]));
+    const __m256i x = _mm256_add_epi8(_mm256_and_si256(S, K.bitsel), K.k7f);
+    const __m256i cv = _mm256_load_si256((const __m256i*) kT.sc32[q[7] >> 4]);
+    for (int t = 0; t < NT; ++t) {
+        const __m256i d = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * C)), x));
+        __m256i& s = sumi[2 * t + (C & 1)];
+#if IQ2A_VNNI
+        s = _mm256_dpwssd_avx_epi32(s, d, cv);
+#else
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(d, cv));
+#endif
+    }
+}
+template <int NT>
+IQ2A_ATTR void rows2_sc32(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const K2 K;
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq2_xxs);
+    __m256i nT = prep2_nosc(K, blk + 2);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) (blk + 768), _MM_HINT_T0);
+        const __m256i T = nT;
+        const uint8_t* qs = blk + 2;
+        nT = prep2_nosc(K, b + 1 < nbt ? qs + BB : qs);
+        __m256i sumi[2 * NT];
+        for (int t = 0; t < 2 * NT; ++t) sumi[t] = _mm256_setzero_si256();
+        chunk2_sc32<0, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<1, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<2, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<3, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<4, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<5, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<6, NT>(K, qs, T, y, i, sumi);
+        chunk2_sc32<7, NT>(K, qs, T, y, i, sumi);
+        const float dx = h2f_tier((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                      _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+// ---- IQ2_XS form 21 (AVX2+F16C): streaming block loop + vpaddb(0x7F) signs + kT.sc16_pair + tab4 + F16C + prefetch
+template <int NT>
+IQ2A_ATTR void rows2xs(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const __m256i bitsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i k7f = _mm256_set1_epi8(0x7F);
+    const __m256i shev = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2,
+                                          4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6);
+    const __m256i shod = _mm256_setr_epi8(8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10,
+                                          12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14, 14, 14);
+    const __m256i bhelp = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq2_xs);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) (blk + 768), _MM_HINT_T0);
+        __m256i sumi[2 * NT];
+        for (int t = 0; t < 2 * NT; ++t) sumi[t] = _mm256_setzero_si256();
+        for (int jj = 0; jj < 2; ++jj) {
+            const __m256i q2 = _mm256_loadu_si256((const __m256i*) (blk + 2 + 32 * jj));
+            const __m256i p7 = _mm256_srli_epi16(q2, 9);
+            const __m256i fsb = _mm256_or_si256(p7, _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, _mm256_srli_epi16(q2, 13))));
+            const __m256i s01 = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(fsb));
+            const __m256i s23 = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(fsb, 1));
+            for (int h = 0; h < 4; ++h) {
+                const int H = 4 * jj + h;
+                const uint8_t* gi = blk + 2 + 32 * jj + 8 * h;
+                uint16_t v0, v1, v2, v3;
+                std::memcpy(&v0, gi, 2); std::memcpy(&v1, gi + 2, 2);
+                std::memcpy(&v2, gi + 4, 2); std::memcpy(&v3, gi + 6, 2);
+                const __m256i g = tab4(iq2xs_grid, v0 & 511u, v1 & 511u, v2 & 511u, v3 & 511u);
+                const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
+                const __m256i sgn = _mm256_add_epi8(_mm256_and_si256(sb, bitsel), k7f);
+                const __m256i sc = _mm256_load_si256((const __m256i*) kT.sc16_pair[blk[66 + H]]);
+                const int off = 128 * jj + 32 * h;
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i d = _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + off)), sgn));
+                    __m256i& s = sumi[2 * t + (h & 1)];
+#if IQ2A_VNNI
+                    s = _mm256_dpwssd_avx_epi32(s, d, sc);
+#else
+                    s = _mm256_add_epi32(s, _mm256_madd_epi16(d, sc));
+#endif
+                }
+            }
+        }
+        const float dx = h2f_tier((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
+                                      _mm256_cvtepi32_ps(_mm256_add_epi32(sumi[2 * t], sumi[2 * t + 1])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+#endif
+
 }  // namespace IQ2A_NS
 
 #undef IQ2A_NS
 #undef IQ2A_ATTR
 #undef IQ2A_VNNI
+#undef IQ2A_F16C

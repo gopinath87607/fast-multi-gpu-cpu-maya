@@ -240,6 +240,7 @@ inline void fetch_win(Pull* ring, int ring_n, unsigned seq, unsigned* dflag, uin
 // serve_lane fills PeerPull[seq % kRing] (pure host memory writes + release fence) BEFORE running
 // cpu_experts, and waits on *hdone == seq after cpu_experts finishes.
 constexpr int kPeerSlots = 4;  // max streamed experts per peer GPU per layer window
+constexpr int kPeerSegs = 12;  // max host segments per expert (3 matrices x up to NH=4 NUMA parts)
 
 struct PeerPull {
     unsigned seq;
@@ -247,7 +248,11 @@ struct PeerPull {
     unsigned n_ex;
     unsigned bytes;
     unsigned T;
+    unsigned n_seg;                                // <=1: contiguous src[slot]; >1: segmented NH>1 GGUF
     unsigned long long src[kPeerSlots];
+    unsigned long long seg_src[kPeerSlots][kPeerSegs];
+    unsigned seg_dst_off[kPeerSegs];
+    unsigned seg_bytes[kPeerSegs];
     unsigned long long plan_h[kEnt];
     float rw_h[kEnt];
     const float* x_host;
@@ -263,7 +268,10 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
                                                              float* rw_dev, unsigned* bad,
                                                              unsigned long long wait_ns) {
     __shared__ unsigned long long s_src[kPeerSlots];
-    __shared__ unsigned s_n, s_bytes, s_T;
+    __shared__ unsigned long long s_seg_src[kPeerSegs];
+    __shared__ unsigned s_seg_dst[kPeerSegs];
+    __shared__ unsigned s_seg_bytes[kPeerSegs];
+    __shared__ unsigned s_n, s_bytes, s_T, s_n_seg;
     __shared__ const float* s_x;
     __shared__ int s_ok;
 
@@ -307,8 +315,14 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
         s_n = vp->n_ex;
         s_bytes = vp->bytes;
         s_T = vp->T;
+        const unsigned ns = vp->n_seg;
+        s_n_seg = ns <= (unsigned) kPeerSegs ? ns : (unsigned) kPeerSegs;
         for (int i = 0; i < kPeerSlots; ++i) s_src[i] = vp->src[i];
         s_x = (const float*) vp->x_host;
+    }
+    if (tid < kPeerSegs) {
+        s_seg_dst[tid] = vp->seg_dst_off[tid];
+        s_seg_bytes[tid] = vp->seg_bytes[tid];
     }
     __syncthreads();
 
@@ -319,20 +333,47 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
         for (size_t j = gid; j < ne; j += gstr) plan_dev[j] = 0ull;
         return;
     }
-    for (unsigned i = 0; i < s_n && i < (unsigned) kPeerSlots; ++i) {
-        if (s_src[i] == 0ull || s_bytes == 0u) continue;
-        const uint4* s4 = (const uint4*) s_src[i];
-        uint4* d4 = (uint4*) (pvram + (size_t) i * stride);
-        const size_t n16 = ((size_t) s_bytes + 15u) >> 4;
-        size_t j = gid;
-        for (; j + 3 * gstr < n16; j += 4 * gstr) {
-            const uint4 a = s4[j], b = s4[j + gstr], c = s4[j + 2 * gstr], d = s4[j + 3 * gstr];
-            d4[j] = a;
-            d4[j + gstr] = b;
-            d4[j + 2 * gstr] = c;
-            d4[j + 3 * gstr] = d;
+    if (s_n_seg > 1u) {
+        // Segmented NH>1 GGUF SM-pull: assemble 3 matrices x NH NUMA halves straight into contiguous peer VRAM
+        for (unsigned i = 0; i < s_n && i < (unsigned) kPeerSlots; ++i) {
+            if (tid < (int) s_n_seg) s_seg_src[tid] = vp->seg_src[i][tid];
+            __syncthreads();
+            uint8_t* dst_base = pvram + (size_t) i * stride;
+            for (unsigned g = 0; g < s_n_seg; ++g) {
+                const unsigned long long sp = s_seg_src[g];
+                const unsigned sb = s_seg_bytes[g];
+                if (sp == 0ull || sb == 0u) continue;
+                const uint4* s4 = (const uint4*) sp;
+                uint4* d4 = (uint4*) (dst_base + (size_t) s_seg_dst[g]);
+                const size_t n16 = (size_t) sb >> 4;
+                size_t j = gid;
+                for (; j + 3 * gstr < n16; j += 4 * gstr) {
+                    const uint4 a = s4[j], b = s4[j + gstr], c = s4[j + 2 * gstr], d = s4[j + 3 * gstr];
+                    d4[j] = a;
+                    d4[j + gstr] = b;
+                    d4[j + 2 * gstr] = c;
+                    d4[j + 3 * gstr] = d;
+                }
+                for (; j < n16; j += gstr) d4[j] = s4[j];
+            }
+            __syncthreads();
         }
-        for (; j < n16; j += gstr) d4[j] = s4[j];
+    } else {
+        for (unsigned i = 0; i < s_n && i < (unsigned) kPeerSlots; ++i) {
+            if (s_src[i] == 0ull || s_bytes == 0u) continue;
+            const uint4* s4 = (const uint4*) s_src[i];
+            uint4* d4 = (uint4*) (pvram + (size_t) i * stride);
+            const size_t n16 = ((size_t) s_bytes + 15u) >> 4;
+            size_t j = gid;
+            for (; j + 3 * gstr < n16; j += 4 * gstr) {
+                const uint4 a = s4[j], b = s4[j + gstr], c = s4[j + 2 * gstr], d = s4[j + 3 * gstr];
+                d4[j] = a;
+                d4[j + gstr] = b;
+                d4[j + 2 * gstr] = c;
+                d4[j + 3 * gstr] = d;
+            }
+            for (; j < n16; j += gstr) d4[j] = s4[j];
+        }
     }
     if (s_x != nullptr) {
         const size_t d4n = (size_t) D >> 2;

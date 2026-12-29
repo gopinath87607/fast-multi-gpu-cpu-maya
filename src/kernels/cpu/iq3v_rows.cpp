@@ -113,13 +113,21 @@ inline void scales4(const uint8_t* blk, int32_t* scs) {
 
 struct Tabs {
     alignas(64) uint8_t ctrl3[8][32];   // IQ3_XXS chunk c: its four sign bytes over its 8-value groups (vpshufb of T)
+    alignas(64) int16_t sc32[16][16];   // 512 B: 2 s + 1 across 16 int16 lanes (fused memory operand for vpmaddwd)
+    alignas(64) uint32_t qh256[256][8]; // 8 KB: IQ3_S qh byte -> 8 x {0, 256} for 9-bit grid index
+    alignas(64) uint8_t smask[32];      // IQ3_S 32-bit sign byte broadcast mask
     alignas(64) uint8_t bit[64];        // form 5: a pair's byte b <- bit 8 (group) + (value) of its chunk's qword
     alignas(64) uint8_t sc[4][64];      // form 5: pair p's scales (word w <- the low word of chunk 2 p + w / 16)
     alignas(64) uint8_t fld[64];        // form 5: vpmultishiftqb's offsets of a word's four 7-bit fields
     alignas(64) uint16_t pidx[2][32];   // form 5: a 64-value group h: output qword m <- codes 16 h + 2 m, + 1
     alignas(64) uint8_t qsi[4][64];     // Q4X AVX-512, pair p: byte b <- scale 2 p + b / 32
     alignas(64) uint16_t isi[4][32];    // IQ4_XS AVX-512, pair p: word w <- scale 2 p + w / 16
-    constexpr Tabs() : ctrl3(), bit(), sc(), fld(), pidx(), qsi(), isi() {
+    constexpr Tabs() : ctrl3(), sc32(), qh256(), smask(), bit(), sc(), fld(), pidx(), qsi(), isi() {
+        for (int s = 0; s < 16; ++s)
+            for (int k = 0; k < 16; ++k) sc32[s][k] = (int16_t) (2 * s + 1);
+        for (int h = 0; h < 256; ++h)
+            for (int k = 0; k < 8; ++k) qh256[h][k] = ((h >> k) & 1) ? 256u : 0u;
+        for (int b = 0; b < 32; ++b) smask[b] = (uint8_t) (b >> 3);
         for (int c = 0; c < 8; ++c)
             for (int b = 0; b < 32; ++b) ctrl3[c][b] = (uint8_t) (2 * c + ((b & 15) < 8 ? 0 : 1));
         for (int b = 0; b < 64; ++b) {
@@ -206,11 +214,23 @@ const Nibs3S& nibs3s() {
 #define IQ3A_NS a2
 #define IQ3A_ATTR IQX_TARGET("avx2,fma")
 #define IQ3A_VNNI 0
+#define IQ3A_F16C 0
+#include "iq3v_avx2.inc"
+#define IQ3A_NS a2f
+#define IQ3A_ATTR IQX_TARGET("avx2,fma,f16c")
+#define IQ3A_VNNI 0
+#define IQ3A_F16C 1
 #include "iq3v_avx2.inc"
 #if defined(IQ3V_AVXVNNI)
 #define IQ3A_NS a2v
 #define IQ3A_ATTR IQX_TARGET("avx2,fma,avxvnni")
 #define IQ3A_VNNI 1
+#define IQ3A_F16C 0
+#include "iq3v_avx2.inc"
+#define IQ3A_NS a2vf
+#define IQ3A_ATTR IQX_TARGET("avx2,fma,f16c,avxvnni")
+#define IQ3A_VNNI 1
+#define IQ3A_F16C 1
 #include "iq3v_avx2.inc"
 #endif
 #endif
@@ -511,6 +531,7 @@ void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* c
     if (f == 0) {
         switch (v) {
             case 5: return IQ3V_ZROWS(rows3z);
+            case 6: return a2f::rows3g_opt<NT>(w, rb, nb, y, o, r0, r1);
 #if defined(IQ3V_AVXVNNI)
             case 2: return a2v::rows3g<NT>(w, rb, nb, y, o, r0, r1);
             case 4: return a2v::rows3b<NT>(w, rb, nb, y, o, r0, r1);
@@ -528,6 +549,10 @@ void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* c
     }
     if (f == 3) {
         if (v == 1) return IQ3V_ZROWS(rows3sz);
+#if defined(IQ3V_AVXVNNI)
+        if (v == 3) return a2vf::rows3s_a2<NT>(w, rb, nb, y, o, r0, r1);
+#endif
+        if (v == 2) return a2f::rows3s_a2<NT>(w, rb, nb, y, o, r0, r1);
         return;
     }
     if (v == 3) return IQ3V_ZROWS(rowsqz);
@@ -564,7 +589,8 @@ void rows_iq3xxs(int v, const uint8_t* w, size_t rb, int n, const void* const* a
 }
 void rows_iq3s(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                int r1) {
-    if (v != 1 || !nibs3s().ok) return;   // (the caller's check fails on these rows then)
+    if (v == 1 && !nibs3s().ok) return;   // (the caller's check fails on these rows then)
+    if (v < 1 || v > 3) return;
     rows_f(3, v, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq4xs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,

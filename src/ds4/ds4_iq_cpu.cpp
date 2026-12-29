@@ -989,9 +989,10 @@ bool g_iq1m_fma = true;   // IQ1_M's last step one FMA (gcc's build of ggml-cpu)
 #define IQX_POP 1
 #include "ds4_iq512_kern.inc"
 bool g_x512_18 = false;   // IQ3_XXS on these rows rather than the ones above (own())
-// IQ2_XXS's / IQ2_S's second-generation rows (maya/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the rows
-// above), and whether a call of several tokens takes it on an AVX-512 CPU too (else the native lane's AVX-512 rows)
-int g_iq2v = 0, g_iq2sv = 0;
+// IQ2_XXS's / IQ2_S's / IQ2_XS's second-generation rows (maya/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the
+// rows above), and whether a call of several tokens takes it on an AVX-512 CPU too (else the native lane's AVX-512 rows)
+int g_iq2v = 0, g_iq2sv = 0, g_iq2xsv = 0;
+int g_iq2xsv_from = 1 << 30;
 bool g_iq2v_multi = false, g_iq2sv_multi = false;
 // IQ3_XXS's / IQ4_XS's second-generation rows (maya/kernels/cpu/iq3v_rows.hpp): the form own() took (0: IQ3_XXS the
 // rows above, IQ4_XS the native lane's), and whether a call of several tokens takes it too (else those rows)
@@ -1261,7 +1262,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
     }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
-    if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ2_XS) {
+        if (g_iq2xsv > 0) return kc::iq2v::rows(20 + g_iq2xsv, w, rb, n, act, nt, out, r0, r1);
+        return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ1_M) return x512_rows<29>(w, rb, n, act, nt, out, r0, r1);
 #endif
     (void) type, (void) w, (void) rb, (void) n, (void) act, (void) nt, (void) out, (void) r0, (void) r1;
@@ -1434,6 +1438,7 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
     const bool keep = gflag != nullptr && *gflag;
     if (gflag != nullptr) *gflag = variant == 2;
     int* gv = type == GGML_TYPE_IQ2_XXS ? &g_iq2v : type == GGML_TYPE_IQ2_S ? &g_iq2sv :
+              type == GGML_TYPE_IQ2_XS ? &g_iq2xsv :
               type == GGML_TYPE_IQ3_XXS ? &g_iq3v : type == GGML_TYPE_IQ3_S ? &g_iq3sv :
               type == GGML_TYPE_IQ4_XS ? &g_iq4v : nullptr;
     const int keep_v = gv != nullptr ? *gv : 0;   // (IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS: variant 2 + v = the second-
@@ -1703,7 +1708,7 @@ bool own(int type) {
     const char* a2v = std::getenv("DS4_IQ_AVX2");
     const bool avx2_off = a2v != nullptr && std::atoi(a2v) == 0;
     if (!allowed || ((k == 2 || k == 3) && isa().w512 && avx2_off && !force_avx2) || (k == 4 && !isa().f16c) ||
-        ((k == 5 || k == 6) && x512_from(type) == 0))
+        (k == 5 && x512_from(type) == 0 && !isa().f16c) || (k == 6 && x512_from(type) == 0))
         return false;
     static std::once_flag once[8];
     static bool ok[8];
@@ -1735,6 +1740,42 @@ bool own(int type) {
                 return;
             }
             g_x512_18 = false;   // (IQ3_XXS: the rows above, chosen as before)
+        }
+        if (k == 5) {   // (IQ2_XS on AVX2+F16C without AVX-512: iq2v form 21, exact + timed at 1 and 4 tokens)
+            static const bool v_on = [] {
+                const char* e = std::getenv("DS4_IQ2V");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            if (!v_on || !isa().f16c) return;
+            g_iq2xsv = 1;
+            const bool good_xs = own_check(type);
+            g_iq2xsv = 0;
+            if (!good_xs) return;
+            if (mode == 1) {
+                g_iq2xsv = 1;
+                g_iq2xsv_from = 1;
+                ok[k] = true;
+                return;
+            }
+            TvBuf big(type, (size_t) 64 << 20);
+            double tn1 = 1e30, tv1 = 1e30, tn4 = 1e30, tv4 = 1e30;
+            for (int it = 0; it < 4; ++it) {
+                tn1 = std::min(tn1, time_variant(type, 0, 1, &big));
+                tv1 = std::min(tv1, time_variant(type, 3, 1, &big));
+                tn4 = std::min(tn4, time_variant(type, 0, 4, &big));
+                tv4 = std::min(tv4, time_variant(type, 3, 4, &big));
+            }
+            if (tv1 < 0.98 * tn1 || tv4 < 0.92 * tn4) {
+                g_iq2xsv = 1;
+                g_iq2xsv_from = (tv1 <= tn1 * 1.01) ? 1 : 2;
+                ok[k] = true;
+            }
+            if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+                std::fprintf(stderr,
+                             "ds4: CPU lane iq2_xs rows (1 / 4 tokens): native %.0f / %.0f us, v1 %.0f / %.0f us -> %s\n",
+                             tn1, tn4, tv1, tv4,
+                             ok[k] ? (g_iq2xsv_from == 1 ? "ours (v1)" : "ours (v1, from 2 tokens)") : "native");
+            return;
         }
         const bool no_pdep = k == 4 && iq1_no_pdep();
         bool* gflag = k == 0 ? &g_gather18 : k == 1 ? &g_gather21 : k == 2 ? &g_ct16 : nullptr;   // (the second form)
@@ -1789,20 +1830,20 @@ bool own(int type) {
                 const char* e = std::getenv("DS4_IQ2V");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            bool vok[4] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
-                           v_on && isa().z512};
-            for (int v = 1; v <= 3; ++v)
+            bool vok[5] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
+                           v_on && isa().z512, v_on && isa().f16c};
+            for (int v = 1; v <= 4; ++v)
                 if (vok[v]) {
                     gv = v;
                     vok[v] = own_check(type);
                     gv = 0;
                 }
-            double tvs[4] = {1e30, 1e30, 1e30, 1e30};
+            double tvs[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
             for (int it = 0; it < 5; ++it)
-                for (int v = 1; v <= 3; ++v)
+                for (int v = 1; v <= 4; ++v)
                     if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, nt, &big));
             int best = 0;
-            for (int v = 1; v <= 3; ++v) {
+            for (int v = 1; v <= 4; ++v) {
                 if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
                 vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
@@ -1829,9 +1870,9 @@ bool own(int type) {
                 return e == nullptr || std::atoi(e) != 0;
             }();
             const bool vn = isa().vnni256 && kc::iq3v::vnni_form();
-            bool vok[6] = {false, v_on && isa().avx2, v_on && isa().avx2 && vn, v_on && isa().avx2,
-                           v_on && isa().avx2 && vn, v_on && isa().z512};
-            for (int v = 1; v <= 5; ++v)
+            bool vok[7] = {false, v_on && isa().avx2, v_on && isa().avx2 && vn, v_on && isa().avx2,
+                           v_on && isa().avx2 && vn, v_on && isa().z512, v_on && isa().f16c};
+            for (int v = 1; v <= 6; ++v)
                 if (vok[v]) {
                     g_iq3v = v;
                     g_iq3v_multi = true;
@@ -1839,12 +1880,12 @@ bool own(int type) {
                     g_iq3v = 0;
                     g_iq3v_multi = false;
                 }
-            double tvs[6] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
+            double tvs[7] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
             for (int it = 0; it < 5; ++it)
-                for (int v = 1; v <= 5; ++v)
+                for (int v = 1; v <= 6; ++v)
                     if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, nt, &big));
             int best = 0;
-            for (int v = 1; v <= 5; ++v) {
+            for (int v = 1; v <= 6; ++v) {
                 if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
                 vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
@@ -1864,37 +1905,42 @@ bool own(int type) {
                     g_iq3v_multi = true;   // (the rows above differ from ggml-cpu's dot here: the form for every call)
                 }
             }
-        } else if (k == 1) {   // (IQ3_S: second-generation AVX-512 VBMI+VNNI nibble-vpermi2b form, checked & timed)
-            static const bool v_on = [] {   // (DS4_IQ3SV=0: disable second-generation IQ3_S form)
+        } else if (k == 1) {   // (IQ3_S: second-generation forms: v1 AVX-512 VBMI+VNNI, v2 AVX2+F16C, v3 AVX-VNNI+F16C)
+            static const bool v_on = [] {   // (DS4_IQ3SV=0: disable second-generation IQ3_S forms)
                 const char* e = std::getenv("DS4_IQ3SV");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            bool vok1 = v_on && isa().z512;
-            if (vok1) {
-                g_iq3sv = 1;
-                g_iq3sv_multi = true;
-                vok1 = own_check(type);
-                g_iq3sv = 0;
-                g_iq3sv_multi = false;
+            const bool vn = isa().vnni256 && kc::iq3v::vnni_form();
+            bool vok[4] = {false, v_on && isa().z512, v_on && isa().f16c, v_on && isa().f16c && vn};
+            for (int v = 1; v <= 3; ++v)
+                if (vok[v]) {
+                    g_iq3sv = v;
+                    g_iq3sv_multi = true;
+                    vok[v] = own_check(type);
+                    g_iq3sv = 0;
+                    g_iq3sv_multi = false;
+                }
+            double tvs[4] = {1e30, 1e30, 1e30, 1e30};
+            for (int it = 0; it < 5; ++it)
+                for (int v = 1; v <= 3; ++v)
+                    if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, nt, &big));
+            int best = 0;
+            for (int v = 1; v <= 3; ++v) {
+                if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
+                vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
-            double tv1 = 1e30;
-            if (vok1) {
-                for (int it = 0; it < 5; ++it) tv1 = std::min(tv1, time_variant(type, 3, nt, &big));
-                tv = tv1;
-            }
-            vrep += " v1 " + (vok1 ? std::to_string((int) tv1) : std::string("-"));
-            if (vok1 && tv < std::min(tb, tg)) {
-                g_iq3sv = 1;
+            if (best > 0 && tv < std::min(tb, tg)) {
+                g_iq3sv = best;
                 const bool g2 = gflag != nullptr && *gflag;
                 if (g2 ? good_g : good) {
                     double to4 = 1e30, tv4 = 1e30;
                     for (int it = 0; it < 3; ++it) {
                         to4 = std::min(to4, time_variant(type, g2 ? 2 : 1, 4, &big));
-                        tv4 = std::min(tv4, time_variant(type, 3, 4, &big));
+                        tv4 = std::min(tv4, time_variant(type, 2 + best, 4, &big));
                     }
                     g_iq3sv_multi = tv4 < to4;
-                    vrep += " | 4 tokens: before " + std::to_string((int) to4) + " us, v1 " + std::to_string((int) tv4) +
-                            " us";
+                    vrep += " | 4 tokens: before " + std::to_string((int) to4) + " us, v" + std::to_string(best) + " " +
+                            std::to_string((int) tv4) + " us";
                 } else {
                     g_iq3sv_multi = true;
                 }
@@ -1930,6 +1976,7 @@ bool own_nt(int type, int nt) {
     if ((type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_S) && isa().w512 && nt > 1 &&
         !(type == GGML_TYPE_IQ2_XXS ? g_iq2v > 0 && g_iq2v_multi : g_iq2sv > 0 && g_iq2sv_multi))
         return false;
+    if (type == GGML_TYPE_IQ2_XS && g_iq2xsv > 0) return nt >= g_iq2xsv_from;
     return !x512_type(type) || nt >= x512_from(type);   // (IQ1_M on Zen 4: from 2 tokens)
 #else
     return own(type);

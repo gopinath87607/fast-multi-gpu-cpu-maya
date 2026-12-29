@@ -104,16 +104,22 @@ namespace {
 
 constexpr int kPos[8] = {0, 1, 4, 5, 2, 3, 6, 7};   // chunk c's place in the block's sign-word vector (shufps order)
 struct Tabs {
-    alignas(64) uint8_t ctrl[8][32];   // chunk c: its four sign bytes over its 8-value groups (vpshufb of T)
-    alignas(64) uint8_t hctl[4][32];   // place k of a lane: the high half of its dword over the lane (scales, form 2)
-    alignas(64) uint8_t bit[64];       // form 3: a pair's byte b <- bit 8 (group) + (value) of its chunk's qword
-    alignas(64) uint8_t sc[4][64];     // form 3: pair p's scales (word w <- the low word of chunk 2 p + w / 16)
-    alignas(64) uint8_t fld[64];       // form 3: vpmultishiftqb's offsets of the four 7-bit fields
-    alignas(64) uint8_t wctl[8][32];   // IQ2_S, chunk c: word c of each lane over the lane (its lo / hi scale)
-    alignas(64) uint16_t swi[4][32];   // IQ2_S form 3, pair p: word w <- scale 2 (2 p + w / 16) + (w % 16 >= 8)
-    alignas(64) uint8_t qhb[64];       // IQ2_S form 3: word b's high byte <- qh[b / 4]
-    alignas(64) uint16_t qhs[32];      // IQ2_S form 3: word b's shift (2 (b % 4))
-    constexpr Tabs() : ctrl(), hctl(), bit(), sc(), fld(), wctl(), swi(), qhb(), qhs() {
+    alignas(64) uint8_t ctrl[8][32];        // chunk c: its four sign bytes over its 8-value groups (vpshufb of T)
+    alignas(64) int16_t sc32[16][16];       // 512 B: 2 s + 1 across 16 int16 lanes (fused memory operand for vpmaddwd)
+    alignas(64) int16_t sc16_pair[256][16]; // 8 KB: IQ2_XS scale byte -> 8x(2*lo+1), 8x(2*hi+1)
+    alignas(64) uint8_t hctl[4][32];        // place k of a lane: the high half of its dword over the lane (scales, form 2)
+    alignas(64) uint8_t bit[64];            // form 3: a pair's byte b <- bit 8 (group) + (value) of its chunk's qword
+    alignas(64) uint8_t sc[4][64];          // form 3: pair p's scales (word w <- the low word of chunk 2 p + w / 16)
+    alignas(64) uint8_t fld[64];            // form 3: vpmultishiftqb's offsets of the four 7-bit fields
+    alignas(64) uint8_t wctl[8][32];        // IQ2_S, chunk c: word c of each lane over the lane (its lo / hi scale)
+    alignas(64) uint16_t swi[4][32];        // IQ2_S form 3, pair p: word w <- scale 2 (2 p + w / 16) + (w % 16 >= 8)
+    alignas(64) uint8_t qhb[64];            // IQ2_S form 3: word b's high byte <- qh[b / 4]
+    alignas(64) uint16_t qhs[32];           // IQ2_S form 3: word b's shift (2 (b % 4))
+    constexpr Tabs() : ctrl(), sc32(), sc16_pair(), hctl(), bit(), sc(), fld(), wctl(), swi(), qhb(), qhs() {
+        for (int s = 0; s < 16; ++s)
+            for (int k = 0; k < 16; ++k) sc32[s][k] = (int16_t) (2 * s + 1);
+        for (int k = 0; k < 256; ++k)
+            for (int l = 0; l < 16; ++l) sc16_pair[k][l] = (int16_t) (2 * ((l < 8 ? k : k >> 4) & 15) + 1);
         for (int c = 0; c < 8; ++c)
             for (int b = 0; b < 32; ++b) wctl[c][b] = (uint8_t) (2 * c + (b & 1));
         for (int p = 0; p < 4; ++p)
@@ -143,11 +149,18 @@ constexpr Tabs kT{};
 #define IQ2A_NS a2
 #define IQ2A_ATTR IQX_TARGET("avx2,fma")
 #define IQ2A_VNNI 0
+#define IQ2A_F16C 0
+#include "iq2v_avx2.inc"
+#define IQ2A_NS a2f
+#define IQ2A_ATTR IQX_TARGET("avx2,fma,f16c")
+#define IQ2A_VNNI 0
+#define IQ2A_F16C 1
 #include "iq2v_avx2.inc"
 #if defined(IQ2V_AVXVNNI)
 #define IQ2A_NS a2v
 #define IQ2A_ATTR IQX_TARGET("avx2,fma,avxvnni")
 #define IQ2A_VNNI 1
+#define IQ2A_F16C 0
 #include "iq2v_avx2.inc"
 #endif
 #endif
@@ -302,17 +315,22 @@ namespace {
 #define IQ2V_ZROWS(f) f<NT>(w, rb, nb, y, o, r0, r1)
 #endif
 
-// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-3 IQ2_XXS's forms, 11-13 IQ2_S's
+// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-4 IQ2_XXS, 11-14 IQ2_S, 21 IQ2_XS
 template <int NT>
 void pass(int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
+    if (v >= 21) {   // (IQ2_XS: 20 + its form)
+        return a2f::rows2xs<NT>(w, rb, nb, y, o, r0, r1);
+    }
     if (v >= 11) {   // (IQ2_S: 10 + its form)
         if (v == 13) return IQ2V_ZROWS(rowszs);
+        if (v == 14) return a2f::rows2s<NT>(w, rb, nb, y, o, r0, r1);
 #if defined(IQ2V_AVXVNNI)
         if (v == 12) return a2v::rows2s<NT>(w, rb, nb, y, o, r0, r1);
 #endif
         return a2::rows2s<NT>(w, rb, nb, y, o, r0, r1);
     }
     if (v == 3) return IQ2V_ZROWS(rowsz);
+    if (v == 4) return a2f::rows2_sc32<NT>(w, rb, nb, y, o, r0, r1);
 #if defined(IQ2V_AVXVNNI)
     if (v == 2) return a2v::rows2<NT, 0, 0>(w, rb, nb, y, o, r0, r1);
 #endif

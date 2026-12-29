@@ -4,10 +4,13 @@
 # Full lossless EXL3-parity optimization stack for RAM-pinned GGUF (--mmap-experts off,
 # dual-socket DS4_COPY_NUMA=2, DS4_MBIND_BIND=0): 4-GPU VRAM tail lending (DS4_EXL3_LEND=3 +
 # DS4_EXL3_LEND_AUTO=1), two-tier dynamic recent cache (DS4_RECENT=32 + DS4_RECENT_FIT=2,
-# 1,864 VRAM slots across 4 GPUs), NH=2 asynchronous next-layer Copy Engine prefetch
-# (DS4_EXL3_STREAM=1, DS4_EXL3_PREFETCH=2,1,1,2, READY_ONLY=1, T2=4, LAZY=1, SAIL=1),
-# 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped, DS4_DECODE_TRIM=15,
-# DS4_IQ2XXS_FAST=1, DS4_HUSH=1, DS4_INDEX_TC=1, and adaptive CPU+GPU prompt prefill.
+# 1,856 VRAM slots across 4 GPUs), NH=2 direct zero-copy static swaps (DS4_EXL3_DIRECT_SWAPS=1),
+# NH=2 segmented SM-pull cooperative all-GPU peer streaming (DS4_EXL3_STREAM=2, CE=0, LAZY=1,
+# FP16=1, PEER_MAX=1,1,1,1, AUTO=1, SAIL=1) + NH=2 asynchronous next-layer Copy Engine prefetch
+# (DS4_EXL3_PREFETCH=2,1,1,2, READY_ONLY=1, T2=4, BACKPRESSURE=2), Broadwell AVX-2+F16C fast IQ
+# kernels (IQ3_XXS v6, IQ3_S v2, IQ2_XXS v4, IQ2_S v4, IQ2_XS v1), GPU down_kernel PAIR
+# (MAYA_IQ_DN_PAIR=1), 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped,
+# DS4_DECODE_TRIM=15, DS4_HUSH=1, DS4_INDEX_TC=1, and adaptive CPU+GPU prompt prefill.
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 # Usage: tools/ds4/start-ds4-1214-q2kxl-1m-fast.sh
