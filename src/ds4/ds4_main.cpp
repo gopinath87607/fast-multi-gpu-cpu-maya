@@ -4421,6 +4421,14 @@ int main(int argc, char** argv) {
                          br.best_threads, br.best_gbps, br.peak_gbps);
         }
     }
+    if (const char* ct = std::getenv("DS4_CPU_THREADS_OVR"); ct && *ct) {
+        o.cpu_threads = std::max(1, std::atoi(ct));
+        std::fprintf(stderr, "ds4: DS4_CPU_THREADS_OVR=%d\n", o.cpu_threads);
+    }
+    if (const char* dc = std::getenv("DS4_DSPARK_CONF_OVR"); dc && *dc) {
+        o.dspark_conf = (float) std::atof(dc);
+        std::fprintf(stderr, "ds4: DS4_DSPARK_CONF_OVR=%.3f\n", o.dspark_conf);
+    }
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();

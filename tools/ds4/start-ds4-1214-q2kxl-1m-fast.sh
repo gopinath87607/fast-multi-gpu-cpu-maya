@@ -7,9 +7,14 @@
 # 1,856 VRAM slots across 4 GPUs), NH=2 direct zero-copy static swaps (DS4_EXL3_DIRECT_SWAPS=1),
 # NH=2 segmented SM-pull cooperative all-GPU peer streaming (DS4_EXL3_STREAM=2, CE=0, LAZY=1,
 # FP16=1, PEER_MAX=1,1,1,1, AUTO=1, SAIL=1) + NH=2 asynchronous next-layer Copy Engine prefetch
-# (DS4_EXL3_PREFETCH=2,1,1,2, READY_ONLY=1, T2=4, BACKPRESSURE=2), Broadwell AVX-2+F16C fast IQ
-# kernels (IQ3_XXS v6, IQ3_S v2, IQ2_XXS v4, IQ2_S v4, IQ2_XS v1), GPU down_kernel PAIR
-# (MAYA_IQ_DN_PAIR=1), 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped,
+# (DS4_EXL3_PREFETCH=2,1,1,2, MIN_TOK=2, READY_ONLY=1, T2=4, BACKPRESSURE=2), Broadwell AVX-2+F16C
+# dual-accumulator IQ kernels (IQ3_XXS v6, IQ3_S v2, IQ2_XXS v4, IQ2_S v4, IQ2_XS v1), GPU
+# down_kernel PAIR (MAYA_IQ_DN_PAIR=1), Ampere/Blackwell INT8+BF16 TensorCore dense GEMVs
+# (DS4_Q8MV_TC=2, DS4_BF16_TC=1), attention overlap + 120-launch/round kernel fusions
+# (DS4_HC_STREAM=0, MAYA_DS4_ATTN_OL=1, DS4_LATE_POST=1, DS4_HC_MIX_SPLIT=1, DS4_PUB_FOLD=1,
+# DS4_ROUTE_WARP=1), 4-GPU auto-chunked prefill + chunk-gated FP16 TC streamed experts
+# (DS4_CHUNK_AUTO=1, DS4_CHUNK_PER_GROUP=1, DS4_CHUNK_AUTO_MIN=1024, DS4_PREFILL_CPU_MAX_T=8384,
+# DS4_FAT_RING=4096), 20 GiB Engram row cache, 6 GB FP8 Engram scale tables pinned + mapped,
 # DS4_DECODE_TRIM=15, DS4_HUSH=1, DS4_INDEX_TC=1, and adaptive CPU+GPU prompt prefill.
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya

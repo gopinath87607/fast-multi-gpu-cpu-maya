@@ -9359,10 +9359,18 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 // VRAM (most experts streamed) the path cost prompts 5-7% (a V100 held to 20 GB, Maya-XS; #438)
                 std::vector<int> fat;
                 const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
+                // DS4_FAT_RING: 0=off, 1=always use fat_rows() for streamed experts, N>=2=enable fat_rows() for
+                // ringed experts only when chunk size T >= N (e.g. 4096: keeps fused tiles on 2K chunks for 8K prompts
+                // and enables FP16 TensorCore GEMMs on 4K-8K chunks for 32K+ prompts).
+                static const int fat_ring_min_t = [] {
+                    const char* v = ds4_env("DS4_FAT_RING");
+                    return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+                }();
+                const bool ringed_fat_ok = fat_ring_min_t == 1 || (fat_ring_min_t >= 2 && T >= fat_ring_min_t);
                 // (low-bit experts only, both roles: the MXFP4 tiles take every row of a set)
                 if (sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
-                    gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par()) &&
-                    fat_ready(d, c, D, FF)) {
+                    gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 &&
+                    (!ringed || chunk_par() || ringed_fat_ok) && fat_ready(d, c, D, FF)) {
                     int rest = 0;
                     for (int i = i0; i < j; ++i) {
                         const int r = b[i + 1] - b[i];

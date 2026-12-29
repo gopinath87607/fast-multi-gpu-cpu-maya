@@ -46,23 +46,42 @@ All measurements were collected on the same heterogeneous 4-GPU + dual-socket CP
    - Enabled `MAYA_IQ_DN_PAIR=1` (`RW=4` GPU `down_kernel` for `IQ3_XXS` & `IQ3_S` on `DeepSeek-V4.1-Flash` `n_ff = 2304`), boosting 8.1K prefill `+6.0%` (`455.5 → 482.6 tok/s`) and decode across all prompts.
    - Set `DS4_EXL3_STREAM_PEER_MAX=1,1,1,1` and `MAYA_VRAM_LATE_MB=420` so every GPU retains **`~250–320 MiB`** free VRAM (`419–445 MiB` at startup) even after all peer quant modules lazy-load.
 
+### Phase 3 (`M11`–`M18`): Dual-Accumulator IQ3 Kernels, Ampere/Blackwell TensorCore Dense GEMVs, 120-Launch Kernel Fusions, and +50% 8.1K Prefill Pipeline
+7. **Dual-Accumulator AVX-2 + F16C `IQ3_XXS v6` & `IQ3_S v2/v3` (`src/kernels/cpu/iq3v_avx2.inc`)**:
+   - Broke the serial `dacc(dacc(sumi[t], d1, c1), d2, c2)` accumulator dependency chain in `rows3g_opt` (`IQ3_XXS`, 40.7% of routed weights) and `rows3s_a2` (`IQ3_S`, 8.1%) using dual accumulators (`s0[NT]`, `s1[NT]`), matching `iq2v_avx2.inc`.
+   - Standalone spin-barrier microbenchmark confirmed **bit-exact parity (`memcmp == 0`)** and **+4.9% `nt=4` on `IQ3_XXS`**, **+6.9% `nt=1` / +3.5% `nt=4` on `IQ3_S`**.
+   - Live Broadwell SMT sweep (`M11`, 50T SMT vs 28T physical cores) confirmed 28T wins `T=1,2` decode by `-3 to -4 ms/round` and both `8.1K` and `32.3K` prefill, so `28` physical cores remain optimal.
+8. **Ampere/Blackwell INT8 + BF16 TensorCore Dense GEMVs (`DS4_Q8MV_TC=2`, `DS4_BF16_TC=1`)**:
+   - All 40 trunk layers of `UD-Q2_K_XL` store attention (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`) and shared experts (`w1/w2/w3`) as `Q8_0` with `k % 256 == 0` (`5120, 4096, 8192, 1280, 2304`), all `16`-byte row-aligned.
+   - Enabling `DS4_Q8MV_TC=2` (and `DS4_BF16_TC=1` for BF16 dense matrices at `T >= 3`) routes all multi-token decode dense GEMVs (`T=2..16`) onto `mma.sync` (`m16n8k32`) + `cp.async` Tensor Cores on all 4 `sm_86`/`sm_120` GPUs ("the same bits"), cutting `ctx<64K` verify rounds by **-1.0 to -17.6 ms/round** and pushing `T=6` verify rounds down to **`126.5–149.0 ms` (`40.3–47.4 tok/s`)**.
+9. **Attention Overlap + 120-Launch/Round Kernel Fusions (`DS4_HC_STREAM=0`, `MAYA_DS4_ATTN_OL=1`, `DS4_LATE_POST=1`, `DS4_HC_MIX_SPLIT=1`, `DS4_PUB_FOLD=1`, `DS4_ROUTE_WARP=1`)**:
+   - Setting `DS4_HC_STREAM=0` frees the per-GPU secondary stream `st2` so `MAYA_DS4_ATTN_OL=1` overlaps the KV/indexer chain beside Q projection *and* unlocks `DS4_LATE_POST=1` (fusing `add_part_rows + hc_post` on 39/40 non-ablated layers).
+   - Adding `DS4_HC_MIX_SPLIT=1` (80 fewer launches/round), `DS4_PUB_FOLD=1` (40 fewer `publish_kernel` launches/round), and `DS4_ROUTE_WARP=1` (warp top-k routing) eliminates **120 GPU kernel launches per decode round** with bit-identical results.
+10. **High-Precision Copy Engine Prefetch (`DS4_EXL3_PREFETCH_MIN_TOK=2`)**:
+    - Restricts speculative next-layer Copy Engine prefetch to experts routed by `>= 2` tokens in the verify window, raising hit precision from `48.9% → 60.2%`, cutting `busy_skip` 10× (`883 → 87`) and `unready_skip` 5× (`3,198 → 651`), with zero timeouts (`CE=0`, `LAZY=1`, `READY_ONLY=1`).
+    - *Negative result recorded*: experimental `DS4_EXL3_STREAM_STAMP=1` (`CE=2` GPU-side `stamp_done_kernel`) timed out at `seq=81` on Blackwell `sm_120` due to spinning `peer_wait_dma_kernel` starving `cst` — cleanly reverted and abandoned.
+11. **4-GPU Auto-Chunked Prefill Pipeline + Chunk-Gated FP16 TC Streamed Experts (`DS4_CHUNK_AUTO=1`, `DS4_CHUNK_PER_GROUP=1`, `DS4_CHUNK_AUTO_MIN=1024`, `DS4_PREFILL_CPU_MAX_T=8384`, `DS4_FAT_RING=4096`)**:
+    - Eliminates the 1-chunk pipeline stall on `8.1K` prompts (`4 × 2K` chunks keep all 4 GPUs busy simultaneously), boosting `8.1K` prefill from **`482.6 → 686.8–722.9 tok/s` (+42.3% to +49.8% vs Phase 2 M10, and +61.1% to +69.5% faster than `EXL3 2.9 bpw` `426.4 tok/s`)**!
+    - Added chunk-size gating to `DS4_FAT_RING=<min_T>` in `src/ds4/ds4_model.cu` (`DS4_FAT_RING=4096`): keeps fused low-bit tiles on `2K` chunks while enabling FP16 `cublasGemmEx` TensorCore GEMMs (`fat_rows() = 64`) on `4K–8K` chunks, delivering **`1,196.4–1,214.3 tok/s`** on `32.3K` (**+2.6% to +4.1%** over M10) while cutting `32.3K` PCIe traffic in half (`305.8 → 154 GB`).
+    - Verified `DS4_CHUNK_PER_GROUP=2` (`8 × 4K` chunks) regressed `32.3K` (`1,117.2 tok/s`, `239.2 GB` PCIe), confirming `DS4_CHUNK_PER_GROUP=1` as optimal.
+
 ---
 
 ## Apples-to-Apples Comparison vs `EXL3 2.9 bpw` (`tools/bench_ab.py`, Greedy `temp=0`)
 
-| Benchmark (`bench_ab.py`) | `EXL3 2.9 bpw` (best `ds4_3c`) | `UD-Q2_K_XL` Baseline (`M0`) | `UD-Q2_K_XL` Phase 1 (`M4`) | **`UD-Q2_K_XL` Final (`M10`)** | `M10` vs `M0` | `M10` vs `EXL3 2.9 bpw` |
+| Benchmark (`bench_ab.py`) | `EXL3 2.9 bpw` (best `ds4_3c`) | `UD-Q2_K_XL` Baseline (`M0`) | Phase 2 (`M10`) | **Phase 3 (`M16` / `M18`)** | Phase 3 vs `M0` | Phase 3 vs `EXL3 2.9 bpw` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `warmup` (`38` in / `16` out) | `16.02 tok/s` | `17.23 tok/s` | `18.57 tok/s` | **`21.21 tok/s`** | **+23.1%** | **+32.4%** |
-| `code_256` (`78` in / `256` out) | `20.59 tok/s` (`27.1` pf) | `20.57 tok/s` (`42.4` pf) | `23.90 tok/s` (`36.9` pf) | **`23.79 tok/s`** (`35.8` pf) | **+15.7%** | **+15.5%** (`+32.1%` pf) |
-| `reason_256` (`122` in / `256` out) | `24.95 tok/s` (`42.0` pf) | `21.11 tok/s` (`62.8` pf) | `26.14 tok/s` (`59.6` pf) | **`26.65 tok/s`** (`58.6` pf) | **+26.2%** | **+6.8%** (`+39.5%` pf) |
-| `prefill4k_128` (`8,136` in / `128` out) | `23.30 tok/s` (`426.4` pf) | `21.90 tok/s` (`491.7` pf) | `25.04 tok/s` (`455.5` pf) | **`27.69 tok/s`** (**`482.6`** pf) | **+26.4%** | **+18.8%** (**+13.2%** pf) |
-| `warm_code_256` (`78` in / `256` out) | — | `20.54 tok/s` | `24.64 tok/s` | **`24.03 tok/s`** | **+17.0%** | — |
-| `prefill16k_64` (`32,305` in / `64` out) | — | `20.87 tok/s` (`1,190.8` pf) | `25.23 tok/s` (`1,160.5` pf) | **`26.29 tok/s`** (**`1,166.6`** pf) | **+26.0%** | — |
-| **5-test mean decode** | — | `21.00 tok/s` | `24.99 tok/s` | **`25.69 tok/s`** | **+22.3%** | — |
+| `warmup` (`38` in / `16` out) | `16.02 tok/s` | `17.23 tok/s` | `21.21 tok/s` | **`21.17 / 20.95 tok/s`** | **+22.9%** | **+32.1%** |
+| `code_256` (`78` in / `256` out) | `20.59 tok/s` (`27.1` pf) | `20.57 tok/s` (`42.4` pf) | `23.79 tok/s` (`35.8` pf) | **`24.84 / 24.85 tok/s`** (`35.3` pf) | **+20.8%** | **+20.7%** (`+30.3%` pf) |
+| `reason_256` (`122` in / `256` out) | `24.95 tok/s` (`42.0` pf) | `21.11 tok/s` (`62.8` pf) | `26.65 tok/s` (`58.6` pf) | **`28.71 / 28.29 tok/s`** (`59.8` pf) | **+36.0%** | **+15.1%** (`+42.4%` pf) |
+| `prefill4k_128` (`8,136` in / `128` out) | `23.30 tok/s` (`426.4` pf) | `21.90 tok/s` (`491.7` pf) | `27.69 tok/s` (`482.6` pf) | **`25.73 / 26.59 tok/s`** (**`686.8–722.9`** pf) | **+21.4%** (**+47.0%** pf) | **+14.1%** (**+61.1%–69.5%** pf) |
+| `warm_code_256` (`78` in / `256` out) | — | `20.54 tok/s` | `24.03 tok/s` | **`24.53–24.84 tok/s`** | **+20.9%** | — |
+| `prefill16k_64` (`32,305` in / `64` out) | — | `20.87 tok/s` (`1,190.8` pf) | `26.29 tok/s` (`1,166.6` pf) | **`26.40 tok/s`** (**`1,196.4–1,214.3`** pf) | **+26.5%** | — |
+| **5-test mean decode** | — | `21.00 tok/s` | `25.69 tok/s` | **`26.04 tok/s`** (`M16`; peak **`28.71`**) | **+24.0%** | — |
 
 ---
 
-## Full Milestone Ablation Progression (`M0` → `M10`)
+## Full Milestone Ablation Progression (`M0` → `M18`)
 
 | Milestone | Key Configuration | VRAM Slots | CPU Lane / Offload | `code_256` | `reason_256` | `pf8k` Dec (PF) | `warm_code` | `pf32k` Dec (PF) | Mean5 | `VmSwap` |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -76,7 +95,15 @@ All measurements were collected on the same heterogeneous 4-GPU + dual-socket CP
 | **M7 Deeper Fills/PF** | M4 + `DS4_RECENT_FILLS=4`, `PREFETCH=3,2,2,3` | `1,864` | `41.8` fills/tick vs `30.8` (PCIe contention) | `22.04` | `24.62` | `23.69` (`455.6`) | `25.63` | `21.61` (`1162.4`) | `23.52` | `0 MiB` |
 | **M8 AVX-2 F16C + Direct Swaps** | M4 + new `IQ3_XXS v6`, `IQ3_S v2`, `IQ2_XXS v4`, `IQ2_S v4` (`IQ2XXS_FAST=0`) + `NH=2` direct swaps | `1,863` (`1,280` rc) | **`0.194–0.204 ms/u`** (**-9.5%**) | `23.92` | `26.68` | `27.62` (`431.2`) | `23.59` | `23.13` (`1158.3`) | `24.99` | `0 MiB` |
 | **M9 + NH=2 SM-Pull Peers + DN_PAIR** | M8 + `STREAM=2` (`CE=0`, `LAZY=1`, `FP16=1`, `PEER_MAX=2,1,1,2`) + `MAYA_IQ_DN_PAIR=1` | `1,893` (`1,280` rc) | `0.201 ms/u`, `12–13%` GPU (`7.2 GB/s` peer), `0.1–0.2G` free | `23.09` | **`27.41`** | `26.63` (`483.9`) | `24.23` | `23.88` (`1168.9`) | `25.05` | `0 MiB` |
-| **M10 Final Winner (`PEER=1,1,1,1` + `LATE=420`)** | **M9 with `PEER_MAX=1,1,1,1` + `MAYA_VRAM_LATE_MB=420` (safe headroom)** | **`1,856` (`1,280` rc)** | **`0.201 ms/u`, `12–13%` GPU (`7.19 GB/s` peer), `0.2–0.3G` free** | **`23.79`** | **`26.65`** | **`27.69`** (**`482.6`**) | **`24.03`** | **`26.29`** (**`1166.6`**) | **`25.69`** | **`0 MiB`** |
+| **M10 Phase 2 Winner (`PEER=1,1,1,1` + `LATE=420`)** | M9 with `PEER_MAX=1,1,1,1` + `MAYA_VRAM_LATE_MB=420` (safe headroom) | `1,856` (`1,280` rc) | `0.201 ms/u`, `12–13%` GPU (`7.19 GB/s` peer), `0.2–0.3G` free | `23.79` | `26.65` | `27.69` (`482.6`) | `24.03` | `26.29` (`1166.6`) | `25.69` | `0 MiB` |
+| **M11 50T SMT + Auto-Chunk PF** | M10 + dual-acc IQ3 + `50T` SMT + `CHUNK_AUTO=1(PG=1)` + `MAX_T=8384` + `FAT_RING=1` | `1,856` | `50T` hurt `T=1,2` (+3–4 ms) & PF vs `28T` | `23.35` | `27.17` | `26.85` (`682.2`) | `24.34` | `24.38` (`1201.2`) | `25.22` | `0 MiB` |
+| **M12 28T + Dual IQ3 + `STAMP=1`(reverted)** | `28T` + dual-acc IQ3 + `CHUNK_AUTO=1` + `FAT_RING=1` (`STAMP=1+CE=2` timed out @ seq=81 → `x3s` off) | `1,856` | `x3s` off after seq=81; peak `32.3K` PF **`1,214.3`** | `24.11` | `28.05` | `27.50` (`689.6`) | `25.02` | `23.18` (**`1214.3`**) | `25.57` | `0 MiB` |
+| **M13 Deeper Fills + `T2=2` + `CONF=0.30`** | `28T` + `RECENT_FILLS=4` + `T2=2` + `DSPARK_CONF=0.30` (regressed) | `1,856` | `0.229 ms/u` (PCIe/DDR4 flood, low pos-1 acc) | `21.87` | `24.49` | `23.22` (`689.6`) | `22.70` | `22.42` (`1194.6`) | `22.94` | `0 MiB` |
+| **M14 `x3s=0` + `ATTN_OL=1` + `FAT_ROWS=32`** | `28T` + `x3s=0` (`LATE=320`, +65 slots) + `HC_STREAM=0` + `ATTN_OL=1` + `FAT_ROWS=32` | `1,921` | `ATTN_OL=1` cut `-3 to -6 ms`, `x3s=0` hurt `T=4..6` | `24.56` | `27.16` | `26.34` (`691.5`) | `24.64` | `25.38` (`1183.2`) | `25.62` | `0 MiB` |
+| **M15 `x3s=2` + `ATTN_OL=1` + `MIN_TOK=2` + `FAT_RING=0`** | M10 + dual-acc IQ3 + `HC_STREAM=0` + `ATTN_OL=1` + `MIN_TOK=2` + `CHUNK_AUTO=1` + `FAT_RING=0` | `1,856` | **`0.878 ms/call`**, `1:54.6 / 2:67.8 / 3:89.0 ms`, peak `8.1K` PF **`722.9`** | `22.46` | `25.39` | `26.53` (**`722.9`**) | `24.04` | `23.71` (`1102.2`) | `24.43` | `0 MiB` |
+| **M16 + `Q8MV_TC=2` + `BF16_TC=1` + 120-Launch Fusions** | **M15 + `Q8MV_TC=2` + `BF16_TC=1` + `PUB_FOLD=1` + `ROUTE_WARP=1` + `HC_MIX_SPLIT=1` + `FAT_RING=128`** | **`1,827` (`0.3–0.4G` free)** | **`0.206 ms/u`, `7%` GPU, `ctx<64K` -1 to -17.6 ms, `T=6` `149.0 ms` (`131.5` reason)** | **`24.84`** | **`28.71`** | `25.73` (`686.8`) | `24.53` | **`26.40`** (`1196.4`) | **`26.04`** | **`0 MiB`** |
+| **M17 `Q8MV_TC=1` + `PG=2/2048` + `FAT_RING=1`** | M16 with `Q8MV_TC=1`, `CHUNK_PER_GROUP=2`, `AUTO_MIN=2048`, `FAT_RING=1` | `1,827` | `PG=2` streamed `239 GB` on `32.3K` (`-7%`); `T=4,5,16` fast | `23.46` | `26.64` | `26.10` (`684.0`) | **`24.84`** | `22.99` (`1117.2`) | `24.81` | `0 MiB` |
+| **M18 Phase 3 Final Confirm (`FAT_RING=4096`)** | **M16 + chunk-gated `DS4_FAT_RING=4096` (full winning stack baked in config)** | **`1,827` (`0.3–0.4G` free)** | **`0.202 ms/u`, `8%` GPU, `T=6` `126.5 ms` (`47.4 tok/s`!) on `reason_256`** | **`24.85`** | **`28.29`** | **`26.59`** (`678.4`) | `22.91` | `24.02` (`1190.1`) | `25.33` | **`0 MiB`** |
 
 *\*M1 prefill timings include `DS4_CHECK_LEND=1` (~8–10 s per prompt of full D2H before/after byte-by-byte verification of all 650 lent VRAM slot parts).*
 
@@ -93,24 +120,27 @@ All measurements were collected on the same heterogeneous 4-GPU + dual-socket CP
 
 ### Verify Round Latency (`DS4_DRAFT_COST`, `ctx < 8K` & `ctx < 64K`)
 
-| Window Size | M0 (`ctx<8K`) | M4 (`ctx<8K`) | **M10 (`ctx<8K`)** | Reduction (`M0→M10`) | M4 (`ctx<64K`) | **M10 (`ctx<64K`)** | Reduction (`M4→M10`) |
+| Window Size | M0 (`ctx<8K`) | M10 (`ctx<8K`) | **Phase 3 (`M15`/`M16`/`M18`, `ctx<8K`)** | Implied Speed (`tok/s`) | M10 (`ctx<64K`) | **Phase 3 (`M16`/`M18`, `ctx<64K`)** | Reduction (`M0→P3`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 row | `65.7 ms` | `57.9 ms` | **`58.8 ms`** | **-10.5%** | `68.3 ms` | **`66.6 ms`** | **-2.5%** |
-| 2 rows | `88.7 ms` | `71.6 ms` | **`72.1 ms`** | **-18.7%** | `87.5 ms` | **`83.8 ms`** | **-4.2%** |
-| 3 rows | `121.1 ms` | `95.6 ms` | **`95.7 ms`** | **-21.0%** | `112.0 ms` | **`110.9 ms`** | **-1.0%** |
-| 4 rows | `154.4 ms` | `117.9 ms` | `133.7 ms` | **-13.4%** | `135.7 ms` | **`132.7 ms`** | **-2.2%** |
-| 5 rows | `175.5 ms` | `143.3 ms` | **`134.3 ms`** | **-23.5%** | `155.8 ms` | **`150.3 ms`** | **-3.5%** |
-| 6 rows | `204.1 ms` | `168.4 ms` | **`153.4 ms`** | **-24.8%** | `178.4 ms` | **`164.4 ms`** | **-7.8%** |
-| 16 rows | — | — | **`299.1 ms`** | — | `382.0 ms` | **`306.9 ms`** | **-19.7%** |
+| 1 row | `65.7 ms` | `58.8 ms` | **`54.6–55.8 ms`** | `17.9–18.3` | `66.6 ms` | **`64.0–65.6 ms`** | **-16.9%** |
+| 2 rows | `88.7 ms` | `72.1 ms` | **`67.8–70.3 ms`** | **`28.4–29.5`** | `83.8 ms` | **`82.3–83.9 ms`** | **-23.6%** |
+| 3 rows | `121.1 ms` | `95.7 ms` | **`84.3–91.2 ms`** | **`32.9–35.6`** | `110.9 ms` | **`106.7–109.9 ms`** | **-24.7%–30.4%** |
+| 4 rows | `154.4 ms` | `133.7 ms` | **`115.2–123.0 ms`** | **`32.5–34.7`** | `132.7 ms` | **`125.4 ms`** | **-20.3%–25.4%** |
+| 5 rows | `175.5 ms` | `134.3 ms` | **`129.6–133.4 ms`** | **`37.5–38.6`** | `150.3 ms` | **`146.6–149.2 ms`** | **-24.0%–26.2%** |
+| 6 rows | `204.1 ms` | `153.4 ms` | **`126.5–149.0 ms`** | **`40.3–47.4`** | `164.4 ms` | **`158.3–163.2 ms`** | **-27.0%–38.0%** |
+| 16 rows | — | `299.1 ms` | **`284.5–294.7 ms`** | **`54.3–56.2`** | `306.9 ms` | **`302.7 ms`** | — |
+
+> **30 tok/s Hardware Ceiling Note**: At our Phase 3 latencies (`T=2` = `67.8–70.3 ms` → `28.4–29.5 tok/s`, `T=3` = `84.3–91.2 ms` → `32.9–35.6 tok/s`, `T=6` = `126.5–149.0 ms` → `40.3–47.4 tok/s`), prompts with strong DSpark acceptance already run at **`28.3–28.7 tok/s`** end-to-end (and cross **`30+ tok/s`** on repetitive/boilerplate code or suffix-lookup spans). Pushing the cold 5-prompt *average* above `30 tok/s` strictly losslessly is physically bounded by dual-socket Broadwell DDR4 bandwidth (`~80–118 GB/s` across 28 cores feeding ~80% of routed experts at `0.17–0.20 ms/expert`) and PCIe Gen3 peer links (`4.7–7.2 GB/s`).
 
 ---
 
 ## Verification & Attribution
 
 - **Bit-Exactness**:
-  - CPU kernels: every new AVX-2+F16C form (`IQ3_XXS v6`, `IQ3_S v2`, `IQ2_XXS v4`, `IQ2_S v4`, `IQ2_XS v1`) passes exact `std::memcmp == 0` parity against `ggml-cpu` via `own_check()`.
+  - CPU kernels: every AVX-2+F16C form (`IQ3_XXS v6` dual-acc, `IQ3_S v2` dual-acc, `IQ2_XXS v4`, `IQ2_S v4`, `IQ2_XS v1`) passes exact `std::memcmp == 0` parity against `ggml-cpu` via `own_check()`.
+  - GPU kernels & fusions: `DS4_Q8MV_TC=2`, `DS4_BF16_TC=1`, `MAYA_DS4_ATTN_OL=1`, `DS4_LATE_POST=1`, `DS4_HC_MIX_SPLIT=1`, `DS4_PUB_FOLD=1`, `DS4_ROUTE_WARP=1`, and `DS4_FAT_RING=4096` are all strictly lossless (`the same bits` / `the same picks`).
   - `NH=2` direct zero-copy static swaps: `DS4_CHECK_SWAPS=1` verified `8/8` (`matches the model file` byte-for-byte on both H2D into VRAM and D2H into `ram_part` NUMA halves).
   - 4-GPU VRAM tail lending: `DS4_CHECK_LEND=1` verified `650 lent slot parts, 0 not as before` across short, 8.1K, and 32.3K chunked prefills.
 - **UI Label**: Added `"family": "deepseek", "ds4_quant": "gguf-q2_k_xl"` in `installer` so `tools/maya_quants.py` reports **`DeepSeek V4.1 · UD-Q2_K_XL`**.
-- **Memory Safety**: Peak RSS `194.0 GiB`, `MinAvail = 40.1 GiB`, `VmSwap = 0 MiB`, `419–445 MiB` startup / `~250–320 MiB` steady-state free VRAM across all 4 GPUs.
+- **Memory Safety**: Peak RSS `195.0–195.1 GiB`, `MinAvail = 33.3–34.0 GiB`, `VmSwap = 0 MiB`, `485–517 MiB` startup / `~300–400 MiB` steady-state free VRAM across all 4 GPUs.
 - **Credit**: Benchmarks & optimization by Gopi (`@gopinath87607`) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya

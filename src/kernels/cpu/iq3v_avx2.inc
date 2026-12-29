@@ -267,30 +267,31 @@ IQ3A_ATTR void rows3g_opt(const uint8_t* w, size_t rb, int nb, const block_q8_K*
             _mm_prefetch((const char*) (blk + 512), _MM_HINT_T0);
             const uint8_t* gas = blk + 2 + QK_K / 4;
             const __m256i T = prep3_nosc(K, gas);
-            __m256i sumi[NT];
-            for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+            __m256i s0[NT], s1[NT];
+            for (int t = 0; t < NT; ++t) { s0[t] = _mm256_setzero_si256(); s1[t] = _mm256_setzero_si256(); }
             for (int ib = 0; ib < QK_K / 32; ib += 2) {
                 const uint8_t* q3 = blk + 2 + 8 * ib;
                 const __m256i g1 = gat8(q3), g2 = gat8(q3 + 8);
-                const __m256i s1 = sgn3(K, T, ib), s2 = sgn3(K, T, ib + 1);
+                const __m256i sg1 = sgn3(K, T, ib), sg2 = sgn3(K, T, ib + 1);
                 const __m256i c1 = _mm256_load_si256((const __m256i*) kT.sc32[gas[4 * ib + 3] >> 4]);
                 const __m256i c2 = _mm256_load_si256((const __m256i*) kT.sc32[gas[4 * ib + 7] >> 4]);
                 for (int t = 0; t < NT; ++t) {
                     const int8_t* q8 = y[t][i].qs + 32 * ib;
-                    const __m256i d1 = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), s1));
-                    const __m256i d2 = _mm256_maddubs_epi16(g2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), s2));
-                    sumi[t] = dacc(dacc(sumi[t], d1, c1), d2, c2);
+                    const __m256i d1 = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), sg1));
+                    const __m256i d2 = _mm256_maddubs_epi16(g2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), sg2));
+                    s0[t] = dacc(s0[t], d1, c1);
+                    s1[t] = dacc(s1[t], d2, c2);
                 }
             }
             const float dx = h2f_tier((uint16_t) (blk[0] | (blk[1] << 8)));
             for (int t = 0; t < NT; ++t)
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(s0[t], s1[t])), accf[t]);
         }
         for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.25f * hsum_ggml(accf[t]);
     }
 }
 
-// ---- IQ3_S AVX2+F16C (form 2 / 3): kT.qh256 L1 mask + vpgatherdd + vbroadcastss/vpaddb(0x7F) signs + kT.sc32 + prefetch
+// ---- IQ3_S AVX2+F16C (form 2 / 3): kT.qh256 L1 mask + vpgatherdd + vbroadcastss/vpaddb(0x7F) signs + kT.sc32 + dual-acc + prefetch
 template <int NT>
 IQ3A_ATTR void rows3s_a2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
     constexpr size_t BB = sizeof(block_iq3_s);
@@ -308,8 +309,8 @@ IQ3A_ATTR void rows3s_a2(const uint8_t* w, size_t rb, int nb, const block_q8_K* 
             const uint8_t* qh = blk + 2 + QK_K / 4;
             const uint8_t* signs = blk + 2 + QK_K / 4 + QK_K / 32;
             const uint8_t* scales = blk + 2 + QK_K / 4 + QK_K / 32 + QK_K / 8;
-            __m256i sumi[NT];
-            for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+            __m256i s0[NT], s1[NT];
+            for (int t = 0; t < NT; ++t) { s0[t] = _mm256_setzero_si256(); s1[t] = _mm256_setzero_si256(); }
             for (int p = 0; p < 4; ++p) {
                 const int c0 = 2 * p, c1 = 2 * p + 1;
                 const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8 * c0))),
@@ -327,12 +328,13 @@ IQ3A_ATTR void rows3s_a2(const uint8_t* w, size_t rb, int nb, const block_q8_K* 
                     const int8_t* q8 = y[t][i].qs + 64 * p;
                     const __m256i d0 = _mm256_maddubs_epi16(g0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), sg0));
                     const __m256i d1 = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), sg1));
-                    sumi[t] = dacc(dacc(sumi[t], d0, cv0), d1, cv1);
+                    s0[t] = dacc(s0[t], d0, cv0);
+                    s1[t] = dacc(s1[t], d1, cv1);
                 }
             }
             const float dx = h2f_tier((uint16_t) (blk[0] | (blk[1] << 8)));
             for (int t = 0; t < NT; ++t)
-                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(s0[t], s1[t])), accf[t]);
         }
         for (int t = 0; t < NT; ++t) out[t][r - r0] = hsum_ggml(accf[t]);
     }
