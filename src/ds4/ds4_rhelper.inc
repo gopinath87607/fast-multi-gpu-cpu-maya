@@ -509,7 +509,7 @@
         vt.assign(b.size(), 0);
         std::vector<std::pair<int, int>> own;   // (rows, expert)
         for (int e = 0; e < ne; ++e)
-            if (L0.helper[(size_t) e] != nullptr && L0.vs_pin[e] < L0.pv_n) {   // (a streamed one: the lead's flow)
+            if (L0.helper[(size_t) e] != nullptr && L0.vs_pin[e] < pve(L0)) {   // (a streamed one: the lead's flow)
                 const int v = L0.vs_pin[e];
                 own.push_back({b[(size_t) v + 1] - b[(size_t) v], e});
             }
@@ -580,7 +580,7 @@
                 rh_pdead = true;
                 std::vector<char> rest(vt.size(), 0);
                 for (size_t i = 0; i < vt.size(); ++i) rest[i] = !vt[i];
-                return rh_p_lead(d, c, L0, l, b, rest, 0, L0.pv_n, T, err);
+                return rh_p_lead(d, c, L0, l, b, rest, 0, pve(L0), T, err);
             }
             cpu_relax();
         }

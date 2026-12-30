@@ -7806,7 +7806,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::vector<int>& v = S.ra_pick[q];
             v.clear();
             for (int i = 0; i < bt.n; ++i) {
-                const size_t sv = (size_t) L0.pv_n + bt.j0 + i;
+                const size_t sv = (size_t) pve(L0) + bt.j0 + i;
                 if (b[sv + 1] <= b[sv]) continue;
                 v.push_back(L0.host_list[(size_t) (bt.j0 + i)]);
             }
@@ -8886,7 +8886,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         c.pc_v0 = INT_MAX;
         if (!cf.on || T > cf.max_t || L0.nm != 1 || l.packed_host || flow_helper || L0.host_list.empty()) return true;
         int* vs = l.vs_pin;
-        const int pv = L0.pv_n, ns = c.n_spec, D = g.dim;
+        const int pv = pve(L0), ns = c.n_spec, D = g.dim;
         // (rows, expert): the CPU-lane experts with rows, not read early, held in RAM (pcpu_ram); n_rest: every one
         // with rows not read early, in RAM or not - the stream's unless the share takes it (one not in RAM always is)
         std::vector<std::pair<int, int>> cand;
@@ -9185,7 +9185,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (sel[(size_t) j]) new_hl.push_back(L0.host_list[(size_t) j]);
         L0.host_list = std::move(new_hl);
         for (int e = 0; e < l.n_exp; ++e)
-            l.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < pv ? l.slot[(size_t) e] : -1;
+            l.vs_pin[e] = slot_in_vram_prefill(l, l.slot[(size_t) e]) ? l.slot[(size_t) e] : -1;
         int jj = 0;
         for (int e : L0.host_list) l.vs_pin[e] = pv + jj++;
         cudaStream_t s = d.st;
