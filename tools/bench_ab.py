@@ -304,6 +304,7 @@ def main():
     ap.add_argument("--nano-kv-fp8", action="store_true", help="Override --kv-fp8 1 on nano preset for apples-to-apples KV A/B")
     ap.add_argument("--ds4-mbind0", action="store_true", help="Override DS4_MBIND_BIND=0 in DS4 RAM-pin config (MPOL_PREFERRED, 0 swap on dual-socket)")
     ap.add_argument("--cpu-threads", type=int, default=0, help="Optional --cpu-threads override for ds4 / ds4-q2kxl presets")
+    ap.add_argument("--remote-part", default="", help="Optional --remote-part HOST:PORT (adds --threads on) for ds4 / ds4-q2kxl")
     ap.add_argument("--long", action="store_true", help="Also run 16K chunked prefill + post-prefill warm decode test")
     ap.add_argument("--min-avail-gib", type=float, default=10.0)
     ap.add_argument("--max-swap-delta-mib", type=float, default=384.0)
@@ -354,6 +355,8 @@ def main():
                 if a == "--cpu-threads" and i + 1 < len(cfg_args):
                     cfg_args[i + 1] = str(args.cpu_threads)
             cfg["args"] = cfg_args
+        if args.remote_part:
+            cfg["args"] = list(cfg["args"]) + ["--remote-part", args.remote_part]
         for kv in args.env:
             k, v = kv.split("=", 1)
             cfg["env"][k] = v
@@ -394,6 +397,8 @@ def main():
                 if a == "--cpu-threads" and i + 1 < len(cfg_args):
                     cfg_args[i + 1] = str(args.cpu_threads)
             cfg["args"] = cfg_args
+        if args.remote_part:
+            cfg["args"] = list(cfg["args"]) + ["--remote-part", args.remote_part]
         for kv in args.env:
             k, v = kv.split("=", 1)
             if v == "__DEL__":

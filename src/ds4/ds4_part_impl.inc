@@ -83,7 +83,9 @@ struct PartRows {
     };
     std::vector<S> src;
     const uint8_t* hand = nullptr;
+    const uint8_t* taps = nullptr;
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
+    int tap_nr = 0;      // front-computed DSpark tap rows (< part_lo)
     int k = -1;
 };
 const PartRows* part_cur = nullptr;
@@ -148,8 +150,42 @@ void part_src_rows(int s, int64_t p0, int T, int64_t& g_first, int& ng) const {
     g_first = p0 / sr.ratio;
     ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
 }
-// the header of a rows block (sources, then the hand-off of T rows or none) and its raw bytes
-size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0) const {
+// DSpark target layers computed on the front (< split K) whose taps must ship with windows / last chunk
+int part_tap_count() const {
+    if (g.n_mtp == 0) return 0;
+    const int K = part_srv ? part_lo : part_hi;
+    int n = 0;
+    for (int il : g.d_targets)
+        if (il < K) ++n;
+    return n;
+}
+// pack front-computed DSpark tap rows from h_taps into dst (syncing any other GPU that wrote them)
+bool part_taps_pack(uint8_t* dst, int tap_nr, int synced_dev, std::string& err) {
+    if (tap_nr <= 0 || h_taps == nullptr) return true;
+    const size_t nt = g.d_targets.size(), D = (size_t) g.dim;
+    int cur_id = -1;
+    for (size_t j = 0; j < nt; ++j) {
+        const int il = g.d_targets[j];
+        if (il >= part_hi) continue;
+        const int td = L[(size_t) il].dev;
+        if (td != synced_dev) {
+            if (cur_id < 0) cudaGetDevice(&cur_id);
+            cudaSetDevice(devs[(size_t) td].id);
+            CK(cudaStreamSynchronize(devs[(size_t) td].st));
+        }
+    }
+    if (cur_id >= 0) cudaSetDevice(cur_id);
+    for (int r = 0; r < tap_nr; ++r) {
+        for (size_t j = 0; j < nt; ++j) {
+            if (g.d_targets[j] >= part_hi) continue;
+            std::memcpy(dst, h_taps + ((size_t) r * nt + j) * D, D * 4);
+            dst += D * 4;
+        }
+    }
+    return true;
+}
+// the header of a rows block (sources, then the hand-off of T rows or none, then front DSpark taps if any) and its raw bytes
+size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0) const {
     size_t raw = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
     for (const PartSrc& ps : part_srcs) {
@@ -168,6 +204,11 @@ size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int
     w.put<int32_t>(hand ? T : 0);
     w.put<int32_t>(hand ? r0 : 0);
     if (hand) raw += (size_t) (T - r0) * part_hand_row();
+    const int nt_front = part_tap_count();
+    if (nt_front > 0) {
+        w.put<int32_t>(tap_nr);
+        if (tap_nr > 0) raw += (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
+    }
     return raw;
 }
 // the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the four
@@ -220,7 +261,11 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     }
     pr.T = r.get<int32_t>();
     pr.r0 = r.get<int32_t>();
-    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T)) return false;
+    pr.tap_nr = 0;
+    pr.taps = nullptr;
+    const int nt_front = part_tap_count();
+    if (nt_front > 0) pr.tap_nr = r.get<int32_t>();
+    if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T) || pr.tap_nr < 0 || pr.tap_nr > tap_cap) return false;
     pr.src.clear();
     for (const M& m : ms) {
         if (m.sidx < 0 || m.sidx >= (int) srcs.size()) return false;
@@ -230,9 +275,11 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
         pr.src.push_back(s);
     }
     pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row()) : nullptr;
+    if (nt_front > 0 && pr.tap_nr > 0)
+        pr.taps = r.bytes((size_t) pr.tap_nr * (size_t) nt_front * (size_t) g.dim * 4);
     return !r.bad;
 }
-// a part server: the sources' rows of pr into this device's copies (before the first layer reads them)
+// a part server: the sources' rows of pr into this device's copies (before the first layer reads them), plus any front DSpark taps
 bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) {
     for (const PartRows::S& x : pr.src) {
         Src& sr = srcs[(size_t) x.sidx];
@@ -243,6 +290,19 @@ bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) 
         if (x.ik != nullptr && sr.ik[(size_t) di] != nullptr)
             CK(cudaMemcpyAsync(sr.ik[(size_t) di] + (size_t) x.g_first * ik_rb(), x.ik, (size_t) x.ng * ik_rb(),
                                cudaMemcpyHostToDevice, s));
+    }
+    if (pr.tap_nr > 0 && pr.taps != nullptr && h_taps != nullptr) {
+        for (Dev& e : devs)
+            if (e.ev_seed != nullptr) CK(cudaEventSynchronize(e.ev_seed));
+        const size_t nt = g.d_targets.size(), D = (size_t) g.dim;
+        const uint8_t* q = pr.taps;
+        for (int r = 0; r < pr.tap_nr; ++r) {
+            for (size_t j = 0; j < nt; ++j) {
+                if (g.d_targets[j] >= part_lo) continue;
+                std::memcpy(h_taps + ((size_t) r * nt + j) * D, q, D * 4);
+                q += D * 4;
+            }
+        }
     }
     return true;
 }
@@ -378,13 +438,17 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put<int32_t>(logits_rows);
     w.put<int32_t>(seed_rows);
     w.put_bytes(tk, (size_t) T * 4);
-    const size_t raw = part_rows_hdr(w, p0, T, true, dl);
+    const int nt_front = part_tap_count();
+    const int tap_nr = (nt_front > 0 && h_taps != nullptr) ? T : 0;
+    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
+    const size_t raw = part_rows_hdr(w, p0, T, true, dl, 0, tap_nr);
     const size_t at = w.b.size();
     w.b.resize(at + raw);
     const Xfer x = hand_xfer(nullptr, d, T, true);
     Xfer hx = x;   // (the device side of the hand-off: x.src)
     if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err)) return false;
     CK(cudaStreamSynchronize(d.st));
+    if (tap_nr > 0 && !part_taps_pack(w.b.data() + at + (raw - tap_bytes), tap_nr, dl, err)) return false;
     part_local_ms += 0;
     if (part_defer) {
         part_w = std::move(w);
@@ -671,7 +735,8 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
     // the slots: a chunk's rows at most (its sources' rows and its hand-off) - before the run's header: the part
     // answers the shared block's frame from its main loop
     const int rows = std::max(per, chunk);
-    size_t need = (size_t) rows * part_hand_row();
+    size_t need = (size_t) rows * part_hand_row() +
+                  (size_t) tap_cap * (size_t) part_tap_count() * (size_t) g.dim * 4;
     for (const PartSrc& ps : part_srcs) {
         (void) ps;
         need += (size_t) (rows + 2) * (ckv_rb() + ik_rb());
@@ -776,7 +841,7 @@ void part_tx_loop() {
     }
 }
 // run_dev_chunks on a front, after chunk k's layers here: its rows into slot k % 2 and on to the sender
-bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_t s, std::string& err) {
+bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k, cudaStream_t s, std::string& err) {
     const int sl = k % 2;
     while (ptx.busy[sl].load(std::memory_order_acquire) != 0) {
         if (ptx.bad.load()) break;
@@ -790,12 +855,15 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     const int T = run.T[(size_t) k];
     const bool hand = run.runs(k, part_hi);
     const int r0 = hand ? std::max(0, std::min(run.r0(k, part_hi), T - 1)) : 0;
+    const int nt_front = part_tap_count();
+    const int tap_nr = (last_k && nt_front > 0 && h_taps != nullptr) ? std::min(T, tap_cap) : 0;
+    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
     std::vector<uint8_t> h;
     size_t raw = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0);
+        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr);
         if (raw > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
@@ -804,6 +872,10 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     }
     const Xfer x = chunk_xfer(nullptr, c, T, true);
     if (!part_rows_d2h(ptx.slot[sl], p0, T, hand ? &x : nullptr, di, s, err, r0)) return false;
+    if (tap_nr > 0) {
+        CK(cudaStreamSynchronize(s));
+        if (!part_taps_pack(ptx.slot[sl] + (raw - tap_bytes), tap_nr, di, err)) return false;
+    }
     CK(cudaEventRecord(ptx.ev[sl], s));
     ptx.busy[sl].store(1, std::memory_order_release);
     {

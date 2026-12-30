@@ -5568,12 +5568,14 @@ struct Model::Impl {
         // an 8 GB card: 8.46 GB of dense weights).  A device with layers of a tensor parallel group holds a part of
         // them, so only the devices whose layers are whole are checked.
         for (size_t di = 0; di < devs.size(); ++di) {
-            double need = (di == (size_t) head_dev ? (double) head_b : 0.0) +
+            const bool skip_front_head = front_only && part_skip_dense();
+            double need = (di == (size_t) head_dev && !skip_front_head ? (double) head_b : 0.0) +
                           (g.n_dfly2 > 0 && (int) di == df_dev ? (double) df_glob_b : 0.0);
             int first = -1, last = -1;
             bool whole = true;
             for (const Layer& l : L) {
                 if (l.dev != (int) di) continue;
+                if ((part_srv || front_only) && (away(l.il) || (front_only && l.mtp)) && part_skip_dense()) continue;
                 whole = whole && groups[(size_t) l.grp].mem.size() == 1;
                 need += (double) l.dense_bytes;
                 if (!l.mtp) {
@@ -6715,8 +6717,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         reset();
         blas_warm_start();
         p2p_place();
-        if ((part_srv || !o.remote_part.empty()) && !par) {
-            err = "the pool runs with --threads on";
+        if (part_srv && !par) {
+            err = "the part server runs with --threads on";
             return false;
         }
         if (part_srv && (part_lo >= g.nl || g.n_mtp == 0 && o.dspark)) {
@@ -9680,7 +9682,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
           for (int mi = 0; mi < l0.nm; ++mi) {
             Layer& l = member(l0, mi);
             if (l.dev != di) continue;
-            if (((part_srv || front_only) && away(l.il) && part_skip_dense()) || rh_only()) {   // (a part server: the front's layers' weights stay on
+            if (((part_srv || front_only) && (away(l.il) || (front_only && l.mtp)) && part_skip_dense()) || rh_only()) {   // (a part server / front_only: away layers & front's DSpark stay on
                 if (!layer_state(d, l, err, acct)) return false;    //  disk; their state buffers - every loop over the
                 continue;                                           //  layers (reset, undo, checkpoints) touches them)
             }
@@ -9772,7 +9774,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (nm > 1) d.tp_w += (d.weights - w0) / (size_t) nm * (size_t) (nm - 1);
             d.weights += sp;
           }
-        if (d.grp == devs[(size_t) head_dev].grp && !rh_only()) {   // the head: each member of its group a share of the columns
+        if (d.grp == devs[(size_t) head_dev].grp && !rh_only() && !(front_only && part_skip_dense())) {   // the head: each member of its group a share of the columns
             const int hn = head_nm();
             if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;
@@ -9807,7 +9809,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
             }
         }
-        if (di == head_dev) {
+        if (di == head_dev && !(front_only && part_skip_dense())) {
             head = d.head;
             norm_w = d.norm_w;
             d_norm = d.d_norm;
@@ -9827,7 +9829,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     return false;
             }
         }
-        if (g.n_mtp > 0 && block_dev(di)) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
+        if (g.n_mtp > 0 && block_dev(di) && !(front_only && part_skip_dense())) {   // (every device with a block seeds its own: DS4_DRAFT_DEV)
             if (!mat(d, "mtp.0.main_proj", d.d_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d.d_proj_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -10600,9 +10602,14 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 o.expert_cache && recent_allowed() &&
                 (std::none_of(groups[gi].mem.begin(), groups[gi].mem.end(), x3_lends) || lend_auto_fit)) {
                 std::vector<place::QLayer> q;
-                for (const Layer& l : L)
-                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1)
-                        q.push_back({l.il, l.n_exp, ucount(l), place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || l.n_cls != 1) continue;
+                    if (away(l.il)) {
+                        l.n_vram = 0;
+                        continue;
+                    }
+                    q.push_back({l.il, l.n_exp, ucount(l), place::shares(prof.data() + (size_t) l.il * g.n_exp, l.n_exp)});
+                }
                 std::vector<int> s0, s2;
                 place::queue(q, budget, recent_n, 0, s0);
                 fitted = place::queue(q, budget, recent_n, 2, s2);
@@ -17847,7 +17854,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             Dev& d = devs[di];
             const Layer *first = nullptr, *last = nullptr;
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             if (first == nullptr) first = &member(l0, m);
@@ -17991,7 +17998,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             const Layer* last = nullptr;
             bool kind_held[5] = {}, kind_run[5] = {};   // (by the attention's GEMVs: 2, 3 or 4)
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             const Layer& x = member(l0, m);
@@ -18285,7 +18292,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             Dev& d = devs[di];
             std::vector<const Layer*> ls;
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int mm = 0; mm < l0.nm; ++mm)
                         if (member(l0, mm).dev == (int) di) ls.push_back(&member(l0, mm));
             if (ls.empty()) continue;
@@ -18687,7 +18694,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             std::vector<std::pair<const Layer*, const Layer*>> pairs, all;
             for (size_t j = 0; j + 1 < L.size(); ++j) {
                 const Layer &a0 = L[j], &b0 = L[j + 1];
-                if (a0.mtp || b0.mtp) continue;
+                if (a0.mtp || b0.mtp || away(a0.il) || away(b0.il)) continue;
                 for (int m = 0; m < a0.nm && m < b0.nm; ++m)
                     if (member(a0, m).dev == (int) di && member(b0, m).dev == (int) di &&
                         member(a0, m).gate_w != nullptr && member(b0, m).gate_w != nullptr &&
@@ -19133,8 +19140,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     err = "DS4_SPLIT_CYCLIC: layer " + std::to_string(il) + " reads Engram rows - not allowed in wrap-back runs";
                     return false;
                 }
-            if (part_srv || part_link()) {
-                err = "DS4_SPLIT_CYCLIC: not for a pool of PCs";
+            if (part_srv || (par && (part_link() || !o.remote_part.empty()))) {
+                err = "DS4_SPLIT_CYCLIC: not for a part server or --threads on pool";
                 return false;
             }
             back_grps.assign(groups.size(), 0);
@@ -19161,8 +19168,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                       "back to a group (n@g)";
                 return false;
             }
-        if (part_srv || part_link()) {
-            err = "DS4_SPLIT: n@g is not for a pool of PCs";
+        if (part_srv || (par && (part_link() || !o.remote_part.empty()))) {
+            err = "DS4_SPLIT: n@g is not for a part server or --threads on pool";
             return false;
         }
         L[(size_t) back_at].back = true;
@@ -21124,6 +21131,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             err = "DS4_EXL3_STREAM requires RAM-pinned EXL3 (NH=1) or RAM-pinned GGUF (--mmap-experts off), pinned host RAM, no helper/store";
             return false;
         }
+        if (x3s_mode == 2 && par && devs.size() > 1) {
+            err = "DS4_EXL3_STREAM=2 cooperative peer mode requires --threads off (serial decode dispatch) on multi-GPU; use --threads off (supported on --remote-part fronts) or DS4_EXL3_STREAM=0/1";
+            return false;
+        }
         x3s_layer.assign(L.size(), 0);
         x3s_dev.clear();
         for (size_t di = 0; di < devs.size(); ++di) x3s_dev.push_back(std::make_unique<X3sDev>());
@@ -21131,7 +21142,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int n_on = 0;
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
-            if ((size_t) l.il != i || l.mtp || l.nm != 1 || l.n_cls != 1 || l.n_exp <= l.n_vram)
+            if ((size_t) l.il != i || l.mtp || away(l.il) || l.nm != 1 || l.n_cls != 1 || l.n_exp <= l.n_vram)
                 continue;
             if (l.lay.fmt == gg::kFmtMXFP4) {
                 bool match = l.blob > 0 && (l.blob & 15u) == 0u && i < cp_lay.size() && cp_lay[i][3] > 0;
@@ -27269,7 +27280,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
                 // layer, those from the cut on)
-                if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
+                if (last && mi == 0 && il + 1 < g.nl && !away(il + 1) && run.runs(k, il + 1)) {
                     const int nnext = L[(size_t) il + 1].nm;
                     const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
                     uint8_t* ch = cb ? c.hand2[0] : c.hand[0];
@@ -27290,7 +27301,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 drain_late(late_max_lag);
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
-            if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, s, err))
+            if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, last_k, s, err))
                 return false;
             if (trace && !c.flow && tr_ev.size() == 3 + 2 * (size_t) k) tr_rec(s);   // (DS4_RUN_TRACE: chunk k's end)
             if (eg_late && eg_src == di) eg_next.get();   // (DS4_EG_LATE: the reader done - every table was waited for)
@@ -27410,6 +27421,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         // three times (from the disk, then in RAM: the faster of two)
         int best = -1, most = 0;
         for (int il = 0; il < g.nl; ++il) {
+            if (away(il)) continue;
             int n = 0;
             for (int e = 0; e < L[(size_t) il].n_exp; ++e) n += L[(size_t) il].slot[(size_t) e] < 0;
             if (n > most) most = n, best = il;
@@ -29618,7 +29630,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (b->live) eg_finish(*b);
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
         eg_stats();
-        Dev& d = devs[(size_t) head_dev];
+        Dev& d = devs[(size_t) (part_link() ? L[(size_t) part_hi - 1].dev : head_dev)];
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
@@ -29660,6 +29672,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
         for (int il = 0; il < g.nl; ++il) {
+            if (away(il)) continue;   // (the pool: another PC's layer)
             Layer& l = L[(size_t) il];
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
@@ -29695,6 +29708,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             }
         }
         if (dump_h != nullptr) std::fwrite(dump.data(), 4, dump.size(), dump_h);
+        if (away(g.nl - 1)) return true;
         if (cur != head_dev) {
             err = "the head is not on the last layer's GPU";
             return false;
@@ -30761,7 +30775,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
-            if (last && mi == 0 && il + 1 < g.nl)
+            if (last && mi == 0 && il + 1 < g.nl && !away(il + 1))
                 xfer_put(hand_xfer(cb ? d.hand2 : d.hand, d, T, true), cb ? d.hand_flag2 : d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && is_back_grp(d.grp) && !idle_ev.empty()) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
