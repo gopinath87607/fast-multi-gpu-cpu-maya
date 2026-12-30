@@ -554,6 +554,8 @@ struct Pack {
             }
         }
         model_dir = str("model_dir");
+        if (model_dir == "..") model_dir = d + "/..";
+        else if (model_dir == ".") model_dir = d;
         std::FILE* f = std::fopen((d + "/tensors.txt").c_str(), "r");
         if (f == nullptr) {
             err = d + "/tensors.txt: not found";
@@ -589,6 +591,26 @@ struct Pack {
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
+        // Portable pack fallback: if recorded model_dir was created on another machine/path
+        // (e.g. a HuggingFace RPC slice downloaded to any folder), fall back to <pack>/.. or <pack>.
+        if (!files.empty()) {
+            const os::fd_t probe = os::open_ro(model_dir + "/" + files[0]);
+            if (probe != os::kBadFd) {
+                os::close_fd(probe);
+            } else {
+                const os::fd_t p_up = os::open_ro(d + "/../" + files[0]);
+                if (p_up != os::kBadFd) {
+                    os::close_fd(p_up);
+                    model_dir = d + "/..";
+                } else {
+                    const os::fd_t p_here = os::open_ro(d + "/" + files[0]);
+                    if (p_here != os::kBadFd) {
+                        os::close_fd(p_here);
+                        model_dir = d;
+                    }
+                }
+            }
+        }
         for (const std::string& fn : files) {
             const std::string p = model_dir + "/" + fn;
             const os::fd_t fd = os::open_ro(p);

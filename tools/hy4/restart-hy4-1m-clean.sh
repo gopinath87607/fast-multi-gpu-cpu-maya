@@ -36,19 +36,20 @@ srv_pids=$(pgrep -f "$ROOT/serve/server.py" 2>/dev/null || true)
 if [ -n "${srv_pids:-}" ]; then
   kill $srv_pids 2>/dev/null || true
 fi
-for proc in maya-hy4 maya-ds4 strata-nemochonk pin_experts pin_scales; do
+for proc in maya-hy4 maya-ds4 strata-nemochonk strata-glimmer pin_experts pin_scales; do
   pkill -x "$proc" 2>/dev/null || true
 done
 
 # Wait for engines to release RAM/VRAM and port 8080 before starting again.
 for _ in $(seq 1 30); do
   if ! pgrep -x maya-hy4 >/dev/null 2>&1 && ! pgrep -x maya-ds4 >/dev/null 2>&1 && \
+     ! pgrep -x strata-nemochonk >/dev/null 2>&1 && ! pgrep -x strata-glimmer >/dev/null 2>&1 && \
      ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-for proc in maya-hy4 maya-ds4 strata-nemochonk pin_experts pin_scales; do
+for proc in maya-hy4 maya-ds4 strata-nemochonk strata-glimmer pin_experts pin_scales; do
   pkill -9 -x "$proc" 2>/dev/null || true
 done
 pkill -9 -f "$ROOT/serve/server.py" 2>/dev/null || true

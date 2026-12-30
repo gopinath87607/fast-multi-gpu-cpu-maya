@@ -15,7 +15,7 @@ srv_pids=$(pgrep -f "$ROOT/serve/server.py" 2>/dev/null || true)
 if [ -n "${srv_pids:-}" ]; then
   kill $srv_pids 2>/dev/null || true
 fi
-for bin in maya-ds4 maya-hy4 strata-glimmer; do
+for bin in maya-ds4 maya-hy4 strata-nemochonk strata-glimmer; do
   eng_pids=$(pgrep -x "$bin" 2>/dev/null || true)
   if [ -n "${eng_pids:-}" ]; then
     kill $eng_pids 2>/dev/null || true
@@ -27,12 +27,13 @@ pkill -x pin_scales 2>/dev/null || true
 # Wait for the engine to release its RAM (and port 8080) before starting again.
 for _ in $(seq 1 30); do
   if ! pgrep -x maya-ds4 >/dev/null 2>&1 && ! pgrep -x maya-hy4 >/dev/null 2>&1 && \
-     ! pgrep -x strata-glimmer >/dev/null 2>&1 && ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1; then
+     ! pgrep -x strata-nemochonk >/dev/null 2>&1 && ! pgrep -x strata-glimmer >/dev/null 2>&1 && \
+     ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-for bin in maya-ds4 maya-hy4 strata-glimmer; do
+for bin in maya-ds4 maya-hy4 strata-nemochonk strata-glimmer; do
   pkill -9 -x "$bin" 2>/dev/null || true
 done
 pkill -9 -f "$ROOT/serve/server.py" 2>/dev/null || true

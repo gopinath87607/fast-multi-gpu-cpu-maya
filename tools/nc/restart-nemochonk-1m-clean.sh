@@ -24,7 +24,9 @@ CONFIG_ARG="${1:-${NC_CONFIG:-}}"
 srv_pids=$(pgrep -f "$ROOT/serve/server.py" 2>/dev/null || true)
 nc_pids=$(pgrep -f "$ROOT/build-nemochonk/strata-nemochonk" 2>/dev/null || true)
 ds4_pids=$(pgrep -x maya-ds4 2>/dev/null || true)
-for p in $srv_pids $nc_pids $ds4_pids; do
+hy4_pids=$(pgrep -x maya-hy4 2>/dev/null || true)
+glm_pids=$(pgrep -x strata-glimmer 2>/dev/null || true)
+for p in $srv_pids $nc_pids $ds4_pids $hy4_pids $glm_pids; do
   kill "$p" 2>/dev/null || true
 done
 pkill -x pin_experts 2>/dev/null || true
@@ -34,7 +36,9 @@ pkill -x pin_scales 2>/dev/null || true
 for _ in $(seq 1 60); do
   if ! pgrep -f "$ROOT/build-nemochonk/strata-nemochonk" >/dev/null 2>&1 &&
      ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1 &&
-     ! pgrep -x maya-ds4 >/dev/null 2>&1; then
+     ! pgrep -x maya-ds4 >/dev/null 2>&1 &&
+     ! pgrep -x maya-hy4 >/dev/null 2>&1 &&
+     ! pgrep -x strata-glimmer >/dev/null 2>&1; then
     break
   fi
   sleep 1
@@ -42,6 +46,8 @@ done
 pkill -9 -f "$ROOT/build-nemochonk/strata-nemochonk" 2>/dev/null || true
 pkill -9 -f "$ROOT/serve/server.py" 2>/dev/null || true
 pkill -9 -x maya-ds4 2>/dev/null || true
+pkill -9 -x maya-hy4 2>/dev/null || true
+pkill -9 -x strata-glimmer 2>/dev/null || true
 sleep 2
 sync
 

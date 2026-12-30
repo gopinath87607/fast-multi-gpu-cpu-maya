@@ -237,7 +237,7 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 
 ### Detailed Benchmark Reports & Progress Charts
 
-- **DeepSeek-V4.1-Flash `UD-Q2_K_XL` 5-GPU 1 Gbps RPC (`RTX 3080 16 GB`) & Solo 4-GPU Tier A Report (`2026-12-30`)**: [docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md](docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md) (5 pool engine fixes in `932410be0` including serial cooperative `DS4_EXL3_STREAM=2` fronts + DSpark `L37/L38` tap forwarding for `--part-from > 37`: `R5` hits **`29.56 tok/s`** at `8.1K` [`+11.2%`, `706.5` PF] and **`27.65 tok/s`** at `32.3K` [`+15.1%`, exact SHA `3fa2b46618e2`, `1,188.8` PF] with **`-5.93 GiB` Linux RSS** & `Eng VmSwap=0`; opt-in Solo 4-GPU Tier A `DS4_KV_GROW=1` reclaims `+144` VRAM slots [`+1.75 GB`] for **`29.75` reason / `29.71` warm_code / `730.3` 8.1K PF / `27.85` avg4**; `MAYA_DS4_ARENA_THP=1` rejected due to `+390 MiB` THP compaction swap)
+- **DeepSeek-V4.1-Flash `UD-Q2_K_XL` 5-GPU 1 Gbps RPC (`RTX 3080 16 GB`) & Solo 4-GPU Tier A Report (`2026-12-30`)**: [docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md](docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md) · **Setup & Weight Download Guide**: [docs/DS4-RPC-GUIDE.md](docs/DS4-RPC-GUIDE.md) · **Pre-Sliced 25.8 GB HF Pack**: [`gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37`](https://huggingface.co/gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37) (5 pool engine fixes in `932410be0` including serial cooperative `DS4_EXL3_STREAM=2` fronts + DSpark `L37/L38` tap forwarding for `--part-from > 37`: `R5` hits **`29.56 tok/s`** at `8.1K` [`+11.2%`, `706.5` PF] and **`27.65 tok/s`** at `32.3K` [`+15.1%`, exact SHA `3fa2b46618e2`, `1,188.8` PF] with **`-5.93 GiB` Linux RSS** & `Eng VmSwap=0`; opt-in Solo 4-GPU Tier A `DS4_KV_GROW=1` reclaims `+144` VRAM slots [`+1.75 GB`] for **`29.75` reason / `29.71` warm_code / `730.3` 8.1K PF / `27.85` avg4**; `MAYA_DS4_ARENA_THP=1` rejected due to `+390 MiB` THP compaction swap)
 - **Math, Kernel & Systems Inference Optimization Roadmap (`2026-12-29`)**: [docs/research/2026-12-29-math-inference-optimization-roadmap.md](docs/research/2026-12-29-math-inference-optimization-roadmap.md) (16 ranked 2025–2026 optimizations across all 4 engines with verified license audit: `DS4_ARENA_THP=1`, `DS4_KV_GROW=1` on RAM-pinned GGUF+`LEND=3`, lossless draft-only `DS4_DRAFT_PRIOR`/`DS4_DRAFT_RESIDENT_SKIP_W`, `HybriMoE`/`FineMoE` `DS4_RECENT_SCORE=1`, zero-syscall `io_uring` `READ_FIXED`/`REGISTER_FILES`/`SQPOLL`, `EVICT`+`Sequoia` mini-tree verify, `DFloat11`, `sm_120` `MXFP4` Tensor Cores, `TurboQuant` 3-bit KV)
 - **DeepSeek-V4.1-Flash `UD-Q2_K_XL` Lossless EXL3-Parity & Phase 3 Tuning Report (`2026-12-29`)**: [docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md](docs/benchmarks/2026-12-29-ds4-ud-q2kxl-parity.md) (`LEND=3` + `RECENT=32` + dual-acc AVX-2+F16C IQ kernels + `NH=2` direct swaps + SM-pull peers + CE Prefetch `MIN_TOK=2` + `Q8MV_TC=2`/`BF16_TC=1` + `ATTN_OL=1`/`LATE_POST=1` + `PUB_FOLD=1`/`ROUTE_WARP=1`/`HC_MIX_SPLIT=1` + `CHUNK_AUTO=1`/`FAT_RING=4096`: `+24.0%` avg5 decode to **`26.04 tok/s`** [peak **`28.71`**], beats `EXL3 2.9bpw` by `+15.1%` to `+20.7%` decode & **`+61–70%` 8.1K prefill** [`686.8–722.9 tok/s` @ 8.1K, `1,196.4–1,214.3 tok/s` @ 32.3K], `VmSwap=0 MiB`)
 - **3-Model Opt-In Flag + HorizonKV (`WHT-4`) A/B Research (`2026-12-28`)**: [docs/benchmarks/2026-12-28-fastmaya-opt-ab.md](docs/benchmarks/2026-12-28-fastmaya-opt-ab.md) (NemoChonk-Nano-95B **HKV `WHT-4` KV**: `10.00 → 3.09 GiB` KV VRAM, `+2,306` VRAM experts, **`+22.7%` 8.2K PF (`1,392.7 tok/s`)**, **`+10.9%` dec (`58.08 tok/s`)**, bit-identical 128-tok SHA, beats FP8 too; Hy4.1-Flash SSD-Engram `+7.1%` code / `+13.3%` post-7.7K dec; DeepSeek-V4.1-Flash `2.9bpw` `+6.5%` reasoning to **`24.95 tok/s`**; `VmSwap=0 MiB`)
@@ -589,11 +589,15 @@ tools/ds4/restart-ds4-1214-q2kxl-1m-clean.sh
 tools/ds4/start-ds4-1m-fast.sh
 tools/ds4/start-ds4-1214-q2kxl-1m-fast.sh
 
-# 5-GPU 1 Gbps TCP RPC (4× Linux GPUs + remote 16 GB GPU running --part-serve --part-from 39)
-# 1) Build compact 15–26 GB slice on Linux:
-python3 tools/ds4/build_part_slice.py --out /path/to/maya-part37 --part-from 37 --remote-dir C:/maya-part37
+# 5-GPU 1 Gbps TCP RPC (4× Linux GPUs + remote 16 GB+ GPU running --part-serve --part-from 39)
+# Full step-by-step guide & weight download instructions: docs/DS4-RPC-GUIDE.md
+# 1) On remote Windows/Linux GPU — download pre-sliced 25.8 GB weights from HuggingFace (MIT):
+#      hf download gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37 --local-dir C:\maya-part37
+#    (Or build locally on Linux: python3 tools/ds4/build_part_slice.py --out /path/to/maya-part37 --part-from 37)
 # 2) On Windows RTX 3080 16 GB:  powershell -ExecutionPolicy Bypass -File tools\ds4\start-ds4-1214-part39-win.ps1
-# 3) On Linux 4-GPU server:
+# 3) On Linux 4-GPU server (clean restart checks remote reachability first, then flushes swap/cache):
+tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh 10.0.0.2:50052
+# Or direct launch without sudo swap flush:
 tools/ds4/start-ds4-1214-q2kxl-1m-rpc.sh 10.0.0.2:50052
 ```
 

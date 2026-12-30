@@ -1,6 +1,9 @@
 #!/bin/bash
-# Stop the DS4 server/engine, clean memory state, then start the locked 1M config.
+# Stop any running DS4/Hy4/NemoChonk/Glimmer server/engine, clean memory state, then start
+# the locked 1M DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw RAM-pin config.
 # Persistent repo copy (not /tmp).
+#
+# Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 #
 # Foreground in a terminal (sudo prompts here):
 #   /home/gopi/strata-deepseek4/tools/ds4/restart-ds4-1m-clean.sh
@@ -12,26 +15,32 @@ set -u
 
 ROOT=/home/gopi/strata-deepseek4
 
-# Stop server and engine cleanly.  Full-path pattern avoids matching the caller.
+# Stop server and any running engine/pin helpers cleanly. Full-path pattern avoids matching the caller.
 srv_pids=$(pgrep -f "$ROOT/serve/server.py" 2>/dev/null || true)
 if [ -n "${srv_pids:-}" ]; then
   kill $srv_pids 2>/dev/null || true
 fi
-eng_pids=$(pgrep -x maya-ds4 2>/dev/null || true)
-if [ -n "${eng_pids:-}" ]; then
-  kill $eng_pids 2>/dev/null || true
-fi
+for bin in maya-ds4 maya-hy4 strata-nemochonk strata-glimmer; do
+  eng_pids=$(pgrep -x "$bin" 2>/dev/null || true)
+  if [ -n "${eng_pids:-}" ]; then
+    kill $eng_pids 2>/dev/null || true
+  fi
+done
 pkill -x pin_experts 2>/dev/null || true
 pkill -x pin_scales 2>/dev/null || true
 
-# Wait for the engine to release its ~208 GB RAM (and port 8080) before starting again.
+# Wait for engines to release RAM (~208 GB) and port 8080 before starting again.
 for _ in $(seq 1 30); do
-  if ! pgrep -x maya-ds4 >/dev/null 2>&1 && ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1; then
+  if ! pgrep -x maya-ds4 >/dev/null 2>&1 && ! pgrep -x maya-hy4 >/dev/null 2>&1 && \
+     ! pgrep -x strata-nemochonk >/dev/null 2>&1 && ! pgrep -x strata-glimmer >/dev/null 2>&1 && \
+     ! pgrep -f "$ROOT/serve/server.py" >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-pkill -9 -x maya-ds4 2>/dev/null || true
+for bin in maya-ds4 maya-hy4 strata-nemochonk strata-glimmer; do
+  pkill -9 -x "$bin" 2>/dev/null || true
+done
 pkill -9 -f "$ROOT/serve/server.py" 2>/dev/null || true
 sleep 2
 sync

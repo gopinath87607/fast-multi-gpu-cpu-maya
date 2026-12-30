@@ -1,15 +1,18 @@
-﻿# Tuned Windows 16 GB GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
+﻿# Tuned Windows 16 GB+ GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
 # for DeepSeek-V4.1-Flash UD-Q2_K_XL (--part-from 39: Layer 39 384/384 100% host-free in VRAM
 # + 100/128 DSpark experts in VRAM + LM head + lossless decode fusions/TC/Q8-Markov).
 #
+# Pre-sliced 25.8 GB weights on HuggingFace (works for --part-from 39, 38, or 37):
+#   hf download gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37 --local-dir C:\maya-part37
+#
 # Pairs with Linux front config: configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rpc39.json
-# and Linux launch script:       tools/ds4/start-ds4-1214-q2kxl-1m-rpc.sh <WIN_IP>:50052
+# and Linux launch script:       tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 param(
     [string]$Exe = "C:\fast-multi-gpu-cpu-maya\build\Release\maya-ds4.exe",
     [string]$PackDir = "C:\maya-part37\maya-ds4",
-    [string]$Profile = "C:\maya-part37\expert-profile.bin",
+    [string]$Profile = "",
     [int]$Port = 50052,
     [int]$PartFrom = 39,
     [int]$Gpu = 0,
@@ -22,13 +25,40 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path $Exe)) {
-    throw "maya-ds4.exe not found at $Exe — build Release first."
+    throw "maya-ds4.exe not found at $Exe — build Release first (see docs/DS4-RPC-GUIDE.md)."
 }
 if (-not (Test-Path $PackDir)) {
-    throw "Compact pack directory not found at $PackDir — build via tools/ds4/build_part_slice.py."
+    throw @"
+Compact RPC pack directory not found at $PackDir.
+Download the pre-sliced 25.8 GB pack from HuggingFace:
+  pip install -U huggingface_hub
+  hf download gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37 --local-dir C:\maya-part37
+Or slice locally from your Linux full pack with tools/ds4/build_part_slice.py (see docs/DS4-RPC-GUIDE.md).
+"@
 }
 
-# Verified lossless decode / TensorCore / fusion / Q8-Markov flags for the 16 GB part server.
+$ParentDir = Split-Path -Parent (Resolve-Path $PackDir)
+if ([string]::IsNullOrWhiteSpace($Profile)) {
+    $Profile = Join-Path $ParentDir "expert-profile.bin"
+}
+
+# Keep ds4.txt's model_dir synced with the actual folder containing part37.bin/dummy.bin so
+# downloading the HuggingFace repo into any directory (e.g. D:\maya-part37) works seamlessly.
+$Ds4Txt = Join-Path $PackDir "ds4.txt"
+if ((Test-Path $Ds4Txt) -and ((Test-Path (Join-Path $ParentDir "part37.bin")) -or (Test-Path (Join-Path $ParentDir "part$PartFrom.bin")))) {
+    $ModelDirUnix = ($ParentDir -replace '\\', '/')
+    $Lines = Get-Content $Ds4Txt
+    $Expected = "model_dir $ModelDirUnix"
+    if (-not ($Lines -contains $Expected)) {
+        Write-Host "Updating model_dir in $Ds4Txt -> $ModelDirUnix"
+        $Updated = $Lines | ForEach-Object {
+            if ($_ -like "model_dir *") { $Expected } else { $_ }
+        }
+        [System.IO.File]::WriteAllLines($Ds4Txt, $Updated, (New-Object System.Text.UTF8Encoding($false)))
+    }
+}
+
+# Verified lossless decode / TensorCore / fusion / Q8-Markov flags for the 16 GB+ part server.
 # With --part-from 39 and DS4_DRAFT_VRAM=100 on RTX 3080 16 GB:
 #   - Layer 39 fits 384/384 experts in VRAM (5.20 GB, 100% host-free)
 #   - DSpark blocks 0..2 fit 100/128 hottest experts each in VRAM (5.64 GB, ~98% hit rate)

@@ -5,6 +5,8 @@
 # in the RAM-pin config; DS4_CHUNK_MIN=64 routes 64-511 token prompts through the chunked path,
 # DS4_PREFILL_CPU_SORT=1 + DS4_PREFILL_CPU_CHEAP=1 order/select the cheapest CPU-share experts, and
 # DS4_YOCO_MIN=1 + DS4_YOCO_CUT_ROWS=1 cut inside one chunk below the 1152-token skip cliff).
+#
+# Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 # Usage: tools/ds4/start-ds4-1m-fast.sh
 set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
