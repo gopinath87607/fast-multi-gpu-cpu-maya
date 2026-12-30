@@ -70,8 +70,8 @@ def main() -> None:
     ap.add_argument(
         "--dummy-mib",
         type=int,
-        default=16,
-        help="Size of dummy.bin placeholder in MiB (default: 16 MiB so any expert-sized away probe stays in bounds).",
+        default=32,
+        help="Size of dummy.bin placeholder in MiB (default: 32 MiB so any expert-sized away probe stays in bounds, including EXL3 2.9/3.5bpw).",
     )
     ap.add_argument(
         "--local-test-pack",

@@ -8644,7 +8644,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const Layer* lp = nullptr;
         std::vector<int> es;
         for (const Layer& l : L) {
-            if (l.nm != 1 || l.mtp || l.packed_host || l.slot.size() < (size_t) l.n_exp) continue;
+            if (l.nm != 1 || l.mtp || away(l.il) || l.packed_host || l.slot.size() < (size_t) l.n_exp) continue;
             es.clear();
             for (int e = 0; e < l.n_exp && es.size() < 64; ++e)
                 if (l.slot[(size_t) e] < 0 && pcpu_ram(l, e)) es.push_back(e);
@@ -11042,7 +11042,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 const double sc = sum > 0 ? 512.0 / sum : 0.0;
                 for (int e = 0; e < l.n_exp; ++e) l.heat[(size_t) e] = (float) (p[e] * sc);
             }
-            const int n_host = l.n_exp - l.n_vram;
+            const bool skip_host = away(l.il) || (front_only && l.mtp);
+            const int n_host = skip_host ? 0 : (l.n_exp - l.n_vram);
             {   // the CPU lane's parts of an expert (in place: the whole expert, its pieces where the file has them)
                 for (int X = 0; X < NH; ++X) {
                     auto& h = l.hls[X];
@@ -11108,7 +11109,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 }
             }
             l.hh.assign((size_t) l.n_exp, {nullptr, nullptr, nullptr, nullptr});
-            if (l.lay.fmt == gg::kFmtMXFP4) {   // a GGUF's (or mixed-pack MXFP4 MTP's): read in place from the file's mapping
+            if (skip_host) {
+                // (the pool: away layers on the other side, or unused DSpark on front_only - allocate 0 host RAM)
+            } else if (l.lay.fmt == gg::kFmtMXFP4) {   // a GGUF's (or mixed-pack MXFP4 MTP's): read in place from the file's mapping
                 for (int r = 0; r < 3; ++r) {
                     if (pk.map(l.mx_file[r]) == nullptr) {
                         err = "mapping " + pk.files[(size_t) l.mx_file[r]] + " failed";
@@ -11193,7 +11196,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                         }
                     }
                     if (X == 0) l.host_numa = target;
-                    void* m = node_map(bytes, target, n_nodes);
+                    static const bool exl3_thp = [] {
+                        const char* v = std::getenv("MAYA_DS4_ARENA_THP");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    void* m = node_map(bytes, target, n_nodes, exl3_thp);
                     if (m == nullptr) {
                         err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
                               " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
@@ -11328,7 +11335,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::vector<Job> jobs;
         size_t maxb = 0;
         for (const Layer& l : L) {
-            if (l.lay.fmt != gg::kFmtMXFP4) continue;
+            if (l.lay.fmt != gg::kFmtMXFP4 || away(l.il) || (front_only && l.mtp)) continue;
             maxb = std::max(maxb, l.blob);
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e, l.slot[(size_t) e] < 0});
@@ -11417,7 +11424,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         };
         std::vector<Warm> warm;
         for (const Layer& l : L) {
-            if (away(l.il) || l.lay.fmt != gg::kFmtMXFP4) continue;   // (the pool: the other side's layers - never copied into RAM nor read ahead here)
+            if (away(l.il) || (front_only && l.mtp) || l.lay.fmt != gg::kFmtMXFP4) continue;   // (the pool: the other side's layers - never copied into RAM nor read ahead here)
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
             double sum = 0;
             for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -12630,6 +12637,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         std::vector<Job> jobs;
         bool has_mx = false;
         for (const Layer& l : L) {
+            if (away(l.il) || (front_only && l.mtp)) continue;
             if (l.lay.fmt == gg::kFmtMXFP4) { has_mx = true; continue; }
             for (int e = 0; e < l.n_exp; ++e)
                 if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
@@ -12638,7 +12646,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
             for (const Layer& l : L) {
-                if (l.lay.fmt == gg::kFmtMXFP4) continue;
+                if (away(l.il) || (front_only && l.mtp) || l.lay.fmt == gg::kFmtMXFP4) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -16039,7 +16047,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (recent_n <= 0 || !o.expert_cache) why = "no recent slots (the expert cache off, or DS4_RECENT=0)";
         else if (pk.gguf ? !copy_mode : file_experts) why = "only for an EXL3 or RAM-copied GGUF pack whose CPU-lane experts are in RAM";
         else if (tp_borrow_on() || lent) why = "not with DS4_TP_BORROW";
-        else if (part_link()) why = "not with part servers";
+        else if (part_srv || (part_link() && par)) why = "not with part servers or threaded links";
         if (why != nullptr) {
             std::fprintf(stderr, "ds4: DS4_KV_GROW: off - %s\n", why);
             return;

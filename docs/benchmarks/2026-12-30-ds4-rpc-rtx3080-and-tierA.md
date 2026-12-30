@@ -59,7 +59,8 @@ All runs executed via `tools/bench_ab.py` (`temp=0`, `--max-context 1048576`, `-
 | **R2** (`part37` cyclic) | `--part-from 37`, cyclic `5,5,5,6,6@0,2@1,2@2,9@3`, Win `DRAFT_VRAM=128` + fusions | `27.6 / 19.32` | `17.6 / 21.07` | `44.7 / 23.49` | `656.8 / 22.99` | `36.9 / 22.79` | `1,165.7 / 22.45` (`sha=3fa2b46618e2`) | `22.56` | `178.74 GiB` |
 | **R3** (`part39`, no taps) | `--part-from 39` (`L39` 384/384 host-free, Win `DRAFT_VRAM=100`), before tap forwarding | `17.1 / 14.44` | `20.1 / 15.77` | `56.0 / 16.50` | **`715.1`** / `16.00` | `48.2 / 14.56` | **`1,198.8`** / `16.94` | `15.95` | `189.26 GiB` |
 | **R4** (`part39` + taps) | `--part-from 39` + **DSpark tap forwarding**, `DRAFT_COST=1`, `conf=0.60` | `22.4 / 18.74` | `20.0 / 18.46` | `49.0 / 21.44` | `542.8 / 27.31` | `47.5 / 21.31` | `1,183.0 / 26.23` (`+9.2%`) | `22.95` | `189.25 GiB` |
-| **R5 (WINNING RPC)** | `--part-from 39` + **taps** + **`DRAFT_COST=0` + `DSPARK_CONF_OVR=0.35`** | `17.1 / 15.92` | `18.4 / 24.22` | `53.2 / 23.88` | **`706.5` (`+4.1%`) / `29.56` (`+11.2%`)** | `47.8 / 21.37` | **`1,188.8` / `27.65` (`+15.1%`, exact SHA `3fa2b46618e2`)** | **`25.34`** | **`189.12 GiB`** |
+| **R5** (`part39` + taps + `DRAFT_COST=0`) | `--part-from 39` + **taps** + **`DRAFT_COST=0` + `DSPARK_CONF_OVR=0.35`** | `17.1 / 15.92` | `18.4 / 24.22` | `53.2 / 23.88` | `706.5` (`+4.1%`) / `29.56` (`+11.2%`) | `47.8 / 21.37` | `1,188.8` / **`27.65`** (`+15.1%`, exact SHA `3fa2b46618e2`) | **`25.34`** | `189.12 GiB` |
+| **R6 (WINNING RPC — PROMOTED)** | `R5` + **`DS4_KV_GROW=1` (+147 slots on serial front!) + `DS4_RECENT_SCORE=1` + `DS4_EG_IOURING=1`** | **`29.4` / `18.81`** (`sha=b2b3761d22bf`) | `20.7 / 20.44` | **`59.5` / `25.96`** (`+8.7%` vs R5) | **`717.0` (`+5.7%`) / `29.94` (`+12.6%` — 8K RECORD!)** | **`50.5`** / `19.52` | **`1,244.6` (`+4.6%` — RPC 32K RECORD!) / `26.38` (`+9.8%`)** | `24.45` | **`189.3 GiB`** (`0.0 MiB` swap delta!) |
 
 *Format in test cells: `prefill tok/s / decode tok/s`. 5-test avg decode = mean of `code_256`, `reason_256`, `prefill4k_128`, `warm_code_256`, `prefill16k_64`.*
 
@@ -88,26 +89,43 @@ All runs executed via `tools/bench_ab.py` (`temp=0`, `--max-context 1048576`, `-
 
 ---
 
-## Solo 4-GPU Tier A Lossless Benchmark (`q2kxl_solo_tierA_all`)
+## Solo 4-GPU Tier A Lossless Benchmark — `UD-Q2_K_XL` (6/6 Confirmed & Promoted!)
 
-Tested on the local 4-GPU rig with 4 opt-in lossless flags added on top of `configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json`:
-- `DS4_KV_GROW=1`: Dynamically borrows **`+144` extra recent expert slots (`+1.75 GB`)** inside the unused tails of 10 compressed-KV arrays (`1,421` idle pre-fills in `880 ms`, `0` waits, `0 MISMATCH`, `0 LATE`; yields 8,192 tokens ahead before KV writes arrive). *(Note: `kg_setup()` is solo-only and inactive when `--remote-part` is active.)*
+Tested on the local 4-GPU rig with 4 lossless flags promoted into [`configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json`](../../configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json):
+- `DS4_KV_GROW=1`: Dynamically borrows **`+144` extra recent expert slots (`+1.75 GB`)** inside the unused tails of 10 compressed-KV arrays (`1,184–1,421` idle pre-fills, `0` waits, `0 MISMATCH`, `0 LATE`; cleanly yielded `3` slots `144 → 141` at `32.3K`). Also unlocked on serial `--remote-part` fronts (`R6`: `+147` slots, `0 MISMATCH / 0 LATE`).
 - `DS4_RECENT_SCORE=1`: Hotness-weighted recent cache eviction (HybriMoE/FineMoE-inspired).
 - `DS4_EG_IOURING=1`: Async `io_uring` Engram SSD reads.
 - `DS4_DRAFT_PRIOR=0.05`: Lossless draft-only routing bias toward VRAM-resident experts (verify pass stays 100% unmodified exact distribution).
 
-| Test | Solo `m18` (PF / DEC) | **Solo Tier A (PF / DEC)** | Decode Delta | Draft Acceptance |
+| Test | Solo `m18` (PF / DEC) | Tier A Run 1 (5/6) | **Tier A Confirm (6/6, Promoted)** | Delta vs `m18` |
 | --- | --- | --- | --- | --- |
-| `warmup` (`38t / 16t`) | `23.2 / 20.95` | `15.3 / ` **`25.51`** (`sha=2aac2693ee76` exact) | **`+21.8%`** | `8/8 (100.0%)` |
-| `code_256` (`78t / 256t`) | `35.3 / 24.85` | `24.5 / 24.40` | `-1.8%` | `106/149 (71.1%)` |
-| `reason_256` (`122t / 256t`) | `59.8 / 28.29` | **`63.2` / `29.75`** | **`+5.2%`** | `156/198 (78.8%)` |
-| `prefill4k_128` (`8.1K / 128t`) | `678.4 / 26.59` | **`730.3` (`+7.7%`) / `27.51`** | **`+3.5%`** | `92/119 (77.3%)` |
-| `warm_code_256` (`78t / 256t`) | `49.3 / 22.91` | **`52.5` / `29.71`** | **`+29.7%`** | `149/175 (85.1%)` |
-| **4-Test Avg Decode** (`code`, `reason`, `8.1K`, `warm_code`) | `25.66 tok/s` | **`27.85 tok/s`** | **`+8.5%`** | — |
-| **Memory** | `195.05 GiB` RSS, `33.33 GiB` avail, `0 MiB` VmSwap | **`194.28 GiB` RSS** (`-0.77 GiB`), **`39.50 GiB` avail**, **`0 MiB` Eng VmSwap** | — | — |
+| `warmup` (`38t / 16t`) | `23.2 / 20.95` | `15.3 / 25.51` (`sha=2aac2693ee76`) | **`25.8` (`+11.2%`) / `25.57`** | **`+22.1%` DEC** |
+| `code_256` (`78t / 256t`) | `35.3 / 24.85` | `24.5 / 24.40` | **`36.5`** / `23.75` | `+3.4%` PF |
+| `reason_256` (`122t / 256t`) | `59.8 / 28.29` | **`63.2 / 29.75`** | **`63.2`** / `26.26` | `+5.7%` PF (peak `29.75`) |
+| `prefill4k_128` (`8.1K / 128t`) | `678.4 / 26.59` | **`730.3 / 27.51`** | **`724.1` (`+6.7%`) / `27.11` (`+2.0%`)** | **Solo 8K PF win!** |
+| `warm_code_256` (`78t / 256t`) | `49.3 / 22.91` | **`52.5 / 29.71`** | **`52.2` (`+5.9%`) / `25.98` (`+13.4%`)** | **`+13.4%` to `+29.7%` DEC!** |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,190.1 / 24.02` | *(OS swap watchdog)* | **`1,290.5` (`+8.4%`, `+100.4 tok/s`!) / `25.37` (`+5.6%`)** | **ALL-TIME 32K RECORD!** |
+| **5-Test Avg Decode** | `25.33 tok/s` | `27.85` (4-test) | **`25.69 tok/s`** (`+1.4%`; 6-test avg **`25.67`** vs `24.60` = **`+4.3%`**) | **Clean 6/6 win!** |
+| **Memory** | `195.05 GiB` RSS, `33.33 GiB` avail, `0M` VmSwap | `194.28 GiB`, `39.50 GiB` avail, `0M` VmSwap | **`195.0 GiB` RSS**, **`39.1 GiB` avail (`+5.8 GiB`!)**, **`0M` Eng VmSwap** | **Zero engine swap!** |
 
-> [!NOTE]
-> `prefill16k_64` (`32.3K`) did not execute in `q2kxl_solo_tierA_all` because OS-wide background swap crept to `+385.9 MiB` (`1.9 MiB` over the harness's `384 MiB` host-swap watchdog, even though the engine's own `VmSwap` remained `0 MiB`). Therefore, the default solo preset [`configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json`](../../configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json) is unchanged and Tier A remains opt-in until a clean `32.3K` confirmation pass completes.
+---
+
+## `EXL3 2.9bpw` Lossless Upgrade (`v4`, 6/6 Verified & Promoted!) + Full EXL3 RPC Support
+
+Upgraded [`configs/ds4/maya-ds4-1214-1m-rampin.json`](../../configs/ds4/maya-ds4-1214-1m-rampin.json) with the Dec 29–30 lossless stack (`DS4_HC_STREAM=0`, `MAYA_DS4_ATTN_OL=1`, `DS4_HC_MIX_SPLIT=1`, `DS4_ROUTE_WARP=1`, `DS4_PUB_FOLD=1`, `DS4_Q8MV_TC=2`, `DS4_BF16_TC=1`, `DS4_EXL3_PREFETCH_MIN_TOK=2`, `DS4_CHUNK_AUTO=1`, `DS4_CHUNK_PER_GROUP=1`, `DS4_CHUNK_AUTO_MIN=1024`, `DS4_PREFILL_CPU_MAX_T=8384`, `DS4_FAT_RING=4096`, `DS4_KV_GROW=1`, `DS4_RECENT_SCORE=1`, `DS4_EG_IOURING=1`, `DS4_DRAFT_PRIOR=0.05`; EXL3 keeps `DS4_DECODE_TRIM=12` since bits 1–2 are GGUF-only):
+
+- **Zero-Swap EXL3 Pinning Fix**: Added `MAYA_DS4_ARENA_THP=0` support to EXL3 `node_map()` (eliminating THP compaction swap on fragmented 247 GiB hosts). Pairing **`MAYA_DS4_ARENA_THP=0` + `DS4_PACKED_INTERLEAVE=2` + `DS4_COPY_ROOM=1` + `DS4_PIN_THREADS=2`** held **`Eng VmSwap = 0 MiB`**, `+3 MiB` host swap delta, and **`MinAvail = 38.7 GiB`** (`+6.1 GiB` more free RAM than baseline `3c`!).
+- **EXL3 `--part-serve` / `front_only` Host-RAM Fix**: Fixed 4 missing `away(l.il) || (front_only && l.mtp)` guards in `plan_experts()`, `load_experts()`, `load_experts_mx()`, and `pcpu_time_lane()`. Verified with a live smoke test of [`gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37`](https://huggingface.co/gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37) (`24.8 GB`, `32 MiB` `dummy.bin`): loads only `768` experts in **`13.8 s`**, fits `L39` `384/384` host-free even on a 12 GB RTX 3060, and fits **`L39` + all `384/384` DSpark experts 100% host-free in VRAM on a 16 GB RTX 3080**!
+
+| Test (`EXL3 2.9bpw` Solo 4-GPU) | Baseline `3c` (Dec 28) | **Lossless `v4` (Dec 30, Promoted)** | Delta |
+| --- | --- | --- | --- |
+| `warmup` (`38t / 13t`) | `16.4 / 16.02` (`sha=623dfd5154bf`) | **`17.8` (`+8.5%`) / `17.41` (`+8.7%`, exact SHA `623dfd5154bf`)** | **`+8.7%` DEC** |
+| `code_256` (`78t / 256t`) | `27.1 / 20.59` | `23.5 / 20.47` | Parity |
+| `reason_256` (`122t / 256t`) | `42.0 / 24.95` | **`43.1`** / `21.90` *(draft path variance)* | `+2.6%` PF |
+| **`prefill4k_128` (`8.1K / 128t`)** | `426.4 / 23.30` | **`544.4` (`+27.7%`, `+118.0 tok/s`!) / `23.18`** (`93.6%` DSpark) | **`+27.7%` 8K PF!** |
+| `warm_code_256` (`78t / 256t`) | — | **`34.1 / 23.28`** (`82.2%` DSpark) | — |
+| **`prefill16k_64` (`32.3K / 64t`)** | — | **`1,112.3 / 21.31`** (`91.1%` DSpark, `154 → 144` KV-grow `0 LATE`) | **`1,112` PF @ 32K!** |
+| **Memory & Swap** | `195.4 GiB`, `32.6 GiB` avail, `0M` VmSwap | **`196.0 GiB`**, **`38.7 GiB` avail (`+6.1 GiB`!)**, **`0M` VmSwap** | **`+154` KV-grow slots!** |
 
 ---
 

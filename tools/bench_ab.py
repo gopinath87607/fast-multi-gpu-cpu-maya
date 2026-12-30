@@ -349,6 +349,7 @@ def main():
     if args.preset == "ds4" and args.ds4_mbind0:
         cfg = json.load(open(f"{ROOT}/configs/ds4/maya-ds4-1214-1m-rampin.json"))
         cfg.setdefault("env", {})["DS4_MBIND_BIND"] = "0"
+        cfg["log"] = f"{out_dir}/{args.label}_engine.log"
         if args.cpu_threads > 0:
             cfg_args = list(cfg["args"])
             for i, a in enumerate(cfg_args):
