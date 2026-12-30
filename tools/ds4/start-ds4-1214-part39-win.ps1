@@ -19,7 +19,7 @@ param(
     [int]$Port = 50052,
     [int]$PartFrom = 39,
     [int]$Gpu = 0,
-    [int]$ReserveMiB = 600,
+    [int]$ReserveMiB = 750,
     [int]$MaxContext = 1048576,
     [int]$DraftVram = 100,
     [int]$CpuThreads = 8,

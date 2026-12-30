@@ -256,6 +256,7 @@ struct PeerPull {
     unsigned long long plan_h[kEnt];
     float rw_h[kEnt];
     const float* x_host;
+    float tok_scale[16];                           // per-token FP16 dequant scale (DS4_EXL3_STREAM_FP16=1)
     unsigned long long t_beg;
     unsigned long long t_end;
 };
@@ -419,23 +420,49 @@ __global__ void __launch_bounds__(256) peer_push_ring_kernel(PeerPull* ring, int
     }
 }
 
-// FP16 peer writeback variant (DS4_EXL3_STREAM_FP16=1): packs FP32 expert outputs into FP16 (half PCIe writeback bytes).
+// FP16 peer writeback variant (DS4_EXL3_STREAM_FP16=1): packs FP32 expert outputs into FP16 (half PCIe writeback bytes)
+// with per-token dynamic outlier scaling (prevents FP16 >65504 overflow to +-Inf / NaN).
 __global__ void __launch_bounds__(256) peer_push_ring_f16_kernel(PeerPull* ring, int ring_n, unsigned seq,
                                                                  const float* out_dev, uint16_t* out_pin_f16,
                                                                  int D, unsigned* hdone, unsigned* cnt) {
+    __shared__ float s_max[256];
     const int tid = threadIdx.x;
     PeerPull* p = ring + (seq % (unsigned) ring_n);
     volatile PeerPull* vp = (volatile PeerPull*) p;
     const unsigned n_ex = vp->n_ex;
     const unsigned T = vp->T;
     if (n_ex > 0u) {
-        const size_t n2 = ((size_t) T * (size_t) D) >> 1;
-        const float2* s2 = (const float2*) out_dev;
-        __half2* d2 = (__half2*) out_pin_f16;
-        for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n2;
-             j += (size_t) gridDim.x * blockDim.x) {
-            d2[j] = __float22half2_rn(s2[j]);
+        const size_t dim2 = (size_t) D >> 1;
+        for (int t = (int) blockIdx.x; t < (int) T; t += (int) gridDim.x) {
+            const float2* s2 = (const float2*) (out_dev + (size_t) t * (size_t) D);
+            __half2* d2 = (__half2*) (out_pin_f16 + (size_t) t * (size_t) D);
+            float lm = 0.0f;
+            for (size_t j = (size_t) tid; j < dim2; j += (size_t) blockDim.x) {
+                const float2 v = s2[j];
+                lm = fmaxf(lm, fmaxf(fabsf(v.x), fabsf(v.y)));
+            }
+            s_max[tid] = lm;
+            __syncthreads();
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) s_max[tid] = fmaxf(s_max[tid], s_max[tid + off]);
+                __syncthreads();
+            }
+            const float amax = s_max[0];
+            const float inv_sc = amax > 16384.0f ? (16384.0f / amax) : 1.0f;
+            if (tid == 0 && t < 16) vp->tok_scale[t] = (inv_sc < 1.0f) ? (amax / 16384.0f) : 1.0f;
+            if (inv_sc == 1.0f) {
+                for (size_t j = (size_t) tid; j < dim2; j += (size_t) blockDim.x)
+                    d2[j] = __float22half2_rn(s2[j]);
+            } else {
+                for (size_t j = (size_t) tid; j < dim2; j += (size_t) blockDim.x) {
+                    const float2 v = s2[j];
+                    d2[j] = __float22half2_rn(make_float2(v.x * inv_sc, v.y * inv_sc));
+                }
+            }
+            __syncthreads();
         }
+    } else if (blockIdx.x == 0 && tid < (int) T && tid < 16) {
+        vp->tok_scale[tid] = 1.0f;
     }
     __syncthreads();
     if (tid == 0) {

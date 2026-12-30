@@ -15695,6 +15695,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     if (quit.load()) return false;
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
+                if ((size_t) di < rc_go.size() && rc_go[(size_t) di] != nullptr)
+                    cudaStreamWaitEvent(cs, rc_go[(size_t) di], 0);
                 copy_after_idle(di, cs);
                 return true;
             };
@@ -16305,8 +16307,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         int orig_dev = 0;
         const bool has_dev = cudaGetDevice(&orig_dev) == cudaSuccess;
         for (size_t di = 0; di < tick_upd.size(); ++di) {
-            const std::vector<unsigned long long>& u = tick_upd[di];
+            std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty()) continue;
+            compact_table_updates(u);
             cudaSetDevice(devs[di].id);
             if (sync_st) cudaStreamSynchronize(devs[di].st);
             for (size_t k = 0; k + 1 < u.size(); k += 2) {
@@ -16720,7 +16723,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     if (use_score) {
                         float best_val = 0.0f;
                         for (int i = 0; i < l.rc_n; ++i) {
-                            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0 || kg_closing(l, i)) continue;
+                            // Never evict a slot that just landed/completed in this same tick (avoids DMA thrash
+                            // and prevents emitting conflicting (vram_tab+e, ptr) + (vram_tab+e, 0) in one batch).
+                            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0 || kg_closing(l, i) ||
+                                l.rc_stamp[(size_t) i] == now)
+                                continue;
                             const int old = l.rc_exp[(size_t) i];
                             const unsigned age = now >= l.rc_stamp[(size_t) i] ? (now - l.rc_stamp[(size_t) i]) : 0u;
                             const float sc = (old >= 0 && old < l.n_exp) ? l.rc_score[(size_t) old] : 0.0f;
@@ -16737,6 +16744,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     } else {
                         for (int i = 0; i < l.rc_n; ++i)
                             if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && !kg_closing(l, i) &&
+                                l.rc_stamp[(size_t) i] != now &&
                                 (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
                                 v = i;
                     }
@@ -16791,8 +16799,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         for (const auto& u : tick_upd) any = any || !u.empty();
         if (!any || !tab_bufs()) return;
         for (size_t di = 0; di < devs.size(); ++di) {
-            const std::vector<unsigned long long>& u = tick_upd[di];
+            std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
+            // Deduplicate target addresses (last-write-wins) so tab_set_kernel's parallel threads never race on the
+            // same vram_tab/rh_tab entry within one batch.
+            compact_table_updates(u);
             cudaSetDevice(devs[di].id);
             // (every pair, kRcUpd a launch: MAYA_MIXED_HELPER's lead writes each change into its decode table too, so a
             //  tick can hold more pairs than one launch takes - the rest were dropped, the tables left stale)
@@ -16889,6 +16900,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             }
             ok = cudaSetDevice(devs[(size_t) di].id) == cudaSuccess;
             if (ok) {
+                if ((size_t) di < rc_go.size() && rc_go[(size_t) di] != nullptr)
+                    cudaStreamWaitEvent(cs, rc_go[(size_t) di], 0);
                 copy_after_idle(di, cs);
                 ok = x3s_enqueue_h2d(l, sw.in, sat(l, l, l.spare_vram, l.blob), cs);
             }
@@ -16918,6 +16931,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 const Layer& x = member(l, m);
                 if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) return false;
                 cudaStream_t cs = copy_st[(size_t) x.dev];
+                if ((size_t) x.dev < rc_go.size() && rc_go[(size_t) x.dev] != nullptr)
+                    cudaStreamWaitEvent(cs, rc_go[(size_t) x.dev], 0);
+                copy_after_idle(x.dev, cs);
                 if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
                 return cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
                                        cudaMemcpyHostToDevice, cs) == cudaSuccess &&
@@ -16997,8 +17013,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
-        swap_tick(T);
+        swap_switch(T);
         tick_flush();
+        swap_queue();   // (after tick_flush so tab_set + rc_go are already recorded before cache_loop wakes)
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
@@ -17044,7 +17061,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             cs_ready.push_back(c);
         }
     }
-    void swap_tick(int T) {
+    void swap_switch(int T) {
         if (copy_swap && copy_mode) {
             cs_switch();
             cs_since += T;
@@ -17064,6 +17081,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             for (Layer& l : L)
                 for (float& h : l.heat) h *= c_decay;
         }
+    }
+    void swap_queue() {
+        if (!o.expert_cache || cache_ths.empty()) return;
         if (lend_held.load(std::memory_order_relaxed) || lent) {   // (a prompt's room kept between its parts, or lent
             for (Layer& l : L) l.cpu_hits.clear();                  //  to a run still: no move starts - the spare slot
             return;                                                 //  and the slots under the buffers are its)
@@ -17301,6 +17321,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         while (now_ms() - t0 < settle_ms()) {
             tick_begin();
             cache_switch();
+            tick_flush();
             for (Layer& l : L) {   // (every hot CPU-lane expert a hit: cache_queue takes the hottest a layer)
                 if (l.mtp || l.spare_vram < 0 || l.swap_pending || l.heat.size() < (size_t) l.n_exp) continue;
                 l.cpu_hits.clear();
@@ -17308,7 +17329,6 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) l.cpu_hits.push_back(e);
             }
             cache_queue();
-            tick_flush();
             ++rounds;
             if (sw_inflight == 0) break;   // (nothing queued, nothing under way: no expert worth moving)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -21894,7 +21914,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 uint64_t tok_bm[16] = {};
                 for (int i = 0; i < m1; ++i) {
                     const int e = r.ahead[t][i];
-                    if (e < 0 || e >= NL.n_exp || e >= 1024 || NL.slot[(size_t) e] >= 0 || !x3s_has_host(NL, e))
+                    if (e < 0 || e >= NL.n_exp || e >= 1024 || NL.slot[(size_t) e] >= 0 || e == NL.sw_in ||
+                        !x3s_has_host(NL, e))
                         continue;
                     if ((tok_bm[e >> 6] >> (e & 63)) & 1ull) continue;
                     tok_bm[e >> 6] |= 1ull << (e & 63);
@@ -22178,10 +22199,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 float* o = rp.part[t];
                 if (x3s_fp16 && PD.phout_f16 != nullptr) {
                     const uint16_t* yh = PD.phout_f16 + (size_t) t * D;
+                    const float sc = (t < 16) ? PD.pring[rslot].tok_scale[t] : 1.0f;
                     if (rp.cpu[t]) {
-                        maya::opt::unpack_f16_add_f32(yh, o, D);
+                        maya::opt::unpack_f16_scaled_add_f32(yh, o, D, sc);
                     } else {
-                        maya::opt::unpack_f16_to_f32(yh, o, D);
+                        maya::opt::unpack_f16_scaled_to_f32(yh, o, D, sc);
                         rp.cpu[t] = 1;
                     }
                 } else {
@@ -27950,6 +27972,12 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (x3 || rc) copy_flush.store(true, std::memory_order_release);   // (the drains wait on held swaps and fills)
         cache_drain();
         if (ln_one || ln_land || x3 || rc) rc_drain(x3 || rc);   // (none: v1.1.27's path, no wait)
+        for (size_t di = 0; di < x3s_dev.size(); ++di) {
+            if (x3s_dev[di] != nullptr && x3s_dev[di]->cst != nullptr) {
+                cudaSetDevice(devs[di].id);
+                cudaStreamSynchronize(x3s_dev[di]->cst);
+            }
+        }
         bool tp = false;   // (DS4_TP_BORROW: a group's layer keeps the fewest of its members' slots - from all of them)
         for (const auto& cp : chunks) tp = tp || (cp != nullptr && cp->tp_lend);
         // (every lending device's room first, before any is touched: a refusal leaves every slot as it was)

@@ -1,6 +1,57 @@
 #pragma once
 
+#include <cstddef>
+#include <unordered_map>
+#include <vector>
+
 namespace maya::ds4 {
+
+// Compact a device's batched (addr, val) table updates in-place with last-write-wins semantics so every target
+// vram_tab/rh_tab address appears at most once per tab_set_kernel launch.  tab_set_kernel runs all pairs in parallel
+// across GPU threads without intra-launch ordering; duplicate addresses in one batch are a GPU write-write data race
+// (e.g. a recent slot mapped in loop 2 and evicted in loop 3 of the same rc_tick can let the non-zero pointer beat 0).
+inline void compact_table_updates(std::vector<unsigned long long>& pairs) {
+    const size_t n = pairs.size() / 2;
+    if (n <= 1) return;
+    if (n <= 64) {
+        size_t out = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned long long addr = pairs[i * 2];
+            const unsigned long long val = pairs[i * 2 + 1];
+            bool updated = false;
+            for (size_t j = 0; j < out; ++j) {
+                if (pairs[j * 2] == addr) {
+                    pairs[j * 2 + 1] = val;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                pairs[out * 2] = addr;
+                pairs[out * 2 + 1] = val;
+                ++out;
+            }
+        }
+        pairs.resize(out * 2);
+        return;
+    }
+    std::unordered_map<unsigned long long, size_t> pos;
+    pos.reserve(n);
+    size_t out = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned long long addr = pairs[i * 2];
+        const unsigned long long val = pairs[i * 2 + 1];
+        auto [it, inserted] = pos.emplace(addr, out);
+        if (inserted) {
+            pairs[out * 2] = addr;
+            pairs[out * 2 + 1] = val;
+            ++out;
+        } else {
+            pairs[it->second * 2 + 1] = val;
+        }
+    }
+    pairs.resize(out * 2);
+}
 
 // A spare is publishable only after the source read and every member's transfer (including its wait) succeeded.
 // Callers own all buffers until this returns; failure never means that the spare contains a complete expert.

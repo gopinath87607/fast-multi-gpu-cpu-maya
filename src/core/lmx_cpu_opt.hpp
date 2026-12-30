@@ -177,6 +177,31 @@ inline void unpack_f16_add_f32_avx2(const uint16_t* src, float* dst, size_t n) n
     }
     for (; i < n; ++i) dst[i] += f16_to_f32_scalar(src[i]);
 }
+
+__attribute__((target("avx2,f16c,fma")))
+inline void unpack_f16_scaled_to_f32_avx2(const uint16_t* src, float* dst, size_t n, float scale) noexcept {
+    const __m256 sv = _mm256_set1_ps(scale);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i h = _mm_loadu_si128((const __m128i*) (src + i));
+        __m256 v = _mm256_mul_ps(_mm256_cvtph_ps(h), sv);
+        _mm256_storeu_ps(dst + i, v);
+    }
+    for (; i < n; ++i) dst[i] = f16_to_f32_scalar(src[i]) * scale;
+}
+
+__attribute__((target("avx2,f16c,fma")))
+inline void unpack_f16_scaled_add_f32_avx2(const uint16_t* src, float* dst, size_t n, float scale) noexcept {
+    const __m256 sv = _mm256_set1_ps(scale);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i h = _mm_loadu_si128((const __m128i*) (src + i));
+        __m256 v = _mm256_cvtph_ps(h);
+        __m256 d = _mm256_loadu_ps(dst + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(v, sv, d));
+    }
+    for (; i < n; ++i) dst[i] += f16_to_f32_scalar(src[i]) * scale;
+}
 #endif
 
 inline void pack_f32_to_f16(const float* src, uint16_t* dst, size_t n) noexcept {
@@ -198,6 +223,22 @@ inline void unpack_f16_add_f32(const uint16_t* src, float* dst, size_t n) noexce
     if (cpu_has_avx2_fma_f16c()) { unpack_f16_add_f32_avx2(src, dst, n); return; }
 #endif
     for (size_t i = 0; i < n; ++i) dst[i] += f16_to_f32_scalar(src[i]);
+}
+
+inline void unpack_f16_scaled_to_f32(const uint16_t* src, float* dst, size_t n, float scale) noexcept {
+    if (scale == 1.0f) { unpack_f16_to_f32(src, dst, n); return; }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (cpu_has_avx2_fma_f16c()) { unpack_f16_scaled_to_f32_avx2(src, dst, n, scale); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] = f16_to_f32_scalar(src[i]) * scale;
+}
+
+inline void unpack_f16_scaled_add_f32(const uint16_t* src, float* dst, size_t n, float scale) noexcept {
+    if (scale == 1.0f) { unpack_f16_add_f32(src, dst, n); return; }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (cpu_has_avx2_fma_f16c()) { unpack_f16_scaled_add_f32_avx2(src, dst, n, scale); return; }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] += f16_to_f32_scalar(src[i]) * scale;
 }
 
 // ============================================================================

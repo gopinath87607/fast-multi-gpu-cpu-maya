@@ -1358,9 +1358,11 @@ __global__ void __launch_bounds__(256) index_score_tc_kernel(const float* __rest
         for (int u = 0; u < 4; ++u) {
             float a = fmaxf(fmaxf(fabsf(v[u].x), fabsf(v[u].y)), fmaxf(fabsf(v[u].z), fabsf(v[u].w)));
             for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-            // (a = m 2^e, m in [0.5, 1): e from its exponent bits; 0 for none - and its powers of two exactly)
-            const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
-            const float sc = __int_as_float((127 + 4 - e) << 23);
+            // (a = m 2^e, m in [0.5, 1): e from its exponent bits; 0 / subnormal / tiny < 1e-35f -> zero block so
+            //  (127 + 4 - e) << 23 never overflows into +-Inf/NaN and combined exponents never wrap negative)
+            const bool nz = a >= 1.0e-35f;
+            const int e = nz ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
+            const float sc = nz ? __int_as_float((127 + 4 - e) << 23) : 0.0f;
             const uint32_t b0 = (uint8_t) (int8_t) __float2int_rn(v[u].x * sc), b1 = (uint8_t) (int8_t) __float2int_rn(v[u].y * sc),
                            b2 = (uint8_t) (int8_t) __float2int_rn(v[u].z * sc), b3 = (uint8_t) (int8_t) __float2int_rn(v[u].w * sc);
             *(uint32_t*) (Qs + (r0 + u) * LD + lane * 4) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
@@ -1368,12 +1370,12 @@ __global__ void __launch_bounds__(256) index_score_tc_kernel(const float* __rest
             const int r = r0 + u;
             if ((lane & 7) == 0)
 #if defined(__GFX12__)
-                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 15)] = ldexpf(1.0f, e - 4);
+                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 15)] = nz ? ldexpf(1.0f, e - 4) : 0.0f;
 #else
-                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 1) * 8 + (r & 15) / 2] = ldexpf(1.0f, e - 4);
+                ((float*) eq)[lane / 8 * NQ + (r & ~15) + (r & 1) * 8 + (r & 15) / 2] = nz ? ldexpf(1.0f, e - 4) : 0.0f;
 #endif
 #else
-            if ((lane & 7) == 0) eq[(r0 + u) * NB + lane / 8] = e - 4;
+            if ((lane & 7) == 0) eq[(r0 + u) * NB + lane / 8] = nz ? (e - 4) : -1000;
 #endif
         }
     }
@@ -1432,7 +1434,7 @@ __global__ void __launch_bounds__(256) index_score_tc_kernel(const float* __rest
 #if defined(DS4_INDEX_WMMA)   // (2^(sb - 128): ue8m0_val(sb) / 2 - 0 for a byte 0, subnormal for 1)
             if ((c & 31) == 0) ek[j * NB + c / 32] = __float_as_int(sb[u] != 0u ? ldexpf(1.0f, (int) sb[u] - 128) : 0.0f);
 #else
-            if ((c & 31) == 0) ek[j * NB + c / 32] = (int) sb[u] - 128;
+            if ((c & 31) == 0) ek[j * NB + c / 32] = sb[u] != 0u ? ((int) sb[u] - 128) : -1000;
 #endif
         }
     };
@@ -1552,10 +1554,13 @@ __global__ void __launch_bounds__(256) index_score_tc_kernel(const float* __rest
                              : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
                 const int q0 = eq[col * NB + b], q1 = eq[(col + 1) * NB + b];
-                acc[nt][0] += (float) c0 * __int_as_float((127 + ea + q0) << 23);
-                acc[nt][1] += (float) c1 * __int_as_float((127 + ea + q1) << 23);
-                acc[nt][2] += (float) c2 * __int_as_float((127 + eb + q0) << 23);
-                acc[nt][3] += (float) c3 * __int_as_float((127 + eb + q1) << 23);
+                auto pow2_exp_safe = [](int ex) -> float {
+                    return ex > 0 ? __int_as_float(min(ex, 254) << 23) : 0.0f;
+                };
+                acc[nt][0] += (float) c0 * pow2_exp_safe(127 + ea + q0);
+                acc[nt][1] += (float) c1 * pow2_exp_safe(127 + ea + q1);
+                acc[nt][2] += (float) c2 * pow2_exp_safe(127 + eb + q0);
+                acc[nt][3] += (float) c3 * pow2_exp_safe(127 + eb + q1);
             }
         }
         // rows ra (c0, c1) and ra + 8 (c2, c3); columns nt*8 + tg*2 + {0, 1}: query nt / 4, head (nt % 4)*8 + ..
@@ -4085,12 +4090,17 @@ __global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsi
     __threadfence_system();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
 }
-// a batch of table entries: *pairs[2i] = pairs[2i + 1] (the expert cache's recent slots, between windows)
-__global__ void tab_set_kernel(const unsigned long long* __restrict__ pairs, int n) {
+// a batch of table entries: *pairs[2i] = pairs[2i + 1] (the expert cache's recent slots, between windows).
+// Read pairs with ld_fresh (__ldcv / volatile) because pairs lives in reused host-mapped pinned memory.
+__global__ void tab_set_kernel(const unsigned long long* pairs, int n) {
     pdl_wait();
     pdl_trigger();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) *(unsigned long long*) pairs[2 * i] = pairs[2 * i + 1];
+    if (i < n) {
+        const unsigned long long addr = ld_fresh(pairs + (size_t) i * 2);
+        const unsigned long long val = ld_fresh(pairs + (size_t) i * 2 + 1);
+        *(unsigned long long*) addr = val;
+    }
 }
 __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
     pdl_wait();

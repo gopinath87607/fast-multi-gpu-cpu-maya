@@ -56,6 +56,9 @@ static int test_peer_push_f16_kernel() {
     std::uniform_real_distribution<float> dist(-12.0f, 12.0f);
     std::vector<float> h_out((size_t)T * D);
     for (auto& v : h_out) v = dist(rng);
+    // Inject extreme outliers (> FP16 max 65504) on token 2 to verify per-token dynamic scaling
+    h_out[2 * D + 17] = 120000.0f;
+    h_out[2 * D + 99] = -95000.0f;
 
     PeerPull* pring = nullptr;
     uint16_t* phout_f16 = nullptr;
@@ -83,17 +86,30 @@ static int test_peer_push_f16_kernel() {
     CK_CUDA(cudaDeviceSynchronize());
 
     CHECK(hdone[0] == seq, "peer_push_ring_f16_kernel did not stamp hdone[0] == seq");
+    CHECK(pp.tok_scale[0] == 1.0f && pp.tok_scale[1] == 1.0f && pp.tok_scale[3] == 1.0f,
+          "non-outlier tokens should keep tok_scale == 1.0");
+    CHECK(pp.tok_scale[2] > 7.0f && pp.tok_scale[2] < 8.0f,
+          "outlier token 2 should scale dynamically (~120000/16384)");
 
     std::vector<float> dst((size_t)T * D, 1.25f);
-    maya::opt::unpack_f16_add_f32(phout_f16, dst.data(), (size_t)T * D);
+    for (int t = 0; t < T; ++t)
+        maya::opt::unpack_f16_scaled_add_f32(phout_f16 + (size_t)t * D, dst.data() + (size_t)t * D, D, pp.tok_scale[t]);
 
-    float max_err = 0.0f;
-    for (size_t i = 0; i < (size_t)T * D; ++i) {
-        const float err = std::fabs((dst[i] - 1.25f) - h_out[i]);
-        max_err = std::max(max_err, err);
+    float max_err_norm = 0.0f;
+    for (int t = 0; t < T; ++t) {
+        if (t == 2) continue;
+        for (int j = 0; j < D; ++j) {
+            const float err = std::fabs((dst[(size_t)t * D + j] - 1.25f) - h_out[(size_t)t * D + j]);
+            max_err_norm = std::max(max_err_norm, err);
+        }
     }
-    CHECK(max_err < 0.02f, "peer_push_ring_f16_kernel + AVX2 unpack exceeded FP16 tolerance");
-    std::printf("PASS test_peer_push_f16_kernel (T=%d, D=%d, max_err=%.4f)\n", T, D, max_err);
+    CHECK(max_err_norm < 0.02f, "peer_push_ring_f16_kernel + AVX2 unpack exceeded FP16 tolerance on normal rows");
+    CHECK(std::isfinite(dst[2 * D + 17]) && std::fabs((dst[2 * D + 17] - 1.25f) - 120000.0f) < 128.0f,
+          "outlier +120000.0 overflowed FP16");
+    CHECK(std::isfinite(dst[2 * D + 99]) && std::fabs((dst[2 * D + 99] - 1.25f) - (-95000.0f)) < 128.0f,
+          "outlier -95000.0 overflowed FP16");
+    std::printf("PASS test_peer_push_f16_kernel (T=%d, D=%d, max_err=%.4f, outlier=+120000->%.1f sc=%.3f)\n",
+                T, D, max_err_norm, dst[2 * D + 17] - 1.25f, pp.tok_scale[2]);
 
     cudaFree(d_cnt);
     cudaFree(d_out);
