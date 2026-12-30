@@ -1,0 +1,131 @@
+# DeepSeek-V4.1-Flash `UD-Q2_K_XL` — 5-GPU 1 Gbps Ethernet RPC (`RTX 3080 16 GB` Part Server) & Solo 4-GPU Tier A Lossless Benchmark Report
+
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607)) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya**  
+> Date: `2026-12-30` · Model: `DeepSeek-V4.1-Flash-1214` `UD-Q2_K_XL` (`1M` ctx, native FP8 Engram + lossless DSpark) · Engine commit: `932410be0`
+
+---
+
+## Executive Summary
+
+1. **5-GPU Cross-OS TCP RPC (`4× Linux GPUs + Windows ROG Flow XG Mobile RTX 3080 16 GB` over direct 1 Gbps Ethernet, `10.0.0.1 ↔ 10.0.0.2`)**:
+   - Engineered 5 engine fixes in commit `932410be0` (`src/ds4/ds4_model.cu` + `src/ds4/ds4_part_impl.inc`) enabling **serial cooperative `DS4_EXL3_STREAM=2` fronts**, **DSpark `L37/L38` tap forwarding (`40 KB/row`) for `--part-from > 37`**, **unused head/drafter dense skip on `front_only` (`-1.92 to -2.22 GB` VRAM)**, **cyclic wrap-back fronts**, and **`!away(...)` guards** on `DS4_RECENT_FIT=2` and load-time self-checks.
+   - **Winning 5-GPU RPC Preset (`R5`, `--part-from 39`, `L39` 384/384 100% host-free + `100/128` DSpark in RTX 3080 VRAM + `MAYA_DS4_DRAFT_COST=0` + `DS4_DSPARK_CONF_OVR=0.35`)**:
+     - **`8.1K` context (`prefill4k_128`)**: **`706.5 tok/s` prefill (`+4.1%`) / `29.56 tok/s` decode (`+11.2%` vs solo `26.59` — all-time 8K record)**
+     - **`32.3K` context (`prefill16k_64`)**: **`1,188.8 tok/s` prefill / `27.65 tok/s` decode (`+15.1%` vs solo `24.02` — all-time 32K record, bit-identical output SHA `3fa2b46618e2`)**
+     - **5-test average decode**: **`25.34 tok/s`** (matches/beats solo 4-GPU `25.33 tok/s`) while saving **`-5.93 GiB` Linux RSS** (`195.05 → 189.12 GiB`), **`-8.1 GB` Linux CPU-lane experts**, **`-1.92 GB` dense weights**, adding **`+2.39 GB` (`+284` static) Linux expert VRAM**, and holding **`Eng VmSwap = 0 MiB`**.
+   - **Compact Slice Deployment**: Only a **`15.4–25.8 GB`** self-contained slice (`tools/ds4/build_part_slice.py`) is copied to the Windows laptop — **zero** need to copy the 200+ GB full model.
+2. **Solo 4-GPU Tier A Lossless Upgrade (`DS4_KV_GROW=1`, `DS4_RECENT_SCORE=1`, `DS4_EG_IOURING=1`, `DS4_DRAFT_PRIOR=0.05`)**:
+   - Reclaims **`+144` extra VRAM recent slots (`+1.75 GB`)** from unused 1M-context compressed-KV tails (`1,421` idle pre-fills in `880 ms`, `0` waits, `0 MISMATCH`, `0 LATE`).
+   - Validated across 5/6 tests through `8.1K`: **`29.75 tok/s` reasoning (`+5.2%`)**, **`29.71 tok/s` warm code (`+29.7%`)**, **`730.3 tok/s` 8.1K prefill (`+7.7%`) / `27.51 tok/s` decode (`+3.5%`)**, **`25.51 tok/s` warmup (`+21.8%`, exact SHA `2aac2693ee76`)** — **`27.85 tok/s` 4-test average decode (`+8.5%` vs solo `m18` `25.66`)** at `194.28 GiB` RSS and `Eng VmSwap = 0 MiB`. *(Kept opt-in pending a clean `32.3K` confirmation run; OS-wide background swap hit `+385.9 MiB` vs the `384 MiB` watchdog right before `prefill16k_64`.)*
+3. **Rejected Experiment — `MAYA_DS4_ARENA_THP=1`**:
+   - Explicitly **rejected** on this 247 GiB host: requesting Transparent Huge Pages on the ~184 GiB pinned expert arena forces Linux `khugepaged`/compaction to swap **`+390 MiB`** (`Eng VmSwap = 144 MiB`) during `cudaHostRegister`. Keep `MAYA_DS4_ARENA_THP=0`.
+
+---
+
+## Hardware Topology
+
+| Node | GPUs | CPU & Host RAM | Network Link | Role |
+| --- | --- | --- | --- | --- |
+| **Linux Server (`10.0.0.1`)** | `2× RTX 3060 12 GB` (`sm_86`) + `2× RTX 5060 8 GB` (`sm_120`) = **`40 GiB`** | `2× Xeon E5-2680 v4` (28C/56T AVX-2), `247 GiB DDR4` (2 NUMA nodes) | Direct `1 Gbps` Ethernet (`0.28 ms`/round send) | Front (`L0..38` in R5, Engram, Vision, API server) |
+| **Windows Laptop (`10.0.0.2`)** | `ROG Flow XG Mobile RTX 3080 Mobile 16 GB` (`sm_86`) | Mobile CPU + Windows host RAM (`~1.58 GB` pinned in R5) | Direct `1 Gbps` Ethernet (TCP `:50052`) | Part Server (`L39` 384/384 host-free + `100/128` DSpark VRAM + LM head + Markov head) |
+
+---
+
+## Engine Fixes Enabling Fast 5-GPU RPC (Commit `932410be0`)
+
+1. **Serial Cooperative `DS4_EXL3_STREAM=2` on `--remote-part` Fronts (`src/ds4/ds4_model.cu`)**:
+   - Previously, `--remote-part` forced `--threads on` (`forward_par`), where 4 worker threads concurrently launched `peer_pull_ring_kernel` into shared peer FIFO streams `PD.pst` out of layer order (causing a deadlock on the first 38-token prompt while `xfer_get_kernel` spun 64 blocks on idle GPUs).
+   - Enabled `forward_serial()` for `--remote-part` fronts (`if (away(il)) continue;`, `if (away(g.nl - 1)) return true;`, gating `if (part_srv && !par)` only on part servers) and added an explicit guard rejecting `DS4_EXL3_STREAM=2` + `--threads on` (`par && devs.size() > 1`) in `x3s_init()`.
+2. **DSpark Tap Forwarding for `--part-from > 37` (`src/ds4/ds4_part_impl.inc`, `src/ds4/ds4_model.cu`)**:
+   - DSpark's 3 speculative blocks read residual target taps from `dspark_target_layer_ids = {37, 38, 39}` (`5120 × 4` FP16 = `40 KB/row`). Moving the split to `--part-from 39` without forwarding `L37/L38` taps caused acceptance to collapse from `85% → 34%` (run `R3`).
+   - Extended the part wire header (`part_tap_count()`, `part_taps_pack()`, `part_rows_hdr()`, `part_rows_parse()`, `part_src_h2d()`, `part_window_out()`, `part_chunks_begin()`, `part_chunk_out()` with `last_k`) to append front-computed `L37/L38` tap rows whenever `part_from > 37`, remaining 100% wire-compatible for `--part-from <= 37`.
+3. **Skip Unused Head & Drafter Dense Weights on `front_only` (`MAYA_MIXED_FRONT`)**:
+   - Skips loading LM head (`1.26 GB`), Markov head, `mtp.0.main_proj`, and DSpark `L40–42` dense weights on the Linux front, freeing **`1.92–2.22 GB` VRAM** across `CUDA0` + `CUDA3`.
+4. **Missing `!away(...)` Guards**:
+   - Added `!away(il)` guards to `DS4_RECENT_FIT=2` (reclaiming **`1.65 GB` / `119` wasted VRAM slots** on `CUDA3`), `x3s_init()`, `calibrate_paths()`, and all 4 load-time self-checks (`hc_msn_check`, `hc_fuse_check`, `trim_q8_check`, `route_fuse_check`), fixing Windows `--part-from 37/39` startup `exit 3` crashes when self-checks probed away `layer 0`.
+5. **Cyclic Wrap-Back Fronts (`DS4_SPLIT_CYCLIC=1`)**:
+   - Enabled cyclic wrap-back layer placement on serial `--remote-part` fronts with `&& !away(il + 1)` guards on `xfer_put`, lifting `32.3K` RPC prefill by **`+28.3%`** (`908.7 → 1,165.7–1,198.8 tok/s`).
+
+---
+
+## RPC Progression (`R1` → `R5`) vs Solo 4-GPU Baseline (`m18`)
+
+All runs executed via `tools/bench_ab.py` (`temp=0`, `--max-context 1048576`, `--mmap-experts off`, identical prompt suite, `Eng VmSwap = 0 MiB` on every run).
+
+| Run | Split / Key Config | `warmup` (38t/16t) | `code_256` (78t/256t) | `reason_256` (122t/256t) | `prefill4k_128` (`8.1K` / 128t) | `warm_code_256` (78t/256t) | `prefill16k_64` (`32.3K` / 64t) | **5-Test Avg Dec** | Peak Eng RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Solo `m18`** (4 GPUs) | Cyclic `5,5,5,6,5@0,3@1,3@2,8@3`, local `L0..39` + DSpark | `23.2 / 20.95` | `35.3 / 24.85` | `59.8 / 28.29` | `678.4 / 26.59` | `49.3 / 22.91` | `1,190.1 / 24.02` (`sha=3fa2b46618e2`) | **`25.33`** | `195.05 GiB` |
+| **R1** (`part37` serial) | `--part-from 37`, monotonic `11,7,7,15`, Win `DRAFT_VRAM=32` | `28.3 / 16.63` | `20.1 / 22.48` | `54.4 / 25.14` | `602.5 / 25.96` | `46.9 / 22.28` | `908.7 / 26.99` (`+12.4%`) | `24.57` | `178.29 GiB` |
+| **R2** (`part37` cyclic) | `--part-from 37`, cyclic `5,5,5,6,6@0,2@1,2@2,9@3`, Win `DRAFT_VRAM=128` + fusions | `27.6 / 19.32` | `17.6 / 21.07` | `44.7 / 23.49` | `656.8 / 22.99` | `36.9 / 22.79` | `1,165.7 / 22.45` (`sha=3fa2b46618e2`) | `22.56` | `178.74 GiB` |
+| **R3** (`part39`, no taps) | `--part-from 39` (`L39` 384/384 host-free, Win `DRAFT_VRAM=100`), before tap forwarding | `17.1 / 14.44` | `20.1 / 15.77` | `56.0 / 16.50` | **`715.1`** / `16.00` | `48.2 / 14.56` | **`1,198.8`** / `16.94` | `15.95` | `189.26 GiB` |
+| **R4** (`part39` + taps) | `--part-from 39` + **DSpark tap forwarding**, `DRAFT_COST=1`, `conf=0.60` | `22.4 / 18.74` | `20.0 / 18.46` | `49.0 / 21.44` | `542.8 / 27.31` | `47.5 / 21.31` | `1,183.0 / 26.23` (`+9.2%`) | `22.95` | `189.25 GiB` |
+| **R5 (WINNING RPC)** | `--part-from 39` + **taps** + **`DRAFT_COST=0` + `DSPARK_CONF_OVR=0.35`** | `17.1 / 15.92` | `18.4 / 24.22` | `53.2 / 23.88` | **`706.5` (`+4.1%`) / `29.56` (`+11.2%`)** | `47.8 / 21.37` | **`1,188.8` / `27.65` (`+15.1%`, exact SHA `3fa2b46618e2`)** | **`25.34`** | **`189.12 GiB`** |
+
+*Format in test cells: `prefill tok/s / decode tok/s`. 5-test avg decode = mean of `code_256`, `reason_256`, `prefill4k_128`, `warm_code_256`, `prefill16k_64`.*
+
+### Why `--part-from 39` + Tap Forwarding Outperforms `--part-from 37` on a 16 GB GPU
+
+- Each `IQ3_XXS` layer (`L37..39`) requires `5.20 GB` (`384 × 13.55 MB`); all 384 `MXFP4` DSpark experts require `7.22 GB` (`384 × 18.80 MB`).
+- On Windows RTX 3080 16 GB, `~11.35 GB` is available for experts after dense weights (`~1.9 GB`), caches (`~0.9 GB`), Windows desktop (`~1.2 GB`), and `--reserve-mib 600`.
+- Under `--part-from 37`, `L37–39` + DSpark (`22.83 GB`) spills heavily to the slow mobile laptop CPU (`53–61 ms/round` wait).
+- Under `--part-from 39` + `DS4_DRAFT_VRAM=100`, **`L39` fits `384/384` (100% host-free, `5.20 GB`)** + **`100/128` DSpark experts per block (`5.64 GB`, ~98% hit rate)**, leaving only **`84` cold DSpark experts (`1.58 GB` total)** in Windows RAM and cutting Windows round wait by **2.7×** (`59–61 ms → 22.4 ms`).
+- Setting `MAYA_DS4_DRAFT_COST=0` + `DS4_DSPARK_CONF_OVR=0.35` eliminates the short-window `T=1/T=2` throttling seen in `R4`, amortizing TCP + RTX 3080 latency across `3.4–4.0` accepted tokens/round (`86.1%` draft acceptance on 8.1K, `81.5%` on 32.3K).
+
+---
+
+## Offloaded Layers & Linux Resource Reduction
+
+| Metric (Linux 4-GPU Server `10.0.0.1`) | Solo 4-GPU (`m18`) | RPC `--part-from 37` (`R2`) | **RPC `--part-from 39` (`R5`, Winner)** |
+| --- | --- | --- | --- |
+| **Layers on Linux 4 GPUs** | `L0..39` (40 layers) + `L40..42` DSpark + Head | `L0..36` (37 layers) | **`L0..38` (39 layers)** |
+| **Layers Offloaded to Windows RTX 3080 16 GB** | None | `L37, L38, L39` (`1,152` experts) + DSpark `L40–42` (`384` experts) + LM Head + Markov + Norm | **`L39` (`384` experts, 100% VRAM)** + **DSpark `L40–42` (`384` experts, `300/384` VRAM)** + **LM Head + Markov + Norm** |
+| **Linux Dense Weights VRAM** | `9.02 GB` | `6.80 GB` (**`-2.22 GB`**) | **`7.10 GB` (`-1.92 GB`)** |
+| **Linux Expert VRAM (Static + Dynamic)** | `22.81 GB` (`475` static) | `25.33 GB` (**`+2.52 GB`**, `834` static) | **`25.20 GB` (`+2.39 GB`, `759` static, `+284` more!)** |
+| **Linux CPU-Lane Pinned Experts** | `15,269` (`192.0 GB`) | `13,758` (`172.7 GB`, **`-19.3 GB`**) | **`14,601` (`183.9 GB`, `-8.1 GB`)** |
+| **Peak Engine RSS (`VmRSS`)** | `195.05 GiB` | `178.74 GiB` (**`-16.31 GiB`**) | **`189.12 GiB` (`-5.93 GiB`)** |
+| **Min Available Host RAM (`MinAvail`)** | `33.33 GiB` | `51.45 GiB` (**`+18.12 GiB`**) | **`44.72 GiB` (`+11.39 GiB`)** |
+| **Engine `VmSwap`** | `0 MiB` | `0 MiB` | **`0 MiB`** |
+
+---
+
+## Solo 4-GPU Tier A Lossless Benchmark (`q2kxl_solo_tierA_all`)
+
+Tested on the local 4-GPU rig with 4 opt-in lossless flags added on top of `configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json`:
+- `DS4_KV_GROW=1`: Dynamically borrows **`+144` extra recent expert slots (`+1.75 GB`)** inside the unused tails of 10 compressed-KV arrays (`1,421` idle pre-fills in `880 ms`, `0` waits, `0 MISMATCH`, `0 LATE`; yields 8,192 tokens ahead before KV writes arrive). *(Note: `kg_setup()` is solo-only and inactive when `--remote-part` is active.)*
+- `DS4_RECENT_SCORE=1`: Hotness-weighted recent cache eviction (HybriMoE/FineMoE-inspired).
+- `DS4_EG_IOURING=1`: Async `io_uring` Engram SSD reads.
+- `DS4_DRAFT_PRIOR=0.05`: Lossless draft-only routing bias toward VRAM-resident experts (verify pass stays 100% unmodified exact distribution).
+
+| Test | Solo `m18` (PF / DEC) | **Solo Tier A (PF / DEC)** | Decode Delta | Draft Acceptance |
+| --- | --- | --- | --- | --- |
+| `warmup` (`38t / 16t`) | `23.2 / 20.95` | `15.3 / ` **`25.51`** (`sha=2aac2693ee76` exact) | **`+21.8%`** | `8/8 (100.0%)` |
+| `code_256` (`78t / 256t`) | `35.3 / 24.85` | `24.5 / 24.40` | `-1.8%` | `106/149 (71.1%)` |
+| `reason_256` (`122t / 256t`) | `59.8 / 28.29` | **`63.2` / `29.75`** | **`+5.2%`** | `156/198 (78.8%)` |
+| `prefill4k_128` (`8.1K / 128t`) | `678.4 / 26.59` | **`730.3` (`+7.7%`) / `27.51`** | **`+3.5%`** | `92/119 (77.3%)` |
+| `warm_code_256` (`78t / 256t`) | `49.3 / 22.91` | **`52.5` / `29.71`** | **`+29.7%`** | `149/175 (85.1%)` |
+| **4-Test Avg Decode** (`code`, `reason`, `8.1K`, `warm_code`) | `25.66 tok/s` | **`27.85 tok/s`** | **`+8.5%`** | — |
+| **Memory** | `195.05 GiB` RSS, `33.33 GiB` avail, `0 MiB` VmSwap | **`194.28 GiB` RSS** (`-0.77 GiB`), **`39.50 GiB` avail**, **`0 MiB` Eng VmSwap** | — | — |
+
+> [!NOTE]
+> `prefill16k_64` (`32.3K`) did not execute in `q2kxl_solo_tierA_all` because OS-wide background swap crept to `+385.9 MiB` (`1.9 MiB` over the harness's `384 MiB` host-swap watchdog, even though the engine's own `VmSwap` remained `0 MiB`). Therefore, the default solo preset [`configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json`](../../configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rampin.json) is unchanged and Tier A remains opt-in until a clean `32.3K` confirmation pass completes.
+
+---
+
+## Reproducing the 5-GPU RPC Setup
+
+1. **Build the compact slice on Linux** (`~25.8 GB` for `--part-from 37`, which supports running `--part-from 37`, `38`, or `39`; or `--part-from 39` for a `~15.4 GB` minimal slice):
+   ```bash
+   python3 tools/ds4/build_part_slice.py \
+     --model-dir /mnt/nvme/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL \
+     --out /path/to/maya-part37-staging \
+     --part-from 37 \
+     --remote-dir C:/maya-part37
+   ```
+2. **Copy the slice to the Windows machine (`C:\maya-part37`) and launch the tuned part server**:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\ds4\start-ds4-1214-part39-win.ps1 -Port 50052 -PartFrom 39 -DraftVram 100
+   ```
+3. **Launch the Linux 4-GPU RPC front** (winning `R5` preset):
+   ```bash
+   tools/ds4/start-ds4-1214-q2kxl-1m-rpc.sh 10.0.0.2:50052
+   ```
