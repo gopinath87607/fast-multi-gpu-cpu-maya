@@ -147,3 +147,31 @@ Upgraded [`configs/ds4/maya-ds4-1214-1m-rampin.json`](../../configs/ds4/maya-ds4
    ```bash
    tools/ds4/start-ds4-1214-q2kxl-1m-rpc.sh 10.0.0.2:50052
    ```
+
+---
+
+## Deep Offload Experiment (`2026-12-31`): `52.56 GB` (`--part-from 32`, `L32..39` + DSpark + Head) — Windows RAM vs NVMe SSD Streaming
+
+Tested pushing **8 trunk layers (`L32..39`) + 3 DSpark drafter blocks (`L40–42`) + LM Head = `52.56 GB` (`48.95 GiB`)** onto the Windows ROG Flow (`RTX 3080 16 GB` over PCIe Gen3 x8 `6.67 GB/s`, `31.4 GB` LPDDR4X `29–33 GB/s`, `WDC PC SN530` NVMe `2.44 GB/s` raw `NO_BUFFERING`) over the same **1 Gbps Ethernet** cable, comparing `--mmap-experts off` (Windows RAM + SSD overflow) vs `--mmap-experts on` (`DS4_WARM_CAP_GB=0`, pure on-demand NVMe SSD streaming):
+
+| Metric / Test (`PF / DEC tok/s`) | Solo 4-GPU *(Tier A)* | `part39` RPC *(`15.1 GB`, Win VRAM)* | **`part32` RPC — Win RAM (`off`)** *(`52.6 GB`)* | **`part32` RPC — Win NVMe SSD (`on`)** *(`52.6 GB`)* |
+| :--- | :---: | :---: | :---: | :---: |
+| `warmup` (`38t / 16t`) | `25.8 / 25.57` | `29.4 / 18.81` | `9.6 / 12.61` *(sha `e0106e9f88fc`)* | `7.1 / 10.21` *(exact same sha)* |
+| `code_256` (`78t / 256t`) | `36.5 / 23.75` | `20.7 / 20.44` | `13.4 / 15.67` | `13.6 / 11.98` |
+| `reason_256` (`122t / 256t`) | `63.2 / 26.26` | `59.5 / 25.96` | `22.3 / 14.12` | `21.9 / 12.71` |
+| **`prefill4k_128` (`8.1K / 128t`)** | `724.1 / 27.11` | **`717.0 / 29.94`** | `546.4 / 11.54` | `558.6 / 10.29` |
+| `warm_code_256` (`78t / 256t`) | `52.2 / 25.98` | `50.5 / 19.52` | `18.4 / 16.24` | `18.2 / 12.74` |
+| **`prefill16k_64` (`32.3K / 64t`)** | **`1,290.5`** / `25.37` | `1,244.6 / 26.38` | **`1,079.7 / 12.40`** | **`1,075.4 / 10.59`** |
+| **5-Test Avg Decode** | **`25.69 tok/s`** | `24.45 tok/s` | **`13.99 tok/s`** | **`11.66 tok/s`** |
+| **Linux Peak Engine RSS** | `195.0 GiB` | `189.3 GiB` (`-5.7 GiB`) | **`145.1 GiB` (`-49.9 GiB`!)** | **`144.9 GiB` (`-50.1 GiB`!)** |
+| **Linux Min Avail RAM / `VmSwap`** | `39.1 GiB` / `0M` | `44.7 GiB` / `0M` | **`88.4 GiB` / `0M`** | **`88.9 GiB` / `0M`** |
+| **Linux Static VRAM Experts** | `475` | `759` (`+284`) | **`1,091` (`+616`!)** | **`1,091` (`+616`!)** |
+| **1 Gbps Wire Sent (All 6 Tests)** | — | `~0.28 ms/round` | **`177.6 MB` (`226 ms` total send!)** | **`175.4 MB` (`225 ms` total send!)** |
+| **`DS4_KV_GROW` Integrity** | `0 MISMATCH / 0 LATE` | `0 MISMATCH / 0 LATE` | **`0 MISMATCH / 0 LATE`** | **`0 MISMATCH / 0 LATE`** |
+
+### Key Takeaways & Engine Fix (`+580–664 MB` Remote VRAM Recovery)
+
+1. **1 Gbps Ethernet is never the bottleneck even at `52.56 GB` (`11` offloaded layers):** Across all **40,757 prompt tokens + 976 generated tokens**, total LAN transfer was only **`175–178 MB`** (`225 ms` total send time = **`0.6 ms/round`**). Because YOCO skips `L21..39` for 99.6% of `32.3K` prefill, pure Windows NVMe SSD streaming still hit **`1,075.4 tok/s`** (within `0.4%` of RAM mode!).
+2. **Decode ceiling is purely remote VRAM + RAM capacity:** On a `16 GB` RTX 3080 + `31.4 GB` (`24.7 GB` free) laptop, `part39` (`15.1 GB`) keeps `L39` 100% in `408.6 GB/s` VRAM (`1,152 ms` total verify → `29.9 tok/s`), `part37` (`25.8 GB`) is the default **zero-SSD VRAM+RAM ceiling** (`11.6 GB` spill fits inside `12.7 GB` Windows RAM copy), `part36` (`31.1 GB`) is the strict max with `DS4_COPY_GB=17` (`17.0 GB` spill), and `part32` (`52.6 GB`) spills `~30 GB` onto the `2.44 GB/s` NVMe SSD (`36.8–48.0 s` verify → `11.7–14.0 tok/s`) while freeing **`-50 GiB` Linux RAM** for running oversized `260–300 GB` quants swap-free.
+3. **`+580–664 MB` Remote VRAM Fix (`src/ds4/ds4_model.cu`):** Skipping `away(l0.il)` layers when marking `srcs[].ckv` / `srcs[].ik` on `--part-serve` cuts remote GPU caches from **`0.97 GB → 0.39 GB`** (`part32`) and **`0.31 GB`** (`part39`), freeing **`+43 to +49` extra VRAM expert slots** on a 16 GB remote GPU (lifting `part39` `UD-Q2_K_XL` DSpark from `100/128` to `~112/128` in VRAM!). Also added explicit `--threads on` (required for GGUF `--part-serve` when `tp` falls back to `1`) and `-MmapExperts off|on|auto` + `-CopyGb` to `tools/ds4/start-ds4-1214-part39-win.ps1`.
+

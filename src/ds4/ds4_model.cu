@@ -5754,7 +5754,8 @@ struct Model::Impl {
             s.ckv.assign(devs.size(), nullptr);
             s.ik.assign(devs.size(), nullptr);
         }
-        for (const Layer& l0 : L)
+        for (const Layer& l0 : L) {
+            if (part_srv && away(l0.il)) continue;   // (part server: away layers never allocate compressed KV / index caches)
             for (int m = 0; m < l0.nm; ++m) {
                 const Layer& l = member(l0, m);
                 if (l.src >= 0) {
@@ -5766,6 +5767,7 @@ struct Model::Impl {
                     if (l0.grp != L[(size_t) srcs[(size_t) l.ik_src].layer].grp) srcs[(size_t) l.ik_src].remote = true;
                 }
             }
+        }
 
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {

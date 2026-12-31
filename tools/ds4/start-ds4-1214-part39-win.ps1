@@ -23,7 +23,10 @@ param(
     [int]$MaxContext = 1048576,
     [int]$DraftVram = 100,
     [int]$CpuThreads = 8,
-    [int]$DecodeTrim = -1
+    [int]$DecodeTrim = -1,
+    [ValidateSet("off", "on", "auto")]
+    [string]$MmapExperts = "off",
+    [double]$CopyGb = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,7 +59,7 @@ if (Test-Path $Ds4Txt) {
     $IsGguf = ($Lines -contains "format gguf")
     # Keep ds4.txt's model_dir synced with the actual folder containing part37.bin/dummy.bin so
     # downloading either HuggingFace repo into any directory (e.g. D:\maya-part37-29bpw) works seamlessly.
-    if ((Test-Path (Join-Path $ParentDir "part37.bin")) -or (Test-Path (Join-Path $ParentDir "part$PartFrom.bin"))) {
+    if ((Test-Path (Join-Path $ParentDir "part37.bin")) -or (Test-Path (Join-Path $ParentDir "part32.bin")) -or (Test-Path (Join-Path $ParentDir "part$PartFrom.bin"))) {
         $ModelDirUnix = ($ParentDir -replace '\\', '/')
         $Expected = "model_dir $ModelDirUnix"
         if (-not ($Lines -contains $Expected)) {
@@ -105,6 +108,11 @@ $env:DS4_LATE_POST = "1"
 $env:DS4_SMCOPY_IN = "1"
 # Keep profiling off for max throughput (set DS4_POOL_PROF=1 only for diagnostics)
 Remove-Item Env:DS4_POOL_PROF -ErrorAction SilentlyContinue
+if ($CopyGb -gt 0) {
+    $env:DS4_COPY_GB = "$CopyGb"
+} else {
+    Remove-Item Env:DS4_COPY_GB -ErrorAction SilentlyContinue
+}
 
 $argsList = @(
     "--pack", $PackDir,
@@ -112,7 +120,8 @@ $argsList = @(
     "--max-context", "$MaxContext",
     "--reserve-mib", "$ReserveMiB",
     "--cpu-threads", "$CpuThreads",
-    "--mmap-experts", "off",
+    "--mmap-experts", "$MmapExperts",
+    "--threads", "on",
     "--dspark-conf", "0.60",
     "--part-serve", "$Port",
     "--part-from", "$PartFrom",
@@ -124,5 +133,5 @@ if (Test-Path $Profile) {
 }
 
 $FmtLabel = if ($IsGguf) { "GGUF" } else { "EXL3" }
-Write-Host "Starting maya-ds4 RPC part server ($FmtLabel, DECODE_TRIM=$DecodeTrim) on TCP :$Port (--part-from $PartFrom, DS4_DRAFT_VRAM=$DraftVram, GPU $Gpu) ..."
+Write-Host "Starting maya-ds4 RPC part server ($FmtLabel, DECODE_TRIM=$DecodeTrim, mmap=$MmapExperts) on TCP :$Port (--part-from $PartFrom, DS4_DRAFT_VRAM=$DraftVram, GPU $Gpu) ..."
 & $Exe @argsList
