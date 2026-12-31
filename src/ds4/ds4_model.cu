@@ -9759,7 +9759,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
                       gate(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
-                      (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
+                      (l.mtp || (img_tok < 0 && !part_srv) || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
                       mat(d, P + "ffn.shared_experts.w1", l.s1, err, &sp, mi, nm, true, l.il % nm, sr0, l.ffn) &&
                       mat(d, P + "ffn.shared_experts.w2", l.s2, err, &sp, mi, nm, false, l.il % nm, sr0, l.ffn) &&
@@ -13366,6 +13366,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         toks.clear();
         ctoks.clear();
+        part_imgs.clear();
         slot_held = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
@@ -13981,6 +13982,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     std::string vision_err;              // why the tower did not load (pictures off), or empty
     std::vector<uint16_t> img_mark[3];   // image_start, image_newline, image_end: BF16 [dim]
     std::vector<Image> imgs;             // the pictures of the prompt being fed, by start
+    int part_img_tok = -1;               // part server: front's image_token_id for bias_vl routing
+    std::vector<std::pair<int64_t, int64_t>> part_imgs;   // part server: mirrored [start, end) image spans
     // Nothing of the tower stays in VRAM between pictures: a picture's room (VisionTower::room_bytes, ~320 MB) on the
     // first GPU is lent for its encode and given back after it - by the device's prompt buffers (idle between prompts:
     // kVisChunk, zeroed again after), by its tail of expert slots (a device that lends those to the prompt path:
@@ -14263,7 +14266,19 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : embed_pinned + (size_t) tk * g.dim;
     }
-    bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
+    bool in_part_image(int64_t p) const {
+        if (part_imgs.empty() || part_img_tok < 0 || p < 0 || (size_t) p >= toks.size() || toks[(size_t) p] != part_img_tok)
+            return false;
+        auto it = std::upper_bound(part_imgs.begin(), part_imgs.end(), p,
+                                   [](int64_t v, const std::pair<int64_t, int64_t>& s) { return v < s.first; });
+        if (it == part_imgs.begin()) return false;
+        --it;
+        return p >= it->first && p < it->second;
+    }
+    bool in_image(int64_t p) const {
+        if (part_srv) return in_part_image(p);
+        return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr;
+    }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
         if (tk == img_tok && image_row(p) != nullptr) return -1;
@@ -14271,7 +14286,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
     // a chunk's image rows (route()'s bits); false: none
     bool vl_bits(int64_t p0, int T, VlBits& b) const {
-        if (imgs.empty()) return false;
+        if (imgs.empty() && part_imgs.empty()) return false;
         std::memset(&b, 0, sizeof b);
         bool any = false;
         for (int t = 0; t < T && t < kVlRows; ++t)
@@ -29577,7 +29592,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
         wp.vl = 0;
-        for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
+        for (int t = 0; t < T && (!imgs.empty() || !part_imgs.empty()) && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
@@ -33810,6 +33825,7 @@ void Model::set_vision_note(std::function<void()> note) { p_->vis_note = std::mo
 void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
+    if (p_->part_link()) p_->part_send_images();
 }
 int Model::draft_block() const {
     if (p_->g.n_dfly2 > 0) return p_->g.df_block - 1;   // (M4) DFly2: block 6, five draft rows

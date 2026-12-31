@@ -210,12 +210,36 @@ static void test_pspec_predictor() {
     std::printf("test_pspec_predictor: PASS\n");
 }
 
+static void test_part_image_spans() {
+    const int part_img_tok = 129264;
+    std::vector<int> toks(50, 42);
+    for (int i = 5; i < 12; ++i) toks[(size_t) i] = part_img_tok;
+    for (int i = 30; i < 34; ++i) toks[(size_t) i] = part_img_tok;
+    toks[20] = part_img_tok; // stray image token outside mirrored spans -> must NOT trigger bias_vl
+    std::vector<std::pair<int64_t, int64_t>> spans = {{5, 12}, {30, 34}};
+    auto in_part_image = [&](int64_t p) -> bool {
+        if (spans.empty() || part_img_tok < 0 || p < 0 || (size_t) p >= toks.size() || toks[(size_t) p] != part_img_tok)
+            return false;
+        auto it = std::upper_bound(spans.begin(), spans.end(), p,
+                                   [](int64_t v, const std::pair<int64_t, int64_t>& s) { return v < s.first; });
+        if (it == spans.begin()) return false;
+        --it;
+        return p >= it->first && p < it->second;
+    };
+    for (int64_t p = -1; p <= 52; ++p) {
+        const bool expected = (p >= 5 && p < 12) || (p >= 30 && p < 34);
+        assert(in_part_image(p) == expected);
+    }
+    std::printf("test_part_image_spans: PASS\n");
+}
+
 }  // namespace
 
 int main() {
     test_bf16_inplace_and_rounding();
     test_wire_trim_sizes();
     test_pspec_predictor();
+    test_part_image_spans();
     std::printf("test_ds4_pool_v2_pipespec: ALL PASSED\n");
     return 0;
 }

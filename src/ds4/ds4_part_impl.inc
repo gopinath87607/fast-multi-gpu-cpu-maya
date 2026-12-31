@@ -72,8 +72,9 @@ struct PartTx {
     bool shm = false;   // the slots are the shared block's (pshm): the part copies the rows out of them itself
 } ptx;
 // Protocol v2 capability bits (negotiated in kHello; 0 for v1 peers = 100% wire-compatible)
-static constexpr uint32_t kPoolCapTrim = 1u << 0;  // omit unused cand / topk / ik per frame (bit-exact)
-static constexpr uint32_t kPoolCapBf16 = 1u << 1;  // pack hand-off h + taps as BF16 over TCP (opt-in)
+static constexpr uint32_t kPoolCapTrim   = 1u << 0;  // omit unused cand / topk / ik per frame (bit-exact)
+static constexpr uint32_t kPoolCapBf16   = 1u << 1;  // pack hand-off h + taps as BF16 over TCP (opt-in)
+static constexpr uint32_t kPoolCapVision = 1u << 2;  // mirror image token spans (kImages) for remote bias_vl routing
 static constexpr uint8_t kHandH    = 1u << 0;
 static constexpr uint8_t kHandPre  = 1u << 1;
 static constexpr uint8_t kHandTopk = 1u << 2;
@@ -671,7 +672,7 @@ bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
-    const uint32_t req_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_env() ? kPoolCapBf16 : 0u);
+    const uint32_t req_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_env() ? kPoolCapBf16 : 0u) | kPoolCapVision;
     part::Writer w;
     w.put<uint32_t>(2);
     w.put<int32_t>(g.nl);
@@ -713,10 +714,10 @@ bool part_connect(std::string& err) {
     part_pending = false;
     part_failed = false;
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row [v%d%s%s%s]\n",
+                 "source(s) shipped, %zu bytes a row [v%d%s%s%s%s]\n",
                  K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row(),
                  part_v2_hdr() ? 2 : 1, part_trim() ? " trim" : "", part_bf16() ? " bf16" : "",
-                 pspec_on() ? " pipespec" : "");
+                 (part_caps & kPoolCapVision) ? " vision" : "", pspec_on() ? " pipespec" : "");
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
@@ -1098,6 +1099,25 @@ int part_sample(float temperature, float top_p, int top_k, float min_p, uint64_t
 // a simple call made on the part too (no answer: a failure there shows at the next answer)
 void part_mirror(uint32_t op, const part::Writer& w) {
     if (part_link()) (void) part_send(op, w);
+}
+void part_send_images() {
+    if (!part_link()) return;
+    if ((part_caps & kPoolCapVision) == 0) {
+        static bool warned = false;
+        if (!imgs.empty() && !warned) {
+            warned = true;
+            std::fprintf(stderr, "ds4 pool: vision encoded on front GPU; rebuild remote maya-ds4 for exact remote-layer bias_vl routing\n");
+        }
+        return;
+    }
+    part::Writer w;
+    w.put<int32_t>(img_tok);
+    w.put<uint32_t>((uint32_t) imgs.size());
+    for (const Image& im : imgs) {
+        w.put<int64_t>(im.start);
+        w.put<int64_t>(im.rows ? (int64_t) (im.rows->size() / (size_t) g.dim) : 0);
+    }
+    part_mirror(part::kImages, w);
 }
 bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
     part::Writer w;
@@ -1532,6 +1552,8 @@ bool part_serve(int port, std::string& err) {
         reset();
         part_caps = 0;
         part_idle_settled = 0;
+        part_img_tok = -1;
+        part_imgs.clear();
         part_dargs = DraftArgs();
         prx_chunks.clear();
         prx_ops.clear();
@@ -1594,7 +1616,7 @@ std::string part_session() {
             const int ch = r.get<int32_t>();
             (void) r.get<int32_t>();
             const uint32_t req_caps = (ver >= 2 && r.at + 4 <= r.n) ? r.get<uint32_t>() : 0u;
-            const uint32_t srv_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_srv_ok() ? kPoolCapBf16 : 0u);
+            const uint32_t srv_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_srv_ok() ? kPoolCapBf16 : 0u) | kPoolCapVision;
             if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
@@ -1603,8 +1625,9 @@ std::string part_session() {
             if (ok) {
                 part_caps = req_caps & srv_caps;
                 char b[160];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d%s%s", part_lo, g.nl - 1, chunk,
-                              part_trim() ? ", trim" : "", part_bf16() ? ", bf16" : "");
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d%s%s%s", part_lo, g.nl - 1, chunk,
+                              part_trim() ? ", trim" : "", part_bf16() ? ", bf16" : "",
+                              (part_caps & kPoolCapVision) ? ", vision" : "");
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);
@@ -1837,6 +1860,17 @@ std::string part_session() {
         case part::kSync:
             reply = true;
             break;
+        case part::kImages: {
+            part_img_tok = r.get<int32_t>();
+            const uint32_t n = r.get<uint32_t>();
+            part_imgs.clear();
+            for (uint32_t i = 0; i < n && !r.bad; ++i) {
+                const int64_t s = r.get<int64_t>(), len = r.get<int64_t>();
+                if (len > 0) part_imgs.push_back({s, s + len});
+            }
+            std::sort(part_imgs.begin(), part_imgs.end());
+            break;
+        }
         case part::kShm: {   // (a front on this PC: the block its chunks' rows come through)
             reply = true;
             const std::string name = r.str();
