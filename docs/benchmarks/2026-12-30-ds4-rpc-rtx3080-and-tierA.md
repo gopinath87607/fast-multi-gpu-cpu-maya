@@ -203,4 +203,31 @@ Combining the **`+580 MB` remote VRAM cache fix** (`0.97 → 0.39 GB`, giving RT
     -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 36 -DraftVram 64 -CopyGb 12 -CpuThreads 8
   ```
 
+---
+
+## `part37` (`25.8 GB`, `100%` WDDM-Pinned RAM) + Protocol v2 (`TRIM` / `BF16` / `IDLE_SETTLE`) & `PipeSpec` (`2026-12-31`)
+
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607)) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya**
+
+Moving the split 1 layer back from `part36` to **`--part-from 37`** (`L37..39` + DSpark `L40–42` + Head = `25.8 GB`, `MAYA_MIXED_FRONT=37`, `DS4_SPLIT=5,5,5,6,6@0,3@1,2@2,8@3`) puts **100% of Windows' spilled experts inside the `12.0 GB` WDDM-pinned DMA arena (`0` cold SSD experts)** while keeping `80/128` DSpark experts in RTX 3080 VRAM (`caches 0.31 GB`) and saving **`-23.4 GiB`** Linux RAM:
+
+| Metric / Test (`PF / DEC tok/s`) | `part36` v3 (`8C`, `-CopyGb 12`) | **`part37` (`8C`, `-CopyGb 12`, 100% Pinned)** | **`part37` + `PipeSpec v3`** *(v1 Win, no `-FullDraft` yet)* |
+| :--- | :---: | :---: | :---: |
+| `warmup` (`38t / 16t`) | `28.5 / 21.79` | **`22.5 / 27.40` (ALL-TIME WARMUP RECORD!)** *(sha `b2b3761d22bf`)* | `35.1 / 19.48` *(exact sha `b2b3761d22bf`)* |
+| `code_256` (`78t / 256t`) | `17.5 / 23.82` | `17.3 / 23.79` | `19.2 / 23.37` |
+| **`reason_256` (`122t / 256t`)** | `45.3 / 27.16` | **`51.0 / 30.49` (FIRST >30 TOK/S REASONING RECORD!)** *(`81.6%` DSpark)* | `51.0 / 26.96` |
+| **`prefill4k_128` (`8.1K / 128t`)** | `699.4 / 25.00` | `679.3 / 25.10` | **`693.9 / 29.47` (`+17.4%` vs `part37` base!)** *(sha `35e97b216a6d`)* |
+| `warm_code_256` (`78t / 256t`) | `40.7 / 24.43` | `43.3 / 24.56` | `44.7 / 23.63` |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,166.6 / 27.36` | `1,162.5 / 26.68` | **`1,163.3`** / `24.59` |
+| **5-Test Avg / 6-Test Avg Decode** | `25.55` / `24.93` | **`26.12` / `26.34 tok/s` (ALL-TIME 6-TEST AVG!)** | `25.60` / `24.58` |
+| **Linux Peak RSS / `VmSwap`** | `166.4 GiB` / `0M` | **`171.6 GiB` (`-23.4 GiB`) / `0M`** | `172.1 GiB` / `0M` |
+| **Windows Wait / Rounds** | `16.4 s` / `353 rnds` | **`15.01 s` (`41.8 ms/rnd`) / `359 rnds`** | `15.07 s` / `357 rnds` (`0` discards, `4.4 ms/abort`) |
+
+### Protocol v2 Wire & Pipeline Optimizations Implemented (`src/ds4/ds4_part_impl.inc`, `src/ds4/ds4_model.cu`)
+1. **Protocol v2 Wire-Trim (`DS4_POOL_TRIM=1`, default ON, 100% bit-exact):** Backward-compatible `kHello` v2 capability negotiation omits dead per-row fields (`cand` `-8,192 B/row` & `ik` `-100%` on `part37..39`; `topk` `-2,048 B/row` & `<16K` `cand` on `part36`).
+2. **Optional BF16 Handoff/Tap Packing (`DS4_POOL_BF16=1`, opt-in):** In-place round-to-nearest-even FP32→BF16 compaction on `h` and front DSpark taps cuts `part37/39` wire bytes **`-53.3%`** (`92,192 → 43,040 B/row`) and `part36 <16K` **`-55.5%`** (`92,192 → 40,992 B/row`). Verified in `tests/test_ds4_pool_v2_pipespec.cpp`.
+3. **Windows Idle-Window Cache Settle (`DS4_POOL_IDLE_SETTLE=1`, default ON, 100% bit-exact):** Calls `rc_settle_done()` on the part server right before each `kVerify`/`kWin` to map already-completed background recent-slot PCIe fills into `vram_tab` without decaying `rc_score` or polling idle GPUs.
+4. **`PipeSpec` Full-Window Speculative Pipeline Overlap (`DS4_POOL_PIPESPEC=1`, opt-in, 100% lossless):** Overlaps front `L0..K-1` of Round `R+1` during the remote part server's verify wait using double-buffered rollback slots (`ring_bak2`/`c_snap2`/`c_rows2`), lazy mailbox `seq_issued` assignment (zero `serve_lane()` deadlock on mid-layer abort), GPU event pacing (`DS4_POOL_PIPESPEC_PACE=1` → `~2.5–4.4 ms` abort tail, down `8.2×` from `36.1 ms`), full pre-draft prefix matching (`0` discards), and 4-gram suffix + DSpark leftover (`-FullDraft`) predictors.
+
+
 

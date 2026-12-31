@@ -885,6 +885,7 @@ struct Dev {
     // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
+    cudaEvent_t ev_pspec[4] = {nullptr, nullptr, nullptr, nullptr};
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
     // (--drafter dfly2, M1) target-context capture: the target layers' indexer picks ring [df_stages][kDfPickRing]
     // [topk_stride()] ints on each device that holds one (L[df_targets[st]].dev); the head device's final-normed
@@ -1273,6 +1274,9 @@ struct Layer {
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
+    // DS4_POOL_PIPESPEC: double-buffered backups so Round R+1 can speculate on the front while Round R waits on the part
+    uint8_t* ring_bak2 = nullptr;
+    float *c_snap2 = nullptr, *c_rows2 = nullptr;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
     std::vector<std::array<x3::Mat, 3>> vm;     // expert -> its gate, up, down as EXL3 views of its VRAM blob
     std::vector<uint64_t> region_off;           // expert -> file region (offset, bytes, file)
@@ -9541,6 +9545,13 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
                  !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
                 return false;
+            if (!part_srv && !o.remote_part.empty() && !away(l.il)) {   // (DS4_POOL_PIPESPEC: <0.6 MB total)
+                if (!dalloc(d, l.ring_bak2, (size_t) kWin * win_rb(), err)) return false;
+                if (l.kv_src && l.ratio > 1 &&
+                    (!dalloc(d, l.c_snap2, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                     !dalloc(d, l.c_rows2, (size_t) 2 * kWin * g.hd, err)))
+                    return false;
+            }
         }
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
     }
@@ -13347,6 +13358,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     void reset() {
+        pspec_reset();
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
         dfs = Dfly2State{};   // (--drafter dfly2) no conversation: the captured context is gone
@@ -13375,6 +13387,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
     // state is indexed by position, and what lies past a restored position is written again)
     void checkpoint(int slot) {
+        if (pspec.ready) pspec_discard();
         snap_into(ck[slot & 1]);
         if (part_link()) {
             part::Writer w;
@@ -13418,6 +13431,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // the state at pos as a restore point a request asked for (shared: the end of a shared start, given up last); one
     // at this position already is kept (it holds the same state), else the one mark_victim() picks makes room
     void mark(bool shared) {
+        if (pspec.ready) pspec_discard();
         if (Check* c = mark_room(pos, shared)) snap_into(*c);
         if (part_link()) {
             part::Writer w;
@@ -13492,6 +13506,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     bool restore(int64_t limit) {
+        if (pspec.ready) pspec_discard();
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
@@ -13552,6 +13567,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
+        if (pspec.ready) pspec_discard();
         if (slot_held) {
             err = "it is already set aside";
             return 0;
@@ -13671,6 +13687,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
+        if (pspec.ready) pspec_discard();
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -15975,6 +15992,55 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         tick_begin();
         rc_tick(false);
         tick_flush();
+    }
+    // Map already-finished background recent-slot fills into vram_tab without decaying rc_score,
+    // pushing empty rc_hist entries, or starting new fills (DS4_POOL_IDLE_SETTLE on part servers).
+    int rc_settle_done() {
+        if (recent_n <= 0 || lent || check_swaps || rc_cs.empty() || !rc_done) return 0;
+        bool any_done = false;
+        for (const Layer& l : L) {
+            if (l.rc_n == 0) continue;
+            for (int i = 0; i < l.rc_n; ++i)
+                if (l.rc_fill[(size_t) i] >= 0 &&
+                    rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) == l.rc_gen[(size_t) i]) {
+                    any_done = true;
+                    break;
+                }
+            if (any_done) break;
+        }
+        if (!any_done) return 0;
+        const unsigned now = rc_clock.load(std::memory_order_relaxed);
+        int mapped = 0;
+        tick_begin();
+        for (Layer& l : L) {
+            if (l.rc_n == 0) continue;
+            const int nm = l.nm;
+            for (int i = 0; i < l.rc_n; ++i) {
+                const int e = l.rc_fill[(size_t) i];
+                if (e < 0 || rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) != l.rc_gen[(size_t) i])
+                    continue;
+                l.rc_fill[(size_t) i] = -1;
+                if (l.slot[(size_t) e] >= 0) continue;
+                if (kg_dead(l, i)) continue;
+                l.slot[(size_t) e] = rc_slot(l, i);
+                l.rc_exp[(size_t) i] = e;
+                l.rc_stamp[(size_t) i] = now;
+                if (nm == 1) set_vm(l, e, rc_slot(l, i));
+                for (int m = 0; m < nm; ++m) {
+                    Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
+                    tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) i * nm + m]);
+                    if (rh_follows(x, e)) {
+                        tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + e));
+                        tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) i * nm + m]);
+                    }
+                }
+                ++rc_fills_done;
+                ++mapped;
+            }
+        }
+        if (mapped > 0) tick_flush();
+        return mapped;
     }
     // ---- DS4_KV_GROW (MAYA_DS4_KV_GROW=1, opt-in; an EXL3 pack with its CPU-lane experts in RAM, no lend): a
     // conversation's compressed-KV arrays are allocated for its whole context on every card of their group, and a
@@ -25407,14 +25473,18 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
     // a verified window keeps its first `keep` positions: the ring rows and the compressors' state of the rest undone
     // (the compressed KV and the index keys past them are written again when those positions come)
-    void rollback(int64_t p0, int T, int keep) {
+    void rollback(int64_t p0, int T, int keep) { rollback_layers(p0, T, keep, g.nl); }
+    void rollback_layers(int64_t p0, int T, int keep, int il_end) {
         if (keep >= T) return;
+        const int lim = std::min(il_end, g.nl);
         // the ring rows: one launch a device for all its layers (a launch a layer and member was ~300 on 8-way tensor
         // parallel, a millisecond of the host's before the next draft)
         std::vector<RingBatch> rb(devs.size());
-        for (int il = 0; il < g.nl; ++il)
+        for (int il = 0; il < lim; ++il) {
+            if (away(il)) continue;
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
                 Layer& l = member(L[(size_t) il], m);
+                if (l.ring_bak == nullptr) continue;
                 RingBatch& b = rb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
                     cudaSetDevice(devs[(size_t) l.dev].id);
@@ -25424,6 +25494,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 b.ring[b.n] = l.win;
                 b.bak[b.n++] = l.ring_bak;
             }
+        }
         for (size_t di = 0; di < devs.size(); ++di)
             if (rb[di].n > 0) {
                 cudaSetDevice(devs[di].id);
@@ -25432,19 +25503,21 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         // the compressors' state: the same, one launch a device (two copies and a launch a layer and member were
         // ~0.3 ms of the host's before the next draft)
         std::vector<CompBatch> cb(devs.size());
-        for (int il = 0; il < g.nl; ++il)
+        for (int il = 0; il < lim; ++il) {
+            if (away(il)) continue;
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
                 Layer& l = member(L[(size_t) il], m);
                 Dev& d = devs[(size_t) l.dev];
-                if (l.c_snap == nullptr || away(l.il)) continue;   // (the pool: another PC's layer - its compressor is not here)
+                if (l.c_snap == nullptr) continue;   // (the pool: another PC's layer - its compressor is not here)
                 CompBatch& b = cb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more than a batch takes: this one alone)
                     cudaSetDevice(d.id);
                     const size_t ns = (size_t) l.ratio * g.hd * 4;
                     cudaMemcpyAsync(l.c_kv, l.c_snap, ns, cudaMemcpyDeviceToDevice, d.st);
                     cudaMemcpyAsync(l.c_score, l.c_snap + (size_t) l.ratio * g.hd, ns, cudaMemcpyDeviceToDevice, d.st);
-                    compress_win(l.c_rows, l.c_rows + (size_t) kWin * g.hd, l.c_kv, l.c_score, l.ratio, (int) p0, keep,
-                                 g.hd, l.c_norm, g.eps, d.latent, d.st);
+                    if (keep > 0)
+                        compress_win(l.c_rows, l.c_rows + (size_t) kWin * g.hd, l.c_kv, l.c_score, l.ratio, (int) p0, keep,
+                                     g.hd, l.c_norm, g.eps, d.latent, d.st);
                     continue;
                 }
                 b.kv_state[b.n] = l.c_kv;
@@ -25454,6 +25527,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 b.score[b.n] = l.c_rows + (size_t) kWin * g.hd;
                 b.ratio[b.n++] = l.ratio;
             }
+        }
         for (size_t di = 0; di < devs.size(); ++di)
             if (cb[di].n > 0) {
                 cudaSetDevice(devs[di].id);
@@ -25463,6 +25537,18 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         slot_held = false;
+    }
+    void swap_spec_bak(int il_end) {
+        const int lim = std::min(il_end, g.nl);
+        for (int il = 0; il < lim; ++il) {
+            if (away(il)) continue;
+            for (int m = 0; m < L[(size_t) il].nm; ++m) {
+                Layer& l = member(L[(size_t) il], m);
+                std::swap(l.ring_bak, l.ring_bak2);
+                std::swap(l.c_snap, l.c_snap2);
+                std::swap(l.c_rows, l.c_rows2);
+            }
+        }
     }
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
@@ -28908,6 +28994,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     bool forward_chunks(const int* tk, int n, int logits_rows, std::string& err, int snap_slot = -1,
                         const FeedPlan* whole = nullptr, int k0 = 0, int k1 = 0, int after = 0,
                         const std::vector<std::pair<int64_t, bool>>* inner = nullptr) {
+        if (pspec.ready) pspec_discard();
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -29511,7 +29598,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             wp.seq[il] = 0;
-            if (wp.async && !host_free(l) && !away(il)) {
+            if (!pspec_in_fwd && wp.async && !host_free(l) && !away(il)) {
                 wp.seq[il] = ++seq_issued;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
@@ -29624,6 +29711,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+        if (!pspec_in_fwd && pspec.ready) pspec_discard();
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -29676,11 +29764,29 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
+        bool fwd_ok = true;
         if (graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
-            if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
+            fwd_ok = graphs_run(p0, T, err);   // the threads form, every member's own graph)
         } else if (par) {
-            if (!forward_par(p0, T, err)) return false;
-        } else if (!forward_serial(p0, T, err)) return false;
+            fwd_ok = forward_par(p0, T, err);
+        } else {
+            fwd_ok = forward_serial(p0, T, err);
+        }
+        if (pspec_in_fwd) {
+            for (auto& b : eg_win)
+                if (b->live) eg_finish(*b);
+            if (!fwd_ok || pspec_il_done < part_hi) {
+                pspec_sync_all_devs();
+            } else {
+                Dev& d = devs[(size_t) L[(size_t) part_hi - 1].dev];
+                cudaSetDevice(d.id);
+                if (cudaStreamSynchronize(d.st) != cudaSuccess) fwd_ok = false;
+            }
+            toks.resize((size_t) p0);
+            ctoks.resize((size_t) p0);
+            return fwd_ok;
+        }
+        if (!fwd_ok) return false;
         st.layer_ms += now_ms() - tl;
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
             part_failed = true;
@@ -29731,9 +29837,39 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         }
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
+        const int pspec_depth = pspec_in_fwd ? pspec_pace_depth() : 0;
+        cudaEvent_t pspec_q[4] = {nullptr, nullptr, nullptr, nullptr};
+        int pspec_qn = 0;
         for (int il = 0; il < g.nl; ++il) {
             if (away(il)) continue;   // (the pool: another PC's layer)
+            if (pspec_in_fwd) {
+                if (pspec_abort.load(std::memory_order_acquire)) {
+                    pspec_il_done = il;
+                    return true;
+                }
+                if (pspec_depth > 0 && pspec_qn >= pspec_depth) {
+                    cudaEvent_t wev = pspec_q[pspec_qn % pspec_depth];
+                    for (;;) {
+                        if (pspec_abort.load(std::memory_order_acquire)) {
+                            pspec_il_done = il;
+                            return true;
+                        }
+                        const cudaError_t qe = cudaEventQuery(wev);
+                        if (qe == cudaSuccess) break;
+                        if (qe != cudaErrorNotReady) {
+                            err = std::string("pspec pace: ") + cudaGetErrorString(qe);
+                            return false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                }
+                pspec_il_done = il + 1;
+            }
             Layer& l = L[(size_t) il];
+            if (pspec_in_fwd && wplan.async && !host_free(l)) {
+                wplan.seq[il] = ++seq_issued;
+                layer_of[wplan.seq[il] % kRing].store(il, std::memory_order_release);
+            }
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
@@ -29756,6 +29892,15 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
             if (!layer(l, 0, p0, T, wplan, err)) return false;
+            if (pspec_in_fwd && pspec_depth > 0) {
+                Dev& pd = devs[(size_t) l.dev];
+                cudaSetDevice(pd.id);
+                const int sl = pspec_qn % pspec_depth;
+                if (pd.ev_pspec[sl] == nullptr) CK(cudaEventCreateWithFlags(&pd.ev_pspec[sl], cudaEventDisableTiming));
+                CK(cudaEventRecord(pd.ev_pspec[sl], pd.st));
+                pspec_q[sl] = pd.ev_pspec[sl];
+                ++pspec_qn;
+            }
             if (dump_h != nullptr) {   // DS4_DUMP_H: every layer's residual stream, for tools/ds4/compare.py --layers
                 Dev& dd = devs[(size_t) l.dev];
                 std::vector<float> hv((size_t) T * H * D);

@@ -133,7 +133,7 @@ ds4 pool: part server on port 50052, layers 39-39, the head and the drafter
 | --- | ---: | :---: | :---: | :---: | --- |
 | **16 GB** *(any RAM — fastest)* | **`39`** | `15.1 / 13.0 GB` | `100–112` / **`128`** | `off` | `MAYA_MIXED_FRONT=39`, `DS4_SPLIT=5,5,5,6,6@0,3@1,3@2,7@3` *(default in `rpc39.json`)* |
 | **24 GB** *(or 16 GB + 32 GB RAM)* | `38` | `20.4 / 18.2 GB` | `128` / `128` | `off` | `MAYA_MIXED_FRONT=38`, `DS4_SPLIT=5,5,5,6,6@0,3@1,2@2,7@3` |
-| **32 GB** *(or 16 GB + 32 GB RAM, `-18 GiB` Linux RAM)* | `37` | `25.8 / 23.4 GB` | `64–128` | `off` | `MAYA_MIXED_FRONT=37`, `DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,7@3` |
+| **16 GB + 32 GB RAM** *(NEW **`30.49 tok/s`** reasoning & **`26.34 tok/s`** 6-test avg record, `-23.4 GiB` Linux RAM; `100%` of spilled experts fit inside `-CopyGb 12` WDDM pinned DMA, `0` cold SSD experts)* | **`37`** | `25.8 / 23.4 GB` | `80` / `128` | `off` | `MAYA_MIXED_FRONT=37`, `DS4_SPLIT=5,5,5,6,6@0,3@1,2@2,8@3` *(see `rpc37.json` & `start-ds4-1214-q2kxl-1m-rpc37.sh`)* |
 | **16 GB + 32 GB RAM** *(NEW **`26.50 tok/s`** 5-test avg record, `-28.7 GiB` Linux RAM; use `-CopyGb 12 -CpuThreads 8` for WDDM pinned DMA)* | **`36`** | `31.1 / 28.6 GB` | `64` | `off` | `MAYA_MIXED_FRONT=36`, `DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,9@3` *(see `rpc36.json` & `start-ds4-1214-q2kxl-1m-rpc36.sh`)* |
 | **16 GB + NVMe SSD** *(deep `-50 GiB` Linux RAM relief)* | `32` | `52.6 / 49.0 GB` | `64` | `off` or `on` | `MAYA_MIXED_FRONT=32`, `DS4_SPLIT=5,5,5,6,4@0,2@1,2@2,11@3` *(see `rpc32.json` & `start-ds4-1214-q2kxl-1m-rpc32.sh`)* |
 
@@ -151,6 +151,12 @@ tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh 10.0.0.2:50052
 # Or direct launch:
 tools/ds4/start-ds4-1214-q2kxl-1m-rpc.sh 10.0.0.2:50052
 
+# UD-Q2_K_XL (GGUF) — --part-from 37 (25.8 GB, 100% pinned Windows RAM DMA, 30.49 tok/s reasoning record)
+tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh 10.0.0.2:50052
+
+# UD-Q2_K_XL (GGUF) — --part-from 36 (31.1 GB, -28.7 GiB Linux RAM, 26.50 tok/s 5-test avg record)
+tools/ds4/start-ds4-1214-q2kxl-1m-rpc36.sh 10.0.0.2:50052
+
 # EXL3 2.9bpw — clean restart (pre-checks remote TCP reachability first!)
 tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh 10.0.0.2:50052
 # Or direct launch:
@@ -159,6 +165,15 @@ tools/ds4/start-ds4-1214-2.9bpw-1m-rpc.sh 10.0.0.2:50052
 
 - FastMaya Web UI & OpenAI/Anthropic-compatible API serve at **`http://127.0.0.1:8080`**.
 - If the remote host is offline, `restart-*-rpc-clean.sh` exits cleanly in 3 seconds **without** stopping any running local server.
+
+### Protocol v2 Wire & Pipeline Knobs (Built Into Latest `main`)
+
+| Env Var | Side | Default | Effect |
+| --- | :---: | :---: | --- |
+| `DS4_POOL_TRIM=1` | Both | **ON (`1`)** | **100% bit-exact** wire trim negotiated in `kHello` v2: omits unused `cand` (`-8,192 B/row`) & `ik` (`-100%`) when no indexer runs on the remote side (`part37..39`), and omits `topk` (`-2,048 B/row`) / `<16K` `cand` on `part36`. Auto-falls back to v1 against older binaries. |
+| `DS4_POOL_IDLE_SETTLE=1` | Remote | **ON (`1`)** | **100% bit-exact** — maps background recent-slot fills that completed during the front's `~62 ms` layer pass before each incoming `kVerify`/`kWin`, reducing stale-table CPU misses by 1 full round. |
+| `DS4_POOL_BF16=1` | Front *(opt-in)* | `0` | Packs `h` hand-off (`81.9 → 41.0 KB/row`) and front DSpark taps as IEEE BF16 over TCP (`-53.3%` wire bytes on `part37/39`: `92.2 → 43.0 KB/row`, ~2× faster prompt & decode transfers over 1 Gbps LAN). |
+| `DS4_POOL_PIPESPEC=1` | Front *(opt-in)* | `0` | **100% lossless** speculative pipeline overlap for `--parallel 1`: overlaps front `L0..K-1` of Round `R+1` during the remote side's verify wait using double-buffered rollback slots, lazy mailbox seq assignment, GPU pacing (`DS4_POOL_PIPESPEC_PACE=1`), and 4-gram suffix + DSpark leftover (`-FullDraft` on remote) predictors. |
 
 ---
 

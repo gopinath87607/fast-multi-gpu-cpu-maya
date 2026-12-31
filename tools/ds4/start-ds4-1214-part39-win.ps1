@@ -1,7 +1,10 @@
 ﻿# Tuned Windows 16 GB+ GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
 # for DeepSeek-V4.1-Flash (auto-detects GGUF UD-Q2_K_XL vs EXL3 2.9bpw from ds4.txt!).
 #   - --part-from 39 (15.1 GB): Layer 39 (384/384 host-free in VRAM) + 100-112/128 DSpark in VRAM
-#   - --part-from 36 (31.1 GB, NEW 26.50 tok/s 5-test avg record on 32 GB Windows):
+#   - --part-from 37 (25.8 GB, 30.49 tok/s reasoning / 26.34 6-test avg record on 32 GB Windows):
+#       -PartFrom 37 -DraftVram 80 -CopyGb 12 -CpuThreads 8
+#       (11.3 GB VRAM + 100% of spilled experts pinned in Windows RAM via DMA, 0 cold SSD experts)
+#   - --part-from 36 (31.1 GB, 26.50 tok/s 5-test avg record on 32 GB Windows):
 #       -PartFrom 36 -DraftVram 64 -CopyGb 12 -CpuThreads 8
 #       (11.2 GB VRAM + 12.0 GB WDDM-pinned RAM DMA, 0.0 GB unbuffered SSD reads, 9.45 GiB free Win RAM)
 #
@@ -11,6 +14,7 @@
 #
 # Pairs with Linux front launchers:
 #   UD-Q2_K_XL (part39): tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part37): tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh <WIN_IP>:50052
 #   UD-Q2_K_XL (part36): tools/ds4/start-ds4-1214-q2kxl-1m-rpc36.sh <WIN_IP>:50052
 #   EXL3 2.9bpw:         tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh <WIN_IP>:50052
 #
@@ -33,7 +37,8 @@ param(
     [int]$DecodeTrim = -1,
     [ValidateSet("off", "on", "auto")]
     [string]$MmapExperts = "off",
-    [double]$CopyGb = 0
+    [double]$CopyGb = 0,
+    [switch]$FullDraft
 )
 
 $ErrorActionPreference = "Stop"
@@ -128,6 +133,14 @@ if ($CopyGb -gt 0) {
 } else {
     Remove-Item Env:DS4_COPY_GB -ErrorAction SilentlyContinue
 }
+if ($FullDraft) {
+    $env:MAYA_POOL_FULL_DRAFT = "1"
+} else {
+    Remove-Item Env:MAYA_POOL_FULL_DRAFT -ErrorAction SilentlyContinue
+}
+# Protocol v2: bit-exact wire trim + idle recent-slot settling on by default; BF16 allowed if client requests it.
+$env:DS4_POOL_TRIM = "1"
+$env:DS4_POOL_IDLE_SETTLE = "1"
 
 $argsList = @(
     "--pack", $PackDir,

@@ -49,13 +49,18 @@ struct PartSrc {
 };
 std::vector<PartSrc> part_srcs;   // the KV sources before K that layers from K on read
 // a front's run of chunks: two pinned slots, a sender thread
+struct PartTxJob {
+    int k = 0, sl = 0, hdr_idx = 0;
+    size_t raw_wire = 0, h_off = 0, h_floats = 0, tail_bytes = 0;
+    bool bf16 = false;
+};
 struct PartTx {
     uint8_t* slot[2] = {nullptr, nullptr};
     size_t cap = 0;
     cudaEvent_t ev[2] = {nullptr, nullptr};
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::array<int64_t, 4>> q;   // k, slot, hdr index, raw bytes
+    std::deque<PartTxJob> q;
     std::vector<std::vector<uint8_t>> hdr;  // a header a chunk
     std::atomic<int> busy[2];
     std::atomic<bool> bad{false};
@@ -66,6 +71,113 @@ struct PartTx {
     double send_ms = 0;
     bool shm = false;   // the slots are the shared block's (pshm): the part copies the rows out of them itself
 } ptx;
+// Protocol v2 capability bits (negotiated in kHello; 0 for v1 peers = 100% wire-compatible)
+static constexpr uint32_t kPoolCapTrim = 1u << 0;  // omit unused cand / topk / ik per frame (bit-exact)
+static constexpr uint32_t kPoolCapBf16 = 1u << 1;  // pack hand-off h + taps as BF16 over TCP (opt-in)
+static constexpr uint8_t kHandH    = 1u << 0;
+static constexpr uint8_t kHandPre  = 1u << 1;
+static constexpr uint8_t kHandTopk = 1u << 2;
+static constexpr uint8_t kHandCand = 1u << 3;
+static constexpr uint8_t kHandBf16 = 1u << 4;
+uint32_t part_caps = 0;
+int64_t part_idle_settled = 0;
+std::vector<float> prx_h_f32[2];   // part server: unpacked F32 hand-off buffer when kHandBf16 is set
+// DS4_POOL_PIPESPEC: full-window speculative pipeline overlap for --parallel 1 (100% lossless)
+std::atomic<bool> pspec_abort{false};
+bool pspec_in_fwd = false;
+int pspec_il_done = 0;
+struct PipeSpec {
+    bool ready = false;
+    int64_t p0 = 0;
+    int T = 0;
+    int tk[kWin] = {};
+    double pending_overlap_ms = 0;
+    int draft_y = -1;
+    std::vector<int> draft_full;
+    int64_t launched = 0, aborts = 0, hits_full = 0, hits_part = 0, discards = 0;
+    int64_t src_ngram = 0, src_draft = 0;
+    double overlap_ms = 0, abort_ms = 0;
+} pspec;
+static bool part_trim_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_POOL_TRIM");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+static bool part_bf16_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_POOL_BF16");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+static bool part_bf16_srv_ok() {
+    static const bool ok = [] {
+        const char* e = std::getenv("DS4_POOL_BF16");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return ok;
+}
+static bool part_idle_settle() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_POOL_IDLE_SETTLE");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+static bool pspec_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_POOL_PIPESPEC");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+static bool pspec_exact() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_POOL_PIPESPEC_EXACT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+static int pspec_min_pm() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_POOL_PIPESPEC_MIN_PM");
+        return e != nullptr ? std::clamp(std::atoi(e), 1, kWin) : 3;
+    }();
+    return v;
+}
+static int pspec_pace_depth() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_POOL_PIPESPEC_PACE");
+        return e != nullptr ? std::clamp(std::atoi(e), 0, 4) : 1;
+    }();
+    return v;
+}
+static int pspec_min_ngram() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_POOL_PIPESPEC_NGRAM");
+        return e != nullptr ? std::clamp(std::atoi(e), 2, 8) : 4;
+    }();
+    return v;
+}
+static void pack_f32_to_bf16(uint16_t* dst, const float* src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u;
+        std::memcpy(&u, src + i, 4);
+        if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u)
+            u |= 0x00400000u;
+        else
+            u += 0x7fffu + ((u >> 16) & 1u);   // round-to-nearest-even
+        dst[i] = (uint16_t) (u >> 16);
+    }
+}
+static void unpack_bf16_to_f32(float* dst, const uint16_t* src, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = (uint32_t) src[i] << 16;
+        std::memcpy(dst + i, &u, 4);
+    }
+}
 // a front and its part on one PC: the block of host memory both map (the front: created and pinned; the part: opened)
 part::Shm pshm;
 static bool part_trace() {   // MAYA_MIXED_TRACE=1: a line a prompt run on each side (where its time went)
@@ -87,6 +199,7 @@ struct PartRows {
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
     int tap_nr = 0;      // front-computed DSpark tap rows (< part_lo)
     int k = -1;
+    uint8_t hmask = kHandH | kHandPre | kHandTopk | kHandCand;
 };
 const PartRows* part_cur = nullptr;
 const FeedPlan* part_plan_force = nullptr;
@@ -134,7 +247,60 @@ static bool part_skip_dense() {
     return on;
 }
 bool part_link() const { return pc != nullptr && pc->ok() && part_hi < g.nl; }
-size_t part_hand_row() const { return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4; }
+bool part_trim() const { return (part_caps & kPoolCapTrim) != 0; }
+bool part_bf16() const { return (part_caps & kPoolCapBf16) != 0; }
+bool part_v2_hdr() const { return (part_caps & (kPoolCapTrim | kPoolCapBf16)) != 0; }
+bool part_need_topk() const {
+    const int K = part_srv ? part_lo : part_hi;
+    for (int il = K; il < g.nl; ++il) {
+        if (L[(size_t) il].ratio <= 0) continue;
+        return !L[(size_t) il].ix_src;
+    }
+    return false;
+}
+bool part_need_cand() const {
+    const int K = part_srv ? part_lo : part_hi;
+    for (int il = K; il < g.nl; ++il)
+        if (L[(size_t) il].uses_cand) return true;
+    return false;
+}
+bool part_need_ik(int sidx) const {
+    const int K = part_srv ? part_lo : part_hi;
+    for (int il = K; il < g.nl; ++il)
+        if (L[(size_t) il].ix_src && L[(size_t) il].ik_src == sidx) return true;
+    return false;
+}
+bool part_send_ik(int sidx, int dev) const {
+    return srcs[(size_t) sidx].ik[(size_t) dev] != nullptr && (!part_trim() || part_need_ik(sidx));
+}
+uint8_t part_hand_mask(int64_t p0, int T) const {
+    uint8_t m = kHandH | kHandPre;
+    if (!part_trim() || part_need_topk()) m |= kHandTopk;
+    const bool cand_ctx = g.cand_blk > 0 && g.cand_topk > 0 &&
+                          (p0 + T + (int64_t) g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+    if (!part_trim() || (part_need_cand() && cand_ctx)) m |= kHandCand;
+    if (part_bf16()) m |= kHandBf16;
+    return m;
+}
+size_t part_hand_part_row(int i, uint8_t mask) const {
+    switch (i) {
+    case 0: return (mask & kHandH) ? (size_t) g.hc * g.dim * ((mask & kHandBf16) ? 2u : 4u) : 0u;
+    case 1: return (mask & kHandPre) ? (size_t) 8 * 4 : 0u;
+    case 2: return (mask & kHandTopk) ? topk_stride() * 4 : 0u;
+    case 3: return (mask & kHandCand) ? cand_stride() * 4 : 0u;
+    default: return 0u;
+    }
+}
+size_t part_hand_row_mask(uint8_t mask) const {
+    return part_hand_part_row(0, mask) + part_hand_part_row(1, mask) +
+           part_hand_part_row(2, mask) + part_hand_part_row(3, mask);
+}
+size_t part_hand_row_max() const {
+    return (size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4;
+}
+size_t part_hand_row() const {
+    return part_hand_row_mask(part_hand_mask(o.max_context, 0));
+}
 void part_src_list(int K) {
     part_srcs.clear();
     for (size_t s = 0; s < srcs.size(); ++s) {
@@ -160,7 +326,7 @@ int part_tap_count() const {
     return n;
 }
 // pack front-computed DSpark tap rows from h_taps into dst (syncing any other GPU that wrote them)
-bool part_taps_pack(uint8_t* dst, int tap_nr, int synced_dev, std::string& err) {
+bool part_taps_pack(uint8_t* dst, int tap_nr, int synced_dev, std::string& err, bool bf16 = false) {
     if (tap_nr <= 0 || h_taps == nullptr) return true;
     const size_t nt = g.d_targets.size(), D = (size_t) g.dim;
     int cur_id = -1;
@@ -178,43 +344,57 @@ bool part_taps_pack(uint8_t* dst, int tap_nr, int synced_dev, std::string& err) 
     for (int r = 0; r < tap_nr; ++r) {
         for (size_t j = 0; j < nt; ++j) {
             if (g.d_targets[j] >= part_hi) continue;
-            std::memcpy(dst, h_taps + ((size_t) r * nt + j) * D, D * 4);
-            dst += D * 4;
+            const float* src = h_taps + ((size_t) r * nt + j) * D;
+            if (bf16) {
+                pack_f32_to_bf16((uint16_t*) dst, src, D);
+                dst += D * 2;
+            } else {
+                std::memcpy(dst, src, D * 4);
+                dst += D * 4;
+            }
         }
     }
     return true;
 }
-// the header of a rows block (sources, then the hand-off of T rows or none, then front DSpark taps if any) and its raw bytes
-size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0) const {
-    size_t raw = 0;
+// the header of a rows block (sources, then the hand-off of T rows or none, then front DSpark taps if any) and its wire bytes
+size_t part_rows_hdr(part::Writer& w, int64_t p0, int T, bool hand, int dev, int r0 = 0, int tap_nr = 0,
+                     uint8_t* out_mask = nullptr, size_t* out_d2h = nullptr, size_t* out_h_off = nullptr,
+                     size_t* out_h_floats = nullptr) const {
+    const uint8_t hmask = part_hand_mask(p0, T);
+    if (out_mask != nullptr) *out_mask = hmask;
+    size_t raw_src = 0;
     w.put<uint32_t>((uint32_t) part_srcs.size());
     for (const PartSrc& ps : part_srcs) {
         const Src& sr = srcs[(size_t) ps.sidx];
         int64_t gf;
         int ng;
         part_src_rows(ps.sidx, p0, T, gf, ng);
-        const bool hc = sr.ckv[(size_t) dev] != nullptr, hi = sr.ik[(size_t) dev] != nullptr;
+        const bool hc = sr.ckv[(size_t) dev] != nullptr, hi = part_send_ik(ps.sidx, dev);
         w.put<int32_t>(ps.sidx);
         w.put<int64_t>(gf);
         w.put<int32_t>(ng);
         w.put<uint8_t>(hc ? 1 : 0);
         w.put<uint8_t>(hi ? 1 : 0);
-        raw += (size_t) ng * ((hc ? ckv_rb() : 0) + (hi ? ik_rb() : 0));
+        raw_src += (size_t) ng * ((hc ? ckv_rb() : 0) + (hi ? ik_rb() : 0));
     }
     w.put<int32_t>(hand ? T : 0);
     w.put<int32_t>(hand ? r0 : 0);
-    if (hand) raw += (size_t) (T - r0) * part_hand_row();
     const int nt_front = part_tap_count();
-    if (nt_front > 0) {
-        w.put<int32_t>(tap_nr);
-        if (tap_nr > 0) raw += (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
-    }
-    return raw;
+    if (nt_front > 0) w.put<int32_t>(tap_nr);
+    if (part_v2_hdr()) w.put<uint8_t>(hmask);
+    const size_t hand_wire = hand ? (size_t) (T - r0) * part_hand_row_mask(hmask) : 0u;
+    const size_t hand_d2h = hand ? (size_t) (T - r0) * part_hand_row_mask((uint8_t) (hmask & ~kHandBf16)) : 0u;
+    const size_t tap_elem = (hmask & kHandBf16) ? 2u : 4u;
+    const size_t tap_bytes = (nt_front > 0 && tap_nr > 0) ? (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * tap_elem : 0u;
+    if (out_h_off != nullptr) *out_h_off = raw_src;
+    if (out_h_floats != nullptr) *out_h_floats = (hand && (hmask & kHandH)) ? (size_t) (T - r0) * (size_t) g.hc * (size_t) g.dim : 0u;
+    if (out_d2h != nullptr) *out_d2h = raw_src + hand_d2h + tap_bytes;
+    return raw_src + hand_wire + tap_bytes;
 }
-// the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the four
-// parts of the hand-off (x: the window's or the chunk's buffers)
+// the raw bytes after it, from device dev into dst on stream s: each source's KV rows, its index keys, then the enabled
+// parts of the hand-off in device F32 layout (x: the window's or the chunk's buffers)
 bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, cudaStream_t s, std::string& err,
-                   int r0 = 0) {
+                   int r0 = 0, uint8_t hmask = kHandH | kHandPre | kHandTopk | kHandCand) {
     for (const PartSrc& ps : part_srcs) {
         const Src& sr = srcs[(size_t) ps.sidx];
         int64_t gf;
@@ -226,14 +406,15 @@ bool part_rows_d2h(uint8_t* dst, int64_t p0, int T, const Xfer* hand, int dev, c
                                cudaMemcpyDeviceToHost, s));
             dst += (size_t) ng * ckv_rb();
         }
-        if (sr.ik[(size_t) dev] != nullptr) {
+        if (part_send_ik(ps.sidx, dev)) {
             CK(cudaMemcpyAsync(dst, sr.ik[(size_t) dev] + (size_t) gf * ik_rb(), (size_t) ng * ik_rb(),
                                cudaMemcpyDeviceToHost, s));
             dst += (size_t) ng * ik_rb();
         }
     }
     if (hand != nullptr)
-        for (int i = 0; i < hand->n; ++i) {   // (each part's rows [r0, T))
+        for (int i = 0; i < hand->n; ++i) {   // (each enabled part's rows [r0, T))
+            if (!(hmask & (1u << i))) continue;
             const size_t row = hand->bytes[i] / (size_t) T, n = (size_t) (T - r0) * row;
             CK(cudaMemcpyAsync(dst, (const uint8_t*) hand->src[i] + (size_t) r0 * row, n, cudaMemcpyDeviceToHost, s));
             dst += n;
@@ -265,6 +446,7 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
     pr.taps = nullptr;
     const int nt_front = part_tap_count();
     if (nt_front > 0) pr.tap_nr = r.get<int32_t>();
+    pr.hmask = part_v2_hdr() ? r.get<uint8_t>() : (uint8_t) (kHandH | kHandPre | kHandTopk | kHandCand);
     if (r.bad || pr.r0 < 0 || (pr.T > 0 && pr.r0 >= pr.T) || pr.tap_nr < 0 || pr.tap_nr > tap_cap) return false;
     pr.src.clear();
     for (const M& m : ms) {
@@ -274,9 +456,11 @@ bool part_rows_parse(part::Reader& r, PartRows& pr) {
         if (m.hi) s.ik = r.bytes((size_t) m.ng * ik_rb());
         pr.src.push_back(s);
     }
-    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row()) : nullptr;
-    if (nt_front > 0 && pr.tap_nr > 0)
-        pr.taps = r.bytes((size_t) pr.tap_nr * (size_t) nt_front * (size_t) g.dim * 4);
+    pr.hand = pr.T > 0 ? r.bytes((size_t) (pr.T - pr.r0) * part_hand_row_mask(pr.hmask)) : nullptr;
+    if (nt_front > 0 && pr.tap_nr > 0) {
+        const size_t tap_elem = (pr.hmask & kHandBf16) ? 2u : 4u;
+        pr.taps = r.bytes((size_t) pr.tap_nr * (size_t) nt_front * (size_t) g.dim * tap_elem);
+    }
     return !r.bad;
 }
 // a part server: the sources' rows of pr into this device's copies (before the first layer reads them), plus any front DSpark taps
@@ -295,12 +479,19 @@ bool part_src_h2d(const PartRows& pr, int di, cudaStream_t s, std::string& err) 
         for (Dev& e : devs)
             if (e.ev_seed != nullptr) CK(cudaEventSynchronize(e.ev_seed));
         const size_t nt = g.d_targets.size(), D = (size_t) g.dim;
+        const bool bf16 = (pr.hmask & kHandBf16) != 0;
         const uint8_t* q = pr.taps;
         for (int r = 0; r < pr.tap_nr; ++r) {
             for (size_t j = 0; j < nt; ++j) {
                 if (g.d_targets[j] >= part_lo) continue;
-                std::memcpy(h_taps + ((size_t) r * nt + j) * D, q, D * 4);
-                q += D * 4;
+                float* dst = h_taps + ((size_t) r * nt + j) * D;
+                if (bf16) {
+                    unpack_bf16_to_f32(dst, (const uint16_t*) q, D);
+                    q += D * 2;
+                } else {
+                    std::memcpy(dst, q, D * 4);
+                    q += D * 4;
+                }
             }
         }
     }
@@ -313,9 +504,19 @@ bool part_hand_h2d(const PartRows& pr, const Xfer& x, int T, cudaStream_t s, std
     }
     const uint8_t* q = pr.hand;
     for (int i = 0; i < x.n; ++i) {
+        if (!(pr.hmask & (1u << i))) continue;
         const size_t row = x.bytes[i] / (size_t) T, n = (size_t) (T - pr.r0) * row;
-        CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
-        q += n;
+        if (i == 0 && (pr.hmask & kHandBf16)) {
+            const size_t nf = n / 4;
+            std::vector<float>& tmp = prx_h_f32[pr.k >= 0 ? (pr.k & 1) : 0];
+            tmp.resize(nf);
+            unpack_bf16_to_f32(tmp.data(), (const uint16_t*) q, nf);
+            CK(cudaMemcpyAsync((uint8_t*) x.dst[0] + (size_t) pr.r0 * row, tmp.data(), n, cudaMemcpyHostToDevice, s));
+            q += nf * 2;
+        } else {
+            CK(cudaMemcpyAsync((uint8_t*) x.dst[i] + (size_t) pr.r0 * row, q, n, cudaMemcpyHostToDevice, s));
+            q += n;
+        }
     }
     return true;
 }
@@ -363,8 +564,94 @@ bool part_reply(std::vector<uint8_t>& out, std::string& err, int timeout_ms = -1
     ++part_waits;
     return true;
 }
+// ---- PipeSpec helpers (DS4_POOL_PIPESPEC=1: overlap front L0..K-1 of Round R+1 with part verify of Round R)
+bool pspec_can_run() const {
+    return pspec_on() && !part_srv && part_link() && !par && !graphs_on && helper_n == 0 &&
+           part_hi > 0 && part_hi < g.nl && !L.empty() && L[0].ring_bak2 != nullptr;
+}
+void pspec_sync_all_devs() {
+    for (size_t di = 0; di < devs.size(); ++di) {
+        cudaSetDevice(devs[di].id);
+        cudaStreamSynchronize(devs[di].st);
+        if (devs[di].st2 != nullptr) cudaStreamSynchronize(devs[di].st2);
+        if (di < x3s_dev.size() && x3s_dev[di] != nullptr && x3s_dev[di]->cst != nullptr)
+            cudaStreamSynchronize(x3s_dev[di]->cst);
+    }
+}
+void pspec_clear_hits(int il_end) {
+    const int lim = std::min(il_end, g.nl);
+    for (int il = 0; il < lim; ++il) {
+        if (away(il)) continue;
+        for (int m = 0; m < L[(size_t) il].nm; ++m) member(L[(size_t) il], m).cpu_hits.clear();
+    }
+}
+void pspec_reset() {
+    pspec.ready = false;
+    pspec.pending_overlap_ms = 0;
+    pspec.draft_y = -1;
+    pspec.draft_full.clear();
+}
+void pspec_discard() {
+    if (!pspec.ready) return;
+    pspec.ready = false;
+    pspec.pending_overlap_ms = 0;
+    ++pspec.discards;
+    pspec_sync_all_devs();
+    rollback_layers(pspec.p0, pspec.T, 0, part_hi);
+    pspec_clear_hits(part_hi);
+}
+// Predict tokens starting at p1 = toks.size() assuming all Round R drafts are kept.
+// Sources: (1) backward suffix n-gram match in toks[0..end), (2) leftover tokens in DSpark's last block.
+bool pspec_guess(int y, int n_offered, int min_len, int* tk_out, int& T_out, int& src_kind) const {
+    T_out = 0;
+    src_kind = 0;
+    const int64_t end = (int64_t) toks.size();
+    const int max_T = (int) std::min<int64_t>({(int64_t) std::min(6, kWin), o.max_context - end});
+    if (max_T < min_len || end < 2) return false;
+    const int min_ng = pspec_min_ngram();
+    // 1. Suffix n-gram backward search over up to last 32K tokens (most-recent tie-break; stop on >= 8)
+    int best_ml = 0;
+    int64_t best_j = -1;
+    const int64_t lo = std::max<int64_t>(0, end - 32768);
+    const int last_tok = toks[(size_t) (end - 1)];
+    for (int64_t j = end - 2; j >= lo; --j) {
+        if (toks[(size_t) j] != last_tok) continue;
+        int ml = 1;
+        const int cap = (int) std::min<int64_t>(16, j + 1);
+        while (ml < cap && toks[(size_t) (j - ml)] == toks[(size_t) (end - 1 - ml)]) ++ml;
+        if (ml > best_ml) {
+            best_ml = ml;
+            best_j = j;
+            if (best_ml >= 8) break;
+        }
+    }
+    const int ng_take = best_j >= 0 ? (int) std::min<int64_t>(max_T, (end - 1) - best_j) : 0;
+    // 2. DSpark leftover tokens past n_offered (populated when keep < block size or MAYA_POOL_FULL_DRAFT=1)
+    const int n_left = (pspec.draft_y == y && (int) pspec.draft_full.size() > n_offered)
+                           ? std::min(max_T, (int) pspec.draft_full.size() - n_offered)
+                           : 0;
+    if (best_ml >= std::max(4, min_ng) && ng_take >= min_len) {
+        for (int i = 0; i < ng_take; ++i) tk_out[i] = toks[(size_t) (best_j + 1 + i)];
+        T_out = ng_take;
+        src_kind = 1;
+    } else if (n_left >= min_len) {
+        for (int i = 0; i < n_left; ++i) tk_out[i] = pspec.draft_full[(size_t) (n_offered + i)];
+        T_out = n_left;
+        src_kind = 2;
+    } else if (best_ml >= min_ng && ng_take >= min_len) {
+        for (int i = 0; i < ng_take; ++i) tk_out[i] = toks[(size_t) (best_j + 1 + i)];
+        T_out = ng_take;
+        src_kind = 1;
+    } else {
+        return false;
+    }
+    for (int i = 0; i < T_out; ++i)
+        if (tk_out[i] < 0 || tk_out[i] >= g.vocab) return false;
+    return T_out >= min_len;
+}
 // the link is gone: the front takes every layer back; the conversation is read again before the next call uses it
 void part_lost(const std::string& why) {
+    if (pspec.ready) pspec_discard();
     if (pc != nullptr && part_hi < g.nl)
         std::fprintf(stderr, "ds4 pool: the link to the part failed (%s) - this PC runs every layer from here\n",
                      why.c_str());
@@ -378,19 +665,22 @@ void part_lost(const std::string& why) {
     part_failed = true;
     part_pending = true;
     part_pre.have = false;
+    part_caps = 0;
 }
 bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
+    const uint32_t req_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_env() ? kPoolCapBf16 : 0u);
     part::Writer w;
-    w.put<uint32_t>(1);
+    w.put<uint32_t>(2);
     w.put<int32_t>(g.nl);
     w.put<int32_t>(g.dim);
     w.put<int32_t>(g.vocab);
     w.put<int64_t>(o.max_context);
     w.put<int32_t>(chunk);
     w.put<int32_t>(g.n_mtp);
+    w.put<uint32_t>(req_caps);
     if (!pc->send_frame(part::kHello, w.b.data(), w.b.size())) {
         err = "pool: " + pc->last_error();
         return false;
@@ -416,14 +706,17 @@ bool part_connect(std::string& err) {
         pc->close();
         return false;
     }
+    part_caps = (r.at + 4 <= r.n) ? (r.get<uint32_t>() & req_caps) : 0u;
     part_k = K;
     part_hi = K;
     part_src_list(K);
     part_pending = false;
     part_failed = false;
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row\n",
-                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row());
+                 "source(s) shipped, %zu bytes a row [v%d%s%s%s]\n",
+                 K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row(),
+                 part_v2_hdr() ? 2 : 1, part_trim() ? " trim" : "", part_bf16() ? " bf16" : "",
+                 pspec_on() ? " pipespec" : "");
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
@@ -440,15 +733,26 @@ bool part_window_out(int64_t p0, int T, const int* tk, int logits_rows, int seed
     w.put_bytes(tk, (size_t) T * 4);
     const int nt_front = part_tap_count();
     const int tap_nr = (nt_front > 0 && h_taps != nullptr) ? T : 0;
-    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
-    const size_t raw = part_rows_hdr(w, p0, T, true, dl, 0, tap_nr);
+    uint8_t hmask = 0;
+    size_t raw_d2h = 0, h_off = 0, h_floats = 0;
+    const size_t raw_wire = part_rows_hdr(w, p0, T, true, dl, 0, tap_nr, &hmask, &raw_d2h, &h_off, &h_floats);
+    const bool bf16 = (hmask & kHandBf16) != 0;
+    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * (bf16 ? 2u : 4u);
     const size_t at = w.b.size();
-    w.b.resize(at + raw);
+    w.b.resize(at + raw_d2h);
     const Xfer x = hand_xfer(nullptr, d, T, true);
     Xfer hx = x;   // (the device side of the hand-off: x.src)
-    if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err)) return false;
+    if (!part_rows_d2h(w.b.data() + at, p0, T, &hx, dl, d.st, err, 0, hmask)) return false;
     CK(cudaStreamSynchronize(d.st));
-    if (tap_nr > 0 && !part_taps_pack(w.b.data() + at + (raw - tap_bytes), tap_nr, dl, err)) return false;
+    if (tap_nr > 0 && !part_taps_pack(w.b.data() + at + (raw_d2h - tap_bytes), tap_nr, dl, err, bf16)) return false;
+    if (bf16 && h_floats > 0) {
+        uint8_t* base = w.b.data() + at;
+        const size_t tail_off = h_off + h_floats * 4;
+        const size_t tail_bytes = raw_d2h - tail_off;
+        pack_f32_to_bf16((uint16_t*) (base + h_off), (const float*) (base + h_off), h_floats);
+        if (tail_bytes > 0) std::memmove(base + h_off + h_floats * 2, base + tail_off, tail_bytes);
+        w.b.resize(at + raw_wire);
+    }
     part_local_ms += 0;
     if (part_defer) {
         part_w = std::move(w);
@@ -468,13 +772,52 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
     int tk[kWin];
     tk[0] = y;
     for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
-    part_defer = true;
-    spec_win = true;
+    int T_use = T, n_use = n, T_spec = T;
+    bool used_pspec = false;
     const double tv = now_ms();
-    const bool ok = forward(tk, T, T, err, 0);
-    spec_win = false;
-    part_defer = false;
-    if (!ok) return false;
+    if (pspec.ready) {
+        int pm = 0;
+        if (pspec.p0 == p0)
+            while (pm < T && pm < pspec.T && tk[pm] == pspec.tk[pm]) ++pm;
+        const int min_pm = pspec_exact() ? T : std::min(T, pspec_min_pm());
+        if (pspec.p0 == p0 && pm >= min_pm) {
+            used_pspec = true;
+            T_use = pm;
+            n_use = pm - 1;
+            T_spec = pspec.T;
+            pspec.ready = false;
+            pspec.overlap_ms += pspec.pending_overlap_ms;
+            pspec.pending_overlap_ms = 0;
+            if (pm == T) ++pspec.hits_full;
+            else ++pspec.hits_part;
+            for (int t = 0; t < T_use; ++t) {
+                toks.push_back(tk[t]);
+                ctoks.push_back(ctok(p0 + t, tk[t]));
+            }
+            pos = p0 + T_use;
+            st.tokens += T_use;
+            part_defer = true;
+            const bool wok = part_window_out(p0, T_use, tk, T_use, 0, err);
+            part_defer = false;
+            if (!wok) {
+                pspec_sync_all_devs();
+                rollback_layers(p0, T_spec, 0, part_hi);
+                part_failed = true;
+                return false;
+            }
+            cache_tick(T_use);
+        } else {
+            pspec_discard();
+        }
+    }
+    if (!used_pspec) {
+        part_defer = true;
+        spec_win = true;
+        const bool ok = forward(tk, T, T, err, 0);
+        spec_win = false;
+        part_defer = false;
+        if (!ok) return false;
+    }
     part_local_ms += now_ms() - tv;
     part::Writer w;
     w.put<float>(temperature);
@@ -488,27 +831,155 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
         err = "pool: the link failed";
         return false;
     }
-    std::vector<uint8_t> out;
-    if (!part_reply(out, err)) return false;
-    part::Reader r(out);
-    (void) r.get<int32_t>();
-    const int m = r.get<int32_t>();
-    next = r.get<int32_t>();
-    part_take_pre(r, next);
-    if (r.bad || m < 0 || m > n) {
-        err = "pool: a bad verify answer";
-        part_lost(err);
-        return false;
+    if (used_pspec && T_use < T_spec) {
+        // Undo the unused tail [T_use, T_spec) while the part server runs verify on [0, T_use);
+        // backups for [0, T_use) remain intact in ring_bak/c_snap/c_rows.
+        rollback_layers(p0, T_spec, T_use, part_hi);
+    }
+    int m = 0;
+    int tk1[kWin];
+    int T1 = 0, src_kind = 0;
+    const int min_guess_len = pspec_exact() ? 2 : std::max(1, pspec_min_pm());
+    if (pspec_can_run() && pspec_guess(y, n_use, min_guess_len, tk1, T1, src_kind)) {
+        ++pspec.launched;
+        if (src_kind == 1) ++pspec.src_ngram;
+        else ++pspec.src_draft;
+        const int64_t p1 = p0 + T_use;
+        swap_spec_bak(part_hi);   // Round R backups now safe in *2; active * holds Round R+1 backups
+        struct RxRes {
+            bool ok = false;
+            uint32_t op = 0;
+            std::vector<uint8_t> out;
+            double wait_ms = 0, done_t = 0;
+            std::string net_err;
+        } rx;
+        pc->set_timeout(part_timeout_ms);
+        pspec_abort.store(false, std::memory_order_release);
+        const bool want_exact = pspec_exact();
+        const int want_min_pm = pspec_min_pm();
+        std::array<int, kWin> tk1_copy{};
+        for (int i = 0; i < T1; ++i) tk1_copy[(size_t) i] = tk1[i];
+        std::thread rx_th([this, &rx, n_use, want_exact, want_min_pm, T1, tk1_copy] {
+            const double t0 = now_ms();
+            rx.ok = pc->recv_frame(rx.op, rx.out);
+            rx.wait_ms = now_ms() - t0;
+            if (!rx.ok) rx.net_err = pc->last_error();
+            bool keep = false;
+            if (rx.ok && rx.op == part::kReply && rx.out.size() >= 20) {
+                int32_t st_v = 0, mv = 0, nv = -1;
+                std::memcpy(&st_v, rx.out.data(), 4);
+                std::memcpy(&mv, rx.out.data() + 12, 4);
+                std::memcpy(&nv, rx.out.data() + 16, 4);
+                if (st_v == 0 && mv == n_use && nv == tk1_copy[0]) {
+                    int pm_est = 1;
+                    int32_t pre_nd = 0;
+                    if (rx.out.size() >= 25) std::memcpy(&pre_nd, rx.out.data() + 20, 4);
+                    const int avail = (pre_nd > 0 && rx.out.size() >= 25 + (size_t) pre_nd * 4) ? pre_nd : 0;
+                    while (pm_est < T1 && (pm_est - 1) < avail) {
+                        int32_t d_i = -1;
+                        std::memcpy(&d_i, rx.out.data() + 25 + (size_t) (pm_est - 1) * 4, 4);
+                        if (d_i != tk1_copy[(size_t) pm_est]) break;
+                        ++pm_est;
+                    }
+                    const int T_est = 1 + std::min(avail, kWin - 1);
+                    const int need_pm = want_exact ? T_est : std::min(T_est, want_min_pm);
+                    if (pm_est >= need_pm) keep = true;
+                }
+            }
+            if (!keep) pspec_abort.store(true, std::memory_order_release);
+            rx.done_t = now_ms();
+        });
+        pspec_in_fwd = true;
+        spec_win = true;
+        pspec_il_done = 0;
+        int saved_topk_n[kWin], saved_cand_n[kWin];
+        std::memcpy(saved_topk_n, cur_topk_n, sizeof saved_topk_n);
+        std::memcpy(saved_cand_n, cur_cand_n, sizeof saved_cand_n);
+        std::string perr;
+        const bool pok = forward(tk1, T1, T1, perr, 0);
+        spec_win = false;
+        pspec_in_fwd = false;
+        if (rx_th.joinable()) rx_th.join();
+        part_wait_ms += rx.wait_ms;
+        auto undo_pspec_and_restore_r = [&] {
+            std::memcpy(cur_topk_n, saved_topk_n, sizeof saved_topk_n);
+            std::memcpy(cur_cand_n, saved_cand_n, sizeof saved_cand_n);
+            if (pspec_il_done > 0) {
+                pspec_sync_all_devs();
+                rollback_layers(p1, T1, 0, pspec_il_done);
+                pspec_clear_hits(pspec_il_done);
+            }
+            swap_spec_bak(part_hi);
+        };
+        if (!rx.ok || rx.op != part::kReply) {
+            undo_pspec_and_restore_r();
+            err = "pool: " + (rx.ok ? std::string("an unexpected frame") : rx.net_err);
+            part_lost(err);
+            return false;
+        }
+        part::Reader r0(rx.out);
+        const int32_t st_v = r0.get<int32_t>();
+        if (st_v != 0) {
+            undo_pspec_and_restore_r();
+            err = "pool: the part failed: " + r0.str();
+            part_lost(err);
+            return false;
+        }
+        if (rx.out.size() >= 12) {
+            double b = 0;
+            std::memcpy(&b, rx.out.data() + 4, 8);
+            part_remote_ms += b;
+            rx.out.erase(rx.out.begin() + 4, rx.out.begin() + 12);
+        }
+        ++part_waits;
+        part::Reader r(rx.out);
+        (void) r.get<int32_t>();
+        m = r.get<int32_t>();
+        next = r.get<int32_t>();
+        part_take_pre(r, next);
+        if (r.bad || m < 0 || m > n_use) {
+            undo_pspec_and_restore_r();
+            err = "pool: a bad verify answer";
+            part_lost(err);
+            return false;
+        }
+        const bool spec_ok = pok && !pspec_abort.load(std::memory_order_acquire) &&
+                             pspec_il_done == part_hi && m == n_use && next == tk1[0];
+        if (spec_ok) {
+            pspec.ready = true;
+            pspec.p0 = p1;
+            pspec.T = T1;
+            pspec.pending_overlap_ms = rx.wait_ms;
+            std::memcpy(pspec.tk, tk1, (size_t) T1 * 4);
+        } else {
+            ++pspec.aborts;
+            if (rx.done_t > 0) pspec.abort_ms += std::max(0.0, now_ms() - rx.done_t);
+            undo_pspec_and_restore_r();
+            rollback_layers(p0, T_use, m + 1, part_hi);
+        }
+    } else {
+        std::vector<uint8_t> out;
+        if (!part_reply(out, err)) return false;
+        part::Reader r(out);
+        (void) r.get<int32_t>();
+        m = r.get<int32_t>();
+        next = r.get<int32_t>();
+        part_take_pre(r, next);
+        if (r.bad || m < 0 || m > n_use) {
+            err = "pool: a bad verify answer";
+            part_lost(err);
+            return false;
+        }
+        rollback_layers(p0, T_use, m + 1, part_hi);
     }
     st.verify_ms += now_ms() - tv;
     drafts_q = false;
-    rollback(p0, T, m + 1);
     accepted = m;
-    mg_round(m, n);
+    mg_round(m, n_use);
     ++part_rounds;
-    st.drafts_offered += n;
+    st.drafts_offered += n_use;
     st.drafts_accepted += m;
-    for (int i = 0; i < n && i <= m && i < 8; ++i) {
+    for (int i = 0; i < n_use && i <= m && i < 8; ++i) {
         ++st.draft_reached[i];
         if (i < m) ++st.draft_kept[i];
     }
@@ -596,6 +1067,8 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
         out.resize((size_t) max_drafts);
         conf.resize((size_t) max_drafts);
     }
+    pspec.draft_y = y;
+    pspec.draft_full = pre_hit ? part_pre.d : out;
     if (mg.on) mg_draft(y, pre_hit ? part_pre.d : out, out);
     st.draft_ms += now_ms() - t0;
     ++st.drafts_rounds;
@@ -603,6 +1076,7 @@ bool part_draft(int y, std::vector<int>& out, std::vector<float>& conf, std::str
 }
 // sample() on a front: -2 when the link failed (Model::sample reads the conversation again and samples here)
 int part_sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+    if (pspec.ready) pspec_discard();
     part::Writer w;
     w.put<float>(temperature);
     w.put<float>(top_p);
@@ -675,7 +1149,7 @@ bool part_shm_setup(size_t cap, std::string& why) {
         const char* e = std::getenv("MAYA_MIXED_SHM");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (!on || (part_host != "127.0.0.1" && part_host != "localhost")) return false;
+    if (!on || part_bf16() || (part_host != "127.0.0.1" && part_host != "localhost")) return false;
     if (!pshm.create(cap, why)) return false;
     if (cudaHostRegister(pshm.base(), pshm.bytes(), cudaHostRegisterPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -735,7 +1209,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
     // the slots: a chunk's rows at most (its sources' rows and its hand-off) - before the run's header: the part
     // answers the shared block's frame from its main loop
     const int rows = std::max(per, chunk);
-    size_t need = (size_t) rows * part_hand_row() +
+    size_t need = (size_t) rows * part_hand_row_max() +
                   (size_t) tap_cap * (size_t) part_tap_count() * (size_t) g.dim * 4;
     for (const PartSrc& ps : part_srcs) {
         (void) ps;
@@ -792,7 +1266,7 @@ bool part_chunks_begin(const FeedPlan& fp, bool whole, int k0, int k1, const int
 void part_tx_loop() {
     cudaSetDevice(ptx.dev_id);
     for (;;) {
-        std::array<int64_t, 4> j;
+        PartTxJob j;
         {
             std::unique_lock<std::mutex> lk(ptx.mu);
             ptx.cv.wait(lk, [this] { return !ptx.q.empty() || ptx.done; });
@@ -800,7 +1274,7 @@ void part_tx_loop() {
             j = ptx.q.front();
             ptx.q.pop_front();
         }
-        const int sl = (int) j[1];
+        const int sl = j.sl;
         if (!ptx.bad.load()) {
             if (cudaEventSynchronize(ptx.ev[sl]) != cudaSuccess) {
                 ptx.err = "pool: a chunk's rows could not be read back";
@@ -809,14 +1283,20 @@ void part_tx_loop() {
                 std::vector<uint8_t> h;
                 {   // (the sender's own copy: the devices' thread adds headers meanwhile)
                     std::lock_guard<std::mutex> lk(ptx.mu);
-                    h = ptx.hdr[(size_t) j[2]];
+                    h = ptx.hdr[(size_t) j.hdr_idx];
+                }
+                if (j.bf16 && j.h_floats > 0) {
+                    uint8_t* base = ptx.slot[sl];
+                    pack_f32_to_bf16((uint16_t*) (base + j.h_off), (const float*) (base + j.h_off), j.h_floats);
+                    if (j.tail_bytes > 0)
+                        std::memmove(base + j.h_off + j.h_floats * 2, base + j.h_off + j.h_floats * 4, j.tail_bytes);
                 }
                 const double t0 = now_ms();
                 if (ptx.shm) {   // (the rows wait in the block: the part copies them out and frees the slot)
                     pshm.set_full(sl, true);
                     part::Writer w;
                     w.put<int32_t>(sl);
-                    w.put<uint64_t>((uint64_t) j[3]);
+                    w.put<uint64_t>((uint64_t) j.raw_wire);
                     if (!pc->send_frame(part::kChunkShm, w.b.data(), w.b.size(), h.data(), h.size())) {
                         ptx.err = "pool: sending a chunk: " + pc->last_error();
                         ptx.bad.store(true);
@@ -829,12 +1309,12 @@ void part_tx_loop() {
                         }
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
-                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], (size_t) j[3])) {
+                } else if (!pc->send_frame(part::kChunk, h.data(), h.size(), ptx.slot[sl], j.raw_wire)) {
                     ptx.err = "pool: sending a chunk: " + pc->last_error();
                     ptx.bad.store(true);
                 }
                 ptx.send_ms += now_ms() - t0;
-                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : (size_t) j[3]));
+                part_tx_bytes += (int64_t) (h.size() + (ptx.shm ? 0 : j.raw_wire));
             }
         }
         ptx.busy[sl].store(0, std::memory_order_release);
@@ -857,31 +1337,42 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, bool last_k
     const int r0 = hand ? std::max(0, std::min(run.r0(k, part_hi), T - 1)) : 0;
     const int nt_front = part_tap_count();
     const int tap_nr = (last_k && nt_front > 0 && h_taps != nullptr) ? std::min(T, tap_cap) : 0;
-    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * 4;
     std::vector<uint8_t> h;
-    size_t raw = 0;
+    uint8_t hmask = 0;
+    size_t raw_wire = 0, raw_d2h = 0, h_off = 0, h_floats = 0;
     {
         part::Writer w;
         w.put<int32_t>(k);
-        raw = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr);
-        if (raw > ptx.cap) {
+        raw_wire = part_rows_hdr(w, p0, T, hand, di, r0, tap_nr, &hmask, &raw_d2h, &h_off, &h_floats);
+        if (raw_d2h > ptx.cap) {
             err = "pool: a chunk larger than its slot";
             return false;
         }
         h = std::move(w.b);
     }
+    const bool bf16 = (hmask & kHandBf16) != 0;
+    const size_t tap_bytes = (size_t) tap_nr * (size_t) nt_front * (size_t) g.dim * (bf16 ? 2u : 4u);
     const Xfer x = chunk_xfer(nullptr, c, T, true);
-    if (!part_rows_d2h(ptx.slot[sl], p0, T, hand ? &x : nullptr, di, s, err, r0)) return false;
+    if (!part_rows_d2h(ptx.slot[sl], p0, T, hand ? &x : nullptr, di, s, err, r0, hmask)) return false;
     if (tap_nr > 0) {
         CK(cudaStreamSynchronize(s));
-        if (!part_taps_pack(ptx.slot[sl] + (raw - tap_bytes), tap_nr, di, err)) return false;
+        if (!part_taps_pack(ptx.slot[sl] + (raw_d2h - tap_bytes), tap_nr, di, err, bf16)) return false;
     }
     CK(cudaEventRecord(ptx.ev[sl], s));
     ptx.busy[sl].store(1, std::memory_order_release);
+    PartTxJob job;
+    job.k = k;
+    job.sl = sl;
+    job.raw_wire = raw_wire;
+    job.h_off = h_off;
+    job.h_floats = h_floats;
+    job.tail_bytes = (bf16 && h_floats > 0) ? (raw_d2h - (h_off + h_floats * 4)) : 0u;
+    job.bf16 = bf16;
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.hdr.push_back(std::move(h));
-        ptx.q.push_back({k, sl, (int64_t) ptx.hdr.size() - 1, (int64_t) raw});
+        job.hdr_idx = (int) ptx.hdr.size() - 1;
+        ptx.q.push_back(job);
     }
     ptx.cv.notify_one();
     (void) d;
@@ -1039,6 +1530,8 @@ bool part_serve(int port, std::string& err) {
         if (!pc->accept(err)) return false;
         std::fprintf(stderr, "ds4 pool: front %s connected\n", pc->peer().c_str());
         reset();
+        part_caps = 0;
+        part_idle_settled = 0;
         part_dargs = DraftArgs();
         prx_chunks.clear();
         prx_ops.clear();
@@ -1059,9 +1552,10 @@ bool part_serve(int port, std::string& err) {
                                  (long long) pp_n[i], pp_ms[i], pp_ms[i] / (double) pp_n[i]);
         }
         std::fprintf(stderr, "ds4 pool: the session: busy %.0f ms; layers %.0f ms (head wait %.0f), %lld tokens; drafting "
-                     "%.0f ms in %lld drafts; verify windows %.0f ms\n", part_busy_total - tb0, st.layer_ms - s0.layer_ms,
+                     "%.0f ms in %lld drafts; verify windows %.0f ms%s\n", part_busy_total - tb0, st.layer_ms - s0.layer_ms,
                      st.head_ms - s0.head_ms, (long long) (st.tokens - s0.tokens), st.draft_ms - s0.draft_ms,
-                     (long long) (st.drafts_rounds - s0.drafts_rounds), st.verify_ms - s0.verify_ms);
+                     (long long) (st.drafts_rounds - s0.drafts_rounds), st.verify_ms - s0.verify_ms,
+                     part_idle_settled > 0 ? (" (idle-settled " + std::to_string(part_idle_settled) + " fills)").c_str() : "");
         pc->close();
         if (rd.joinable()) rd.join();
         prx_chunks.clear();
@@ -1093,23 +1587,29 @@ std::string part_session() {
         switch (op) {
         case part::kHello: {
             reply = true;
-            (void) r.get<uint32_t>();
+            part_caps = 0;
+            const uint32_t ver = r.get<uint32_t>();
             const int nl = r.get<int32_t>(), dim = r.get<int32_t>(), vocab = r.get<int32_t>();
             const int64_t ctx = r.get<int64_t>();
             const int ch = r.get<int32_t>();
             (void) r.get<int32_t>();
+            const uint32_t req_caps = (ver >= 2 && r.at + 4 <= r.n) ? r.get<uint32_t>() : 0u;
+            const uint32_t srv_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_srv_ok() ? kPoolCapBf16 : 0u);
             if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
             else if (ch > chunk) ok = false, err = "the front's prompt chunk " + std::to_string(ch) + " > " +
                                                       std::to_string(chunk);
             if (ok) {
-                char b[128];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d", part_lo, g.nl - 1, chunk);
+                part_caps = req_caps & srv_caps;
+                char b[160];
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d%s%s", part_lo, g.nl - 1, chunk,
+                              part_trim() ? ", trim" : "", part_bf16() ? ", bf16" : "");
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);
                 h.put<int32_t>(part_lo);
+                h.put<uint32_t>(part_caps);
                 pc->send_frame(part::kReply, h.b.data(), h.b.size());
                 reply = false;
             }
@@ -1123,6 +1623,7 @@ std::string part_session() {
             if (r.bad || tk == nullptr || !part_rows_parse(r, pr)) ok = false, err = "a bad window";
             else if (p0 != pos) ok = false, err = "a window at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
+                if (part_idle_settle()) part_idle_settled += rc_settle_done();
                 std::vector<int> t((size_t) T);
                 std::memcpy(t.data(), tk, (size_t) T * 4);
                 part_cur = &pr;
@@ -1147,6 +1648,7 @@ std::string part_session() {
             if (r.bad || tq == nullptr || T < 1 || !part_rows_parse(r, pr)) ok = false, err = "a bad verify";
             else if (p0 != pos) ok = false, err = "a verify at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
+                if (part_idle_settle()) part_idle_settled += rc_settle_done();
                 std::vector<int> ids((size_t) T);
                 std::memcpy(ids.data(), tq, (size_t) T * 4);
                 std::vector<int> d(ids.begin() + 1, ids.end());
@@ -1372,7 +1874,10 @@ void part_predraft(int y, part::Writer& w, std::string& err) {
     const DraftArgs& a = part_dargs;
     // (with the last call's cut: the lazy head makes only the rows that cut can keep - none at a cut first draft, the
     //  head's 5 rows a third of a round; MAYA_POOL_FULL_DRAFT=1: the whole block, cut by the front alone)
-    static const bool full = std::getenv("MAYA_POOL_FULL_DRAFT") != nullptr;
+    static const bool full = [] {
+        const char* e = std::getenv("MAYA_POOL_FULL_DRAFT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     if (a.set && g.n_mtp > 0 && y >= 0 &&
         (full ? draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, 0, 0.0f, 0.0f, 0)
               : draft(y, nd, nc, err, a.t, a.tp, a.tk, a.mp, a.seed, a.counter, a.max_n, a.conf_min, a.cum_min,
@@ -1439,11 +1944,17 @@ void mg_draft(int y, const std::vector<int>& whole, const std::vector<int>& out)
     mg.n = (int) out.size();
 }
 std::string part_stats() const {
-    char b[480];
+    char b[720];
     int k = std::snprintf(b, sizeof b, "pool: %lld verify rounds, %lld answers, %lld drafts from answers; own layers (verify) %.0f ms, sending %.0f ms, "
                   "waiting for answers %.0f ms (the part busy %.0f ms of it, the link the rest), %.1f MB sent",
                   (long long) part_rounds, (long long) part_waits, (long long) part_pre_hits, part_local_ms, part_net_ms, part_wait_ms,
                   part_remote_ms, part_tx_bytes / 1e6);
+    if (pspec.launched > 0 && k > 0 && k < (int) sizeof b)
+        k += std::snprintf(b + k, sizeof b - (size_t) k,
+                           "; pipespec: %lld launched (%lld ngram, %lld draft), %lld full + %lld part hits, %lld aborts (%.0f ms tail), %lld discards, %.0f ms overlapped",
+                           (long long) pspec.launched, (long long) pspec.src_ngram, (long long) pspec.src_draft,
+                           (long long) pspec.hits_full, (long long) pspec.hits_part, (long long) pspec.aborts,
+                           pspec.abort_ms, (long long) pspec.discards, pspec.overlap_ms);
     if (mg.on && k > 0 && k < (int) sizeof b)
         std::snprintf(b + k, sizeof b - (size_t) k, "; guess: %lld rounds, %lld all kept, %lld next = the block's, %lld "
                       "whole window guessed", (long long) mg.rounds, (long long) mg.all_kept, (long long) mg.next_hit,
