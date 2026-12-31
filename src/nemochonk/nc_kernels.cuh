@@ -9,6 +9,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+namespace maya::head2 { struct Head2DeviceMat; }
+
 namespace strata::nemochonk {
 
 // Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
@@ -170,6 +172,10 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    // Optional certified lossless 12.25 bpw two-plane BF16 head (STRATA_NC_HEAD2=1)
+    const maya::head2::Head2DeviceMat* head2 = nullptr;
+    // RHT-128 NVFP4 block-16 global tensor scale (qtype == NVFP4_B16: raw = E2M1 [N,K/2], e8m0 = FP8 E4M3 [N,K/16])
+    float          nvfp4_tensor_scale = 1.0f;
     // Prism Hadamard-folded weights (TernaryNet mistral-large5 GGUF): W*x == W_f * H_block(signs .* x).
     // All folded dense weights are U27_1; expert stacks are handled by the CPU/GPU expert paths.
     int            hadamard_block   = 0;      // 0 = not folded

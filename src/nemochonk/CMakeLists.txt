@@ -82,6 +82,7 @@ set(_nc_core_srcs
   nc_vision.cu
   nc_engram.cpp
   nc_engine.cu
+  ${_engine_root}/src/core/head2_bf16.cu
   ${_engine_root}/src/spec/suffix_drafter.cpp
   ${_engine_root}/src/spec/draft_policy.cpp
 )

@@ -1120,13 +1120,113 @@ def restore_point_settings(env=None) -> tuple[bool, int]:
     return whole("MAYA_DS4_RESTORE_POINTS", 4) > 0, whole("MAYA_DS4_RESTORE_TAIL", 512)
 
 
-def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST) -> dict:
+def canonical_json_args(raw) -> str | None:
+    """Lossless semantic JSON canonicalization for tool-call arguments (sorted keys, compact separators, '' -> '{}').
+    Inspired by NimbleChonk ChonkStream semantic JSON diffing (MIT)."""
+    if raw is None:
+        return "{}"
+    if isinstance(raw, (dict, list)):
+        try:
+            return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return "{}"
+    try:
+        obj = json.loads(s)
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+
+class SemanticToolCallCanon:
+    """Remembers verbatim raw JSON argument strings emitted by the model keyed by (tool_name, canonical_json).
+    When an agent harness re-serializes assistant tool_calls (reordered keys / pretty-printed whitespace),
+    restores the exact original raw JSON string before render_ids() so prompt token IDs match 100% and
+    preserve multi-hundred-K KV cache without altering semantics."""
+
+    def __init__(self, cap: int = 2048):
+        self._cap = max(64, int(cap))
+        self._lock = threading.Lock()
+        self._map: dict[tuple[str, str], str] = {}
+
+    def record(self, name: str, raw_args: str) -> None:
+        if not name or not isinstance(raw_args, str):
+            return
+        canon = canonical_json_args(raw_args)
+        if canon is None:
+            return
+        key = (name, canon)
+        with self._lock:
+            self._map.pop(key, None)
+            self._map[key] = raw_args
+            while len(self._map) > self._cap:
+                self._map.pop(next(iter(self._map)))
+
+    def lookup(self, name: str, raw_args) -> str | None:
+        if not name:
+            return None
+        canon = canonical_json_args(raw_args)
+        if canon is None:
+            return None
+        with self._lock:
+            return self._map.get((name, canon))
+
+    def restore_messages(self, messages: list) -> list:
+        if not messages:
+            return messages
+        with self._lock:
+            if not self._map:
+                return messages
+        changed = False
+        out = []
+        for m in messages:
+            if not isinstance(m, dict) or m.get("role") != "assistant" or not m.get("tool_calls"):
+                out.append(m)
+                continue
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list):
+                out.append(m)
+                continue
+            tc_changed = False
+            new_tcs = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    new_tcs.append(tc)
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    new_tcs.append(tc)
+                    continue
+                name = fn.get("name") or ""
+                args = fn.get("arguments")
+                orig = self.lookup(name, args)
+                if orig is not None and orig != args:
+                    new_fn = {**fn, "arguments": orig}
+                    new_tcs.append({**tc, "function": new_fn})
+                    tc_changed = True
+                else:
+                    new_tcs.append(tc)
+            if tc_changed:
+                out.append({**m, "tool_calls": new_tcs})
+                changed = True
+            else:
+                out.append(m)
+        return out if changed else messages
+
+
+def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST, asst_id=None) -> dict:
     """Where the DeepSeek engine keeps restore points for this prompt -> {"marks": [pos, ...], "tail": pos, "shared":
     pos} (any may be missing; {}: none).  From the prompt's ids as the template wrote them: a turn opens with its role's special
     token (<｜User｜>, a tool result's turn too; <｜System｜> for a system message after the first user turn), and text
     inside a message never encodes to one (render_ids), so the positions are the template's own.
 
     - the start of the last user turn: its last message edited, or sent again after another answer, goes back there;
+    - (when asst_id is passed) the start of the previous completed assistant turn before `last` (1-turn radix-turn-rewind):
+      if a harness mutates/strips reasoning or edits a tool call on the last assistant turn, rewinds only 1 turn;
     - "tail": `tail` tokens before the end, when the last turn is longer than that: a new question after the same long
       document in the same message (the engine keeps it where its read stop costs less than reading those tokens);
     - "shared": the end of the system prompt and its tools (the first user turn): another conversation behind the same
@@ -1135,15 +1235,22 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     if user_id is None or len(ids) < 2:
         return {}
     first = last = None
+    seen_asst = prev_asst = None
     for i, t in enumerate(ids):
         if t == user_id:
             first = i if first is None else first
             last = i
+            prev_asst = seen_asst
         elif t == system_id and first is not None:
             last = i
+            prev_asst = seen_asst
+        elif asst_id is not None and t == asst_id:
+            seen_asst = i
     marks, out = [], {}
     if first is not None and first >= least:
         out["shared"] = first
+    if prev_asst is not None and prev_asst >= least and prev_asst != first and prev_asst != last:
+        marks.append(prev_asst)
     if last is not None and last >= least and last != first:
         marks.append(last)
     t = len(ids) - tail
@@ -3230,12 +3337,12 @@ def join_ids_memo(memo: dict, ids, block: int = 4096) -> str:
     return out
 
 
-def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None) -> dict:
+def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None, asst_id=None) -> dict:
     """deepseek_restore_points, the same result: the first turn by list.index, the last from the end."""
     least = RESTORE_LEAST if least is None else least
     if user_id is None or len(ids) < 2:
         return {}
-    first = last = None
+    first = last = prev_asst = None
     try:
         first = ids.index(user_id)
     except ValueError:
@@ -3246,9 +3353,16 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
             if t == user_id or t == system_id:
                 last = i
                 break
+        if asst_id is not None and last is not None and last > 0:
+            for i in range(last - 1, -1, -1):
+                if ids[i] == asst_id:
+                    prev_asst = i
+                    break
     marks, out = [], {}
     if first is not None and first >= least:
         out["shared"] = first
+    if prev_asst is not None and prev_asst >= least and prev_asst != first and prev_asst != last:
+        marks.append(prev_asst)
     if last is not None and last >= least and last != first:
         marks.append(last)
     t = len(ids) - tail
@@ -3565,9 +3679,12 @@ class Service:
                             # Meta Muse-Glimmer ends a turn with <|eot|> or <|end_of_text|>
                             (list(muse_kind.end_ids(tokenizer))
                              if getattr(template, "muse", False) else []))
-        # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
+        # DeepSeek's turn openers: where its last user turn starts, previous assistant turn starts (1-turn rewind),
+        # and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
+        self.ds_asst_id = (_special_ids("<｜Assistant｜>") or [None])[0]
+        self._tool_canon = SemanticToolCallCanon()
         self.ling_human_seq = list(self.tok.encode("<role>HUMAN</role>")) if getattr(template, "ling", False) else []
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
@@ -4836,6 +4953,10 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
+        if os.environ.get("MAYA_SEMANTIC_TOOL_CANON", "1") != "0":
+            tc_canon = getattr(self, "_tool_canon", None)
+            if tc_canon is not None:
+                messages = tc_canon.restore_messages(messages)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
@@ -5919,8 +6040,9 @@ class Service:
                     sampling = {k: v for k, v in sampling.items() if k != "_restore"}
                 on, tail = restore_point_settings()
                 if on and getattr(self.template, "deepseek", False):
+                    asst_mark = self.ds_asst_id if os.environ.get("MAYA_DS4_TURN_REWIND", "1") != "0" else None
                     pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
-                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail, asst_id=asst_mark)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
@@ -5988,8 +6110,12 @@ class Service:
 
                 def flush():
                     nonlocal sent_call, answered
+                    tc_canon = getattr(self, "_tool_canon", None)
                     for ev in pending:
-                        sent_call = sent_call or ev.kind == "tool_call"
+                        if ev.kind == "tool_call":
+                            sent_call = True
+                            if tc_canon is not None and getattr(ev, "call", None) is not None:
+                                tc_canon.record(ev.call.name, ev.call.arguments)
                         answered = answered or ev.kind != "reasoning"
                         yield "event", ev
                     pending.clear()
@@ -6232,6 +6358,9 @@ class Service:
                                 said.clear()
                             elif ev.kind == "tool_call":
                                 called = True
+                                tc_canon = getattr(self, "_tool_canon", None)
+                                if tc_canon is not None and getattr(ev, "call", None) is not None:
+                                    tc_canon.record(ev.call.name, ev.call.arguments)
                             if blocked and (pending or ev.kind.startswith("tool")):
                                 pending.append(ev)      # (a call: held back until the answer ends)
                             else:
@@ -6280,6 +6409,9 @@ class Service:
                                     last = ev
                             if last is not None and (not blocked or (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked):
                                 called, answered, salvaged = True, True, True
+                                tc_canon = getattr(self, "_tool_canon", None)
+                                if tc_canon is not None and getattr(last, "call", None) is not None:
+                                    tc_canon.record(last.call.name, last.call.arguments)
                                 yield "event", last
                         if not salvaged:
                             if CALL_START in thought:
@@ -6425,7 +6557,10 @@ class Service:
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
         was = parser.state
+        tc_canon = getattr(self, "_tool_canon", None)
         for ev in with_lp(parser.finish(), was):
+            if ev.kind == "tool_call" and tc_canon is not None and getattr(ev, "call", None) is not None:
+                tc_canon.record(ev.call.name, ev.call.arguments)
             yield "event", ev
         self._say_malformed(parser)
         yield "done", {"finish": finish, "completion_tokens": n, "reasoning_tokens": reasoning_tokens,

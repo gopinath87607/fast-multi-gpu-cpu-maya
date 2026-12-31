@@ -280,6 +280,12 @@ public:
                                  const std::vector<bool>& slot_busy, std::string& err,
                                  int kv_variant = 0);
     void save_slot_kv_checkpoint(int slot_id);
+    // 5-tier Hybrid Radix Cache NVMe spillover (O_DIRECT + CRC32C + model fingerprint safety)
+    uint64_t model_ckpt_fingerprint() const;
+    bool slot_kv_hashes(int slot_id, std::vector<uint64_t>& out_hashes) const;
+    bool save_slot_to_disk(int slot_id, const std::string& path, uint64_t* out_file_bytes, std::string& err);
+    bool load_slot_from_disk(int slot_id, const std::string& path,
+                             const std::vector<bool>* busy_flags, std::string& err);
     bool forward_slot_tokens(int slot_id, const int* token_ids, int T,
                              bool need_full_logits,
                              std::vector<float>* out_last_logits,

@@ -13,9 +13,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <thread>
 #include <vector>
+#if defined(__AVX2__) && !defined(__CUDA_ARCH__)
+#include <immintrin.h>
+#endif
 
 namespace strata::nemochonk {
 namespace {
@@ -494,7 +499,7 @@ static bool vis_gemm(cublasHandle_t h, const uint16_t* W, const uint16_t* X, uin
 NcVisionEncoder::~NcVisionEncoder() { unload(); }
 
 void NcVisionEncoder::unload() {
-    if (loaded_) {
+    if (loaded_ && !cpu_only_) {
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
         cudaSetDevice(dev_id_);
@@ -520,16 +525,20 @@ void NcVisionEncoder::unload() {
     host_bytes_ = 0;
     stage_bytes_ = 0;
     loaded_ = false;
+    cpu_only_ = false;
 }
 
-bool NcVisionEncoder::load(const NcConfig& cfg, const SafetensorsDir& st, int dev_id, std::string& err) {
+bool NcVisionEncoder::load(const NcConfig& cfg, const SafetensorsDir& st, int dev_id, std::string& err,
+                           bool cpu_only) {
     unload();
     if (!cfg.has_vision) {
         err = "vision: model config does not define vision_encoder";
         return false;
     }
+    const char* cpu_env = std::getenv("STRATA_NC_VISION_CPU");
+    cpu_only_ = cpu_only || (cpu_env != nullptr && std::atoi(cpu_env) != 0);
     cfg_ = cfg;
-    dev_id_ = dev_id;
+    dev_id_ = cpu_only_ ? -1 : dev_id;
     text_dim_ = cfg.dim;
     const int D = cfg.vis_dim;
     const int I = cfg.vis_inter;
@@ -593,6 +602,12 @@ bool NcVisionEncoder::load(const NcConfig& cfg, const SafetensorsDir& st, int de
     if (!read_bf16("vision_language_adapter.w_out.weight", h_adapter_out_, 0, ao_elems)) return false;
 
     host_bytes_ = (pc_elems + (size_t)D + norm_elems + h_blocks_.size() + pm_elems + ai_elems + ao_elems) * 2u;
+
+    if (cpu_only_) {
+        stage_bytes_ = 0;
+        loaded_ = true;
+        return true;
+    }
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
@@ -726,6 +741,7 @@ bool NcVisionEncoder::preprocess_image_file(const std::string& path, const NcCon
 bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t room_len,
                              NcEncodedImage& out, std::string& err) {
     if (!loaded_) { err = "vision: encoder not loaded"; return false; }
+    if (cpu_only_) return encode_cpu(img, out, err);
     const int P = cfg_.vis_patch_size;
     const int M = cfg_.vis_merge_size;
     const int D = cfg_.vis_dim;
@@ -920,6 +936,325 @@ bool NcVisionEncoder::encode(const NcVisionImage& img, uint8_t* d_room, size_t r
         return false;
     }
     cleanup();
+    return true;
+}
+
+// ---- Zero-VRAM Host CPU Pixtral Vision Encoder (STRATA_NC_VISION_CPU=1) ----
+// Matches the CUDA Pixtral path numerically with 0 B GPU VRAM allocation.
+// Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
+// Inspired by NimbleChonk zero-VRAM CPU Pixtral vision encoder (BSD-3-Clause).
+namespace {
+
+inline float cpu_bf16_to_f32(uint16_t b) noexcept {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline uint16_t cpu_f32_to_bf16(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t round_bias = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)((u + round_bias) >> 16);
+}
+
+inline float cpu_dot_f32_bf16(const float* x, const uint16_t* w, int K) noexcept {
+#if defined(__AVX2__) && !defined(__CUDA_ARCH__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 15 < K; k += 16) {
+        __m128i w0_16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k));
+        __m128i w1_16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k + 8));
+        __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0_16), 16));
+        __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w1_16), 16));
+        __m256 x0 = _mm256_loadu_ps(x + k);
+        __m256 x1 = _mm256_loadu_ps(x + k + 8);
+        acc0 = _mm256_fmadd_ps(x0, w0, acc0);
+        acc1 = _mm256_fmadd_ps(x1, w1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, shuf);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    for (; k < K; ++k) sum += x[k] * cpu_bf16_to_f32(w[k]);
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int k = 0; k < K; ++k) sum += x[k] * cpu_bf16_to_f32(w[k]);
+    return sum;
+#endif
+}
+
+template <typename Fn>
+void vis_parallel_for(int count, int n_threads, Fn&& fn) {
+    if (count <= 0) return;
+    const int T = std::max(1, std::min(n_threads, count));
+    if (T == 1) {
+        fn(0, count);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve((size_t)(T - 1));
+    for (int t = 0; t < T; ++t) {
+        int b = (count * t) / T;
+        int e = (count * (t + 1)) / T;
+        if (t + 1 == T) {
+            fn(b, e);
+        } else {
+            workers.emplace_back([&, b, e]() { fn(b, e); });
+        }
+    }
+    for (auto& w : workers) w.join();
+}
+
+// Multi-threaded BF16 weight * F32 input GEMM: Y[rows, out_dim] = X[rows, in_dim] * W[out_dim, in_dim]^T
+// Rounds outputs through BF16 (matching cuBLAS BF16-TC output precision) and stores as F32 for downstream ops.
+void vis_gemm_cpu_f32(const uint16_t* W, const float* X, float* Y,
+                      int rows, int in_dim, int out_dim, int n_threads) {
+    vis_parallel_for(out_dim, n_threads, [&](int c0, int c1) {
+        for (int o = c0; o < c1; ++o) {
+            const uint16_t* wr = W + (size_t)o * (size_t)in_dim;
+            for (int r = 0; r < rows; ++r) {
+                const float* xr = X + (size_t)r * (size_t)in_dim;
+                Y[(size_t)r * (size_t)out_dim + (size_t)o] = cpu_bf16_to_f32(cpu_f32_to_bf16(cpu_dot_f32_bf16(xr, wr, in_dim)));
+            }
+        }
+    });
+}
+
+void vis_rmsnorm_cpu(const float* x, const uint16_t* w, float* out,
+                     int rows, int dim, float eps, int n_threads) {
+    vis_parallel_for(rows, n_threads, [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const float* xr = x + (size_t)r * (size_t)dim;
+            float* dr = out + (size_t)r * (size_t)dim;
+            double ss = 0.0;
+            for (int i = 0; i < dim; ++i) ss += (double)xr[i] * (double)xr[i];
+            const float rs = 1.0f / std::sqrt((float)(ss / (double)dim) + eps);
+            for (int i = 0; i < dim; ++i) {
+                dr[i] = cpu_bf16_to_f32(cpu_f32_to_bf16(cpu_bf16_to_f32(w[i]) * (xr[i] * rs)));
+            }
+        }
+    });
+}
+
+void vis_rope_2d_cpu(float* qk, int N, int heads, int hd, int gw, float theta, int n_threads) {
+    const int half = hd >> 1;
+    const int nf = hd >> 2;
+    std::vector<float> inv_freq((size_t)half);
+    for (int pair = 0; pair < half; ++pair) {
+        const bool is_x = (pair >= nf);
+        const int j = is_x ? (pair - nf) : pair;
+        const int k_exp = is_x ? (2 * j + 1) : (2 * j);
+        inv_freq[(size_t)pair] = std::pow(theta, -(float)(2 * k_exp) / (float)hd);
+    }
+    vis_parallel_for(N, n_threads, [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const float pos_y = (float)(r / gw);
+            const float pos_x = (float)(r % gw);
+            float* row = qk + (size_t)r * (size_t)(heads * hd);
+            for (int h = 0; h < heads; ++h) {
+                float* hr = row + (size_t)h * (size_t)hd;
+                for (int pair = 0; pair < half; ++pair) {
+                    const float ang = ((pair >= nf) ? pos_x : pos_y) * inv_freq[(size_t)pair];
+                    const float sn = std::sin(ang);
+                    const float cs = std::cos(ang);
+                    const float x0 = hr[pair * 2 + 0];
+                    const float x1 = hr[pair * 2 + 1];
+                    hr[pair * 2 + 0] = cpu_bf16_to_f32(cpu_f32_to_bf16(x0 * cs - x1 * sn));
+                    hr[pair * 2 + 1] = cpu_bf16_to_f32(cpu_f32_to_bf16(x1 * cs + x0 * sn));
+                }
+            }
+        }
+    });
+}
+
+void vis_flash_attn_cpu(const float* Q, const float* K, const float* V, float* O,
+                        int N, int heads, int hd, float scale, int n_threads) {
+    const int stride = heads * hd;
+    vis_parallel_for(heads, n_threads, [&](int h0, int h1) {
+        std::vector<float> acc((size_t)hd);
+        for (int h = h0; h < h1; ++h) {
+            const int hoff = h * hd;
+            for (int qi = 0; qi < N; ++qi) {
+                const float* qp = Q + (size_t)qi * (size_t)stride + hoff;
+                float m_i = -1e30f;
+                float l_i = 0.0f;
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                for (int ki = 0; ki < N; ++ki) {
+                    const float* kp = K + (size_t)ki * (size_t)stride + hoff;
+                    const float* vp = V + (size_t)ki * (size_t)stride + hoff;
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; ++d) dot += qp[d] * kp[d];
+                    const float qk = dot * scale;
+                    const float m_new = std::max(m_i, qk);
+                    const float alpha = std::exp(m_i - m_new);
+                    const float p = std::exp(qk - m_new);
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                    for (int d = 0; d < hd; ++d) acc[(size_t)d] = acc[(size_t)d] * alpha + p * vp[d];
+                }
+                const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+                float* op = O + (size_t)qi * (size_t)stride + hoff;
+                for (int d = 0; d < hd; ++d) op[d] = cpu_bf16_to_f32(cpu_f32_to_bf16(acc[(size_t)d] * inv_l));
+            }
+        }
+    });
+}
+
+}  // namespace
+
+bool NcVisionEncoder::encode_cpu(const NcVisionImage& img, NcEncodedImage& out, std::string& err) {
+    if (!loaded_) { err = "vision(cpu): encoder not loaded"; return false; }
+    const int P  = cfg_.vis_patch_size;
+    const int M  = cfg_.vis_merge_size;
+    const int D  = cfg_.vis_dim;
+    const int I  = cfg_.vis_inter;
+    const int H  = cfg_.vis_heads;
+    const int HD = D / H;
+    const int gh = img.height / P;
+    const int gw = img.width / P;
+    const int N  = gh * gw;
+    if (N <= 0 || gh % M != 0 || gw % M != 0) {
+        err = "vision(cpu): invalid aligned dimensions";
+        return false;
+    }
+
+    int n_threads = (int)std::min<unsigned>(16u, std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+    if (const char* te = std::getenv("STRATA_NC_VISION_THREADS")) {
+        int v = std::atoi(te);
+        if (v > 0) n_threads = v;
+    }
+
+    // 1. Patchify [N, 3*P*P] -> patch_conv -> ln_pre -> x (FP32)
+    const int pp = P * P;
+    const int feat = 3 * pp;
+    std::vector<float> patches((size_t)N * (size_t)feat);
+    vis_parallel_for(N, n_threads, [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            float* dst = patches.data() + (size_t)i * (size_t)feat;
+            for (int f = 0; f < feat; ++f) {
+                const int c = f / pp;
+                const int rem = f % pp;
+                const int y = (i / gw) * P + rem / P;
+                const int x = (i % gw) * P + rem % P;
+                float v = img.normalized_rgb[((size_t)y * (size_t)img.width + (size_t)x) * 3u + (size_t)c];
+                dst[f] = cpu_bf16_to_f32(cpu_f32_to_bf16(v));
+            }
+        }
+    });
+
+    std::vector<float> x((size_t)N * (size_t)D);
+    std::vector<float> xn((size_t)N * (size_t)D);
+    vis_gemm_cpu_f32(h_patch_conv_.data(), patches.data(), xn.data(), N, feat, D, n_threads);
+    vis_rmsnorm_cpu(xn.data(), h_ln_pre_.data(), x.data(), N, D, cfg_.norm_eps, n_threads);
+
+    std::vector<float> q((size_t)N * (size_t)D);
+    std::vector<float> k((size_t)N * (size_t)D);
+    std::vector<float> v((size_t)N * (size_t)D);
+    std::vector<float> o((size_t)N * (size_t)D);
+    const int rb = std::min(N, 256);
+    std::vector<float> y1((size_t)rb * (size_t)I);
+    std::vector<float> y3((size_t)rb * (size_t)I);
+    std::vector<float> ffn_out((size_t)rb * (size_t)D);
+
+    const size_t dd = (size_t)D * (size_t)D;
+    const size_t id = (size_t)I * (size_t)D;
+    const float attn_scale = 1.0f / std::sqrt((float)HD);
+
+    // 2. ViT blocks (0 B GPU VRAM)
+    for (int l = 0; l < cfg_.vis_layers; ++l) {
+        const uint16_t* bw = h_blocks_.data() + (size_t)l * block_elems_;
+        const uint16_t* wq = bw + 0u * dd;
+        const uint16_t* wk = bw + 1u * dd;
+        const uint16_t* wv = bw + 2u * dd;
+        const uint16_t* wo = bw + 3u * dd;
+        const uint16_t* w1 = bw + 4u * dd + 0u * id;
+        const uint16_t* w3 = bw + 4u * dd + 1u * id;
+        const uint16_t* w2 = bw + 4u * dd + 2u * id;
+        const uint16_t* anorm = h_small_norms_.data() + (size_t)(2 * l + 0) * (size_t)D;
+        const uint16_t* fnorm = h_small_norms_.data() + (size_t)(2 * l + 1) * (size_t)D;
+
+        vis_rmsnorm_cpu(x.data(), anorm, xn.data(), N, D, cfg_.norm_eps, n_threads);
+        vis_gemm_cpu_f32(wq, xn.data(), q.data(), N, D, D, n_threads);
+        vis_gemm_cpu_f32(wk, xn.data(), k.data(), N, D, D, n_threads);
+        vis_gemm_cpu_f32(wv, xn.data(), v.data(), N, D, D, n_threads);
+
+        vis_rope_2d_cpu(q.data(), N, H, HD, gw, cfg_.vis_rope_theta, n_threads);
+        vis_rope_2d_cpu(k.data(), N, H, HD, gw, cfg_.vis_rope_theta, n_threads);
+        vis_flash_attn_cpu(q.data(), k.data(), v.data(), o.data(), N, H, HD, attn_scale, n_threads);
+
+        vis_gemm_cpu_f32(wo, o.data(), xn.data(), N, D, D, n_threads);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += xn[i];
+
+        vis_rmsnorm_cpu(x.data(), fnorm, xn.data(), N, D, cfg_.norm_eps, n_threads);
+        for (int r0 = 0; r0 < N; r0 += rb) {
+            const int rc = std::min(rb, N - r0);
+            const float* xr = xn.data() + (size_t)r0 * (size_t)D;
+            vis_gemm_cpu_f32(w1, xr, y1.data(), rc, D, I, n_threads);
+            vis_gemm_cpu_f32(w3, xr, y3.data(), rc, D, I, n_threads);
+            const size_t ni = (size_t)rc * (size_t)I;
+            for (size_t i = 0; i < ni; ++i) {
+                float g = y1[i];
+                float s = g / (1.0f + std::exp(-g));
+                y1[i] = cpu_bf16_to_f32(cpu_f32_to_bf16(s * y3[i]));
+            }
+            vis_gemm_cpu_f32(w2, y1.data(), ffn_out.data(), rc, I, D, n_threads);
+            float* xd = x.data() + (size_t)r0 * (size_t)D;
+            const size_t nd = (size_t)rc * (size_t)D;
+            for (size_t i = 0; i < nd; ++i) xd[i] += ffn_out[i];
+        }
+    }
+
+    // 3. Pre-MM RMSNorm -> 2x2 unfold -> PatchMerger -> Adapter(w_in -> gelu_tanh -> w_out)
+    const uint16_t* pre_mm_w = h_small_norms_.data() + (size_t)(2 * cfg_.vis_layers) * (size_t)D;
+    vis_rmsnorm_cpu(x.data(), pre_mm_w, xn.data(), N, D, cfg_.norm_eps, n_threads);
+
+    const int nh = gh / M;
+    const int nw = gw / M;
+    const int n_vis_toks = nh * nw;
+    const int mm = M * M;
+    const int ufeat = D * mm;
+    std::vector<float> unfold((size_t)n_vis_toks * (size_t)ufeat);
+    for (int blk = 0; blk < n_vis_toks; ++blk) {
+        const int bi = blk / nw;
+        const int bj = blk % nw;
+        float* dst = unfold.data() + (size_t)blk * (size_t)ufeat;
+        for (int f = 0; f < ufeat; ++f) {
+            const int c = f / mm;
+            const int kk = f % mm;
+            const int y = bi * M + kk / M;
+            const int xx = bj * M + kk % M;
+            dst[f] = xn[((size_t)y * (size_t)gw + (size_t)xx) * (size_t)D + (size_t)c];
+        }
+    }
+
+    std::vector<float> merged((size_t)n_vis_toks * (size_t)D);
+    std::vector<float> hid((size_t)n_vis_toks * (size_t)text_dim_);
+    std::vector<float> fin((size_t)n_vis_toks * (size_t)text_dim_);
+    vis_gemm_cpu_f32(h_patch_merger_.data(), unfold.data(), merged.data(), n_vis_toks, ufeat, D, n_threads);
+    vis_gemm_cpu_f32(h_adapter_in_.data(),   merged.data(), hid.data(),    n_vis_toks, D, text_dim_, n_threads);
+    for (size_t i = 0; i < hid.size(); ++i) {
+        float val = hid[i];
+        float inner = 0.7978845608028654f * (val + 0.044715f * val * val * val);
+        hid[i] = cpu_bf16_to_f32(cpu_f32_to_bf16(0.5f * val * (1.0f + std::tanh(inner))));
+    }
+    vis_gemm_cpu_f32(h_adapter_out_.data(), hid.data(), fin.data(), n_vis_toks, text_dim_, text_dim_, n_threads);
+
+    out.grid_w = img.grid_w;
+    out.grid_h = img.grid_h;
+    out.content_hash = img.content_hash;
+    out.token_ids = img.token_ids;
+    out.embeddings_bf16.resize((size_t)n_vis_toks * (size_t)text_dim_);
+    for (size_t i = 0; i < fin.size(); ++i) {
+        out.embeddings_bf16[i] = cpu_f32_to_bf16(fin[i]);
+    }
     return true;
 }
 

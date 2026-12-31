@@ -43,6 +43,9 @@
 #include "ds4_pcie.cuh"
 #include "ds4_tps.cuh"
 #include "ds4_exl3_stream.cuh"
+#include "maya/route_pred.hpp"
+#include "maya/topic_prior.hpp"
+#include "maya/head2_bf16.cuh"
 #include "ds4_mailbox.cuh"
 #include "../core/lmx_cpu_opt.hpp"
 #include "ds4_pcie.hpp"
@@ -908,6 +911,7 @@ struct Dev {
     // the head group's members (the last layer's group): each its columns (split128 of V) of the head and the norms;
     // logits_part: a member's share of the logits (the lead's: where the others' land before they join its rows)
     x3::Mat head;
+    maya::head2::Head2DeviceMat head2;   // DS4_HEAD2=1: 12.25 bpw lossless two-plane BF16 head (saves ~310 MB VRAM)
     float *norm_w = nullptr, *d_norm = nullptr, *logits_part = nullptr;
     unsigned head_seq = 0;
     // the drafter's markov bias over the head group (markov_share): this member's rows [mk_v0, mk_v0 + mk_vn) of the
@@ -2553,6 +2557,9 @@ struct Model::Impl {
     // protocol at 3.5 bits, 8 / 16 / 24 / 32 of them: 59.0 / 61.5 / 62.2 / 62.9 tok/s, a routing trace's VRAM-neutral
     // optimum ~32), at most DS4_RECENT_FILLS (2) new ones a layer a tick
     int recent_n = 0;
+    // DS4_DRAFT_RECENT=<N> (0: off, 100% lossless): dynamic recent VRAM slots on each DSpark block (L40..42) when
+    // DS4_DRAFT_VRAM < 128, adapting live via DS4_RECENT_SCORE / LRU from pinned RAM without touching target trunk.
+    const int draft_recent_n = std::max(0, (int) env_f("DS4_DRAFT_RECENT", 0.0f));
     // DS4_RECENT_FIT (MAYA_DS4_RECENT_FIT, ds4_place.hpp; unset or 0: off, the split below as before): 1 - a layer whose
     // slots cannot hold the whole recent set beside a static and the spare keeps as many recent slots as leave one,
     // not none; 2 - also the queue: each layer its recent set, a static and the spare first, the slots past them priced
@@ -3128,6 +3135,7 @@ struct Model::Impl {
         if (rc_th.joinable()) rc_th.join();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
+            maya::head2::release_device(d.head2);
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
@@ -6741,6 +6749,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             calibrate_paths();
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+        opt_hints_init();
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         reset();
         blas_warm_start();
@@ -9811,7 +9820,33 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
           }
         if (d.grp == devs[(size_t) head_dev].grp && !rh_only() && !(front_only && part_skip_dense())) {   // the head: each member of its group a share of the columns
             const int hn = head_nm();
-            if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
+            bool head_loaded = false;
+            const char* h2_env = ds4_env("DS4_HEAD2");
+            if (h2_env != nullptr && std::atoi(h2_env) != 0 && hn == 1 && (g.dim % 32) == 0) {
+                const Tensor* tw = pk.get("head.weight");
+                if (tw != nullptr && tw->dtype == "BF16" && tw->bytes == (uint64_t) g.vocab * (uint64_t) g.dim * 2ull) {
+                    std::vector<uint16_t> h_bf16((size_t) g.vocab * (size_t) g.dim);
+                    if (pk.read_at(tw->file, tw->off, tw->bytes, h_bf16.data())) {
+                        std::string h2err;
+                        if (maya::head2::upload_bf16_device(h_bf16.data(), g.vocab, g.dim, d.id, d.head2, &h2err)) {
+                            d.head = x3::Mat{};
+                            d.head.n = g.vocab;
+                            d.head.k = g.dim;
+                            acct += d.head2.vram_bytes;
+                            head_loaded = true;
+                            const double raw_mb = (double) tw->bytes / (1024.0 * 1024.0);
+                            const double h2_mb = (double) d.head2.vram_bytes / (1024.0 * 1024.0);
+                            std::fprintf(stderr, "ds4: DS4_HEAD2=1: CUDA%d certified 12.25 bpw two-plane BF16 head "
+                                                 "(%.1f MiB vs %.1f MiB raw BF16, saved %.1f MiB, %zu exceptions, 0 ULP)\n",
+                                         d.id, h2_mb, raw_mb, raw_mb - h2_mb, d.head2.n_exc);
+                        } else {
+                            std::fprintf(stderr, "ds4: DS4_HEAD2 skipped (%s); using raw head\n", h2err.c_str());
+                        }
+                    }
+                }
+            }
+            if ((!head_loaded && !mat(d, "head", d.head, err, acct, d.mi, hn, true)) ||
+                !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -10971,6 +11006,8 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (is_x3l && lend_auto && nt > 0 && recent_allowed()) {
                     const int want_r = std::max(recent_n, nt);
                     r = l.n_slots - 2 >= nt ? std::min(want_r, l.n_slots - 2) : 0;
+                } else if (l.mtp && draft_recent_n > 0 && recent_allowed() && l.n_slots >= 3) {
+                    r = std::min(draft_recent_n, l.n_slots - 2);
                 } else {
                     r = recent_n > 0 && !l.mtp && recent_allowed() &&
                         l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
@@ -15983,9 +16020,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // A fill done but not yet mapped, or still to be issued, left there by a lend landed in the buffers or under them,
     // and the tick after the hand-back mapped its expert over what the run wrote: the decode read garbage (NaN routing,
     // then an illegal memory access) - a 32K prompt on one GPU after a few shorter ones
-    bool rc_in_tail() const { return recent_n > 0 && !rc_cs.empty(); }
+    bool rc_in_tail() const { return (recent_n > 0 || draft_recent_n > 0) && !rc_cs.empty(); }
     void rc_drain(bool for_lend = false) {
-        if (recent_n <= 0 || rc_cs.empty()) return;
+        if ((recent_n <= 0 && draft_recent_n <= 0) || rc_cs.empty()) return;
         const double t0 = now_ms();
         if (for_lend) rc_cv.notify_one();   // (the caller set copy_flush: the held fills go now)
         while (rc_pending.load() > 0) {
@@ -16011,7 +16048,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // Map already-finished background recent-slot fills into vram_tab without decaying rc_score,
     // pushing empty rc_hist entries, or starting new fills (DS4_POOL_IDLE_SETTLE on part servers).
     int rc_settle_done() {
-        if (recent_n <= 0 || lent || check_swaps || rc_cs.empty() || !rc_done) return 0;
+        if ((recent_n <= 0 && draft_recent_n <= 0) || lent || check_swaps || rc_cs.empty() || !rc_done) return 0;
         bool any_done = false;
         for (const Layer& l : L) {
             if (l.rc_n == 0) continue;
@@ -16467,7 +16504,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         cands.reserve(L.size());
         for (size_t li = 0; li < L.size(); ++li) {
             Layer& l = L[li];
-            if (l.mtp || l.rc_n <= 0 || l.rc_pin == nullptr || !l.maddr.empty()) continue;
+            if ((l.mtp && draft_recent_n <= 0) || l.rc_n <= 0 || l.rc_pin == nullptr || !l.maddr.empty()) continue;
             std::vector<std::pair<int, int>> sl;   // (priority, ri): built-in recent (-1) first, then kg (dist_from_end)
             const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
             for (int ri = 0; ri < n0; ++ri) {
@@ -16632,7 +16669,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         if (!more_avail && kg_idle_burst > 0) {
             int live = 0, held = 0, rc_tot = 0, rc_held = 0;
             for (const Layer& l : L) {
-                if (!l.mtp && l.rc_n > 0) {
+                if ((!l.mtp || draft_recent_n > 0) && l.rc_n > 0) {
                     const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
                     rc_tot += n0;
                     for (int ri = 0; ri < n0; ++ri) rc_held += l.rc_exp[(size_t) ri] >= 0;
@@ -16651,7 +16688,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         return more_avail;
     }
     void rc_tick(bool start_fills = true) {
-        if (recent_n <= 0 || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
+        if ((recent_n <= 0 && draft_recent_n <= 0) || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
         const double t_tick = now_ms();
         struct Tm {
             Model::Impl* m;
@@ -17423,6 +17460,55 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
 
     // lookahead's thread: the ranges the CPU lane asked for, read in (os::prefetch) off the lane, which computes
+    // DS4_ROUTE_PRED=1 (opt-in, 100% lossless): host-only cross-layer expert predictor (online + optional WMP1 file)
+    // for cross-GPU prefetch hints; DS4_TOPICS_FILE=<path>: background EMA+IDF topic prior worker (placement only).
+    maya::opt::RoutePred route_pred;
+    bool route_pred_on = false;
+    std::unique_ptr<maya::opt::topics::Worker> topic_worker;
+    std::vector<uint32_t> topic_counts;
+    std::vector<float> topic_hist;
+    int topic_toks = 0;
+    int topic_upd_idx = 0;
+
+    void opt_hints_init() {
+        const char* rp_env = ds4_env("DS4_ROUTE_PRED");
+        const char* rp_file = ds4_env("DS4_ROUTE_PRED_FILE");
+        if ((rp_env != nullptr && std::atoi(rp_env) != 0) || (rp_file != nullptr && *rp_file)) {
+            route_pred.init(g.nl, g.n_exp, g.k_exp);
+            route_pred_on = true;
+            if (rp_file != nullptr && *rp_file) {
+                std::string rerr;
+                if (route_pred.load_wmp1(rp_file, g.dim, &rerr)) {
+                    std::fprintf(stderr, "ds4: RoutePred loaded WMP1 (%s, %dx%d, 100%% lossless prefetch)\n", rp_file,
+                                 g.nl, g.n_exp);
+                } else {
+                    std::fprintf(stderr, "ds4: RoutePred WMP1 skipped (%s); using online cross-layer predictor\n",
+                                 rerr.c_str());
+                }
+            } else if (o.verbose) {
+                std::fprintf(stderr, "ds4: DS4_ROUTE_PRED=1: online cross-layer expert predictor active (%dx%d, lossless)\n",
+                             g.nl, g.n_exp);
+            }
+        }
+        const char* tp_file = ds4_env("DS4_TOPICS_FILE");
+        if (tp_file != nullptr && *tp_file) {
+            std::string terr;
+            auto lib = maya::opt::topics::load(tp_file, g.nl, g.n_exp, 0ull, &terr);
+            if (lib) {
+                topic_worker.reset(new maya::opt::topics::Worker(lib));
+                topic_counts.assign((size_t) g.nl * (size_t) g.n_exp, 0u);
+                topic_hist.assign((size_t) g.nl * (size_t) g.n_exp, 0.0f);
+                const size_t pn = std::min(prof_load.size(), topic_hist.size());
+                uint32_t pmax = 1u;
+                for (size_t i = 0; i < pn; ++i) pmax = std::max(pmax, prof_load[i]);
+                for (size_t i = 0; i < pn; ++i) topic_hist[i] = (float) prof_load[i] / (float) pmax;
+                std::fprintf(stderr, "ds4: TopicPrior loaded (%s, %d clusters, placement-only)\n", tp_file, lib->rows);
+            } else {
+                std::fprintf(stderr, "ds4: TopicPrior skipped (%s): %s\n", tp_file, terr.c_str());
+            }
+        }
+    }
+
     void prefetch_loop() {
         std::vector<std::pair<const void*, size_t>> b;
         for (;;) {
@@ -20667,6 +20753,62 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                     std::fwrite(in.data(), 1, in.size(), rtrace);
                 }
                 if (aon) skip_auto_tick(li, T, heavy, cold, heavy_cpu);
+                // DS4_ROUTE_PRED: host-only cross-layer prefetch across GPU boundaries (100% lossless placement hint)
+                if (route_pred_on && li >= 0 && li < g.nl && T > 0) {
+                    route_pred.note(li, r.ids[T - 1], l.k_exp, 0);
+                    if (li + 1 < g.nl && L[(size_t) (li + 1)].dev != l.dev) {
+                        const Layer& nx = L[(size_t) (li + 1)];
+                        if (!away(nx.il) && ahead_fmt(nx)) {
+                            route_pred.predict_next(li, nullptr, 0);
+                            int pred_ids[kPicks];
+                            const int np = route_pred.top_m(std::min(nx.k_exp, kPicks), pred_ids, 0);
+                            std::vector<std::pair<const void*, size_t>> rp_q;
+                            for (int pi = 0; pi < np; ++pi) {
+                                const int pe = pred_ids[pi];
+                                if (pe < 0 || pe >= nx.n_exp || !file_read(nx, pe)) continue;
+                                if (nx.lay.fmt == gg::kFmtMXFP4) {
+                                    for (int q = 0; q < 3; ++q) rp_q.push_back({mx_mat(nx, pe, q), mx_part_bytes(nx, q)});
+                                } else if (pe < (int) nx.region_file.size() && !(pe < (int) nx.esplit.size() && nx.esplit[(size_t) pe])) {
+                                    rp_q.push_back({file_part(nx, pe), nx.region_bytes[(size_t) pe]});
+                                }
+                            }
+                            if (!rp_q.empty()) {
+                                std::lock_guard<std::mutex> lk(pf_mu);
+                                pf_q.insert(pf_q.end(), rp_q.begin(), rp_q.end());
+                                pf_cv.notify_one();
+                            }
+                        }
+                    }
+                }
+                // DS4_TOPICS_FILE: async EMA+IDF topic prior during early tokens of short prompts (placement only)
+                if (topic_worker && li >= 0 && li < g.nl && pos < (int64_t) maya::opt::topics::kLongPrompt) {
+                    const size_t tbase = (size_t) li * (size_t) g.n_exp;
+                    for (int t = 0; t < T; ++t)
+                        for (int i = 0; i < l.k_exp; ++i) {
+                            const int e = r.ids[t][i];
+                            if (e >= 0 && e < g.n_exp && tbase + (size_t) e < topic_counts.size())
+                                ++topic_counts[tbase + (size_t) e];
+                        }
+                    if (li == g.nl - 1) {
+                        topic_toks += T;
+                        if (topic_upd_idx < maya::opt::topics::kNumUpdates &&
+                            topic_toks >= maya::opt::topics::kUpdateAt[topic_upd_idx]) {
+                            ++topic_upd_idx;
+                            topic_worker->post(topic_counts, topic_hist);
+                        }
+                        std::vector<float> tp;
+                        if (topic_worker->take(tp) && tp.size() == (size_t) g.nl * (size_t) g.n_exp) {
+                            for (int jl = 0; jl < g.nl; ++jl) {
+                                Layer& tl = L[(size_t) jl];
+                                if (tl.rc_score.size() >= (size_t) tl.n_exp) {
+                                    const size_t jb = (size_t) jl * (size_t) g.n_exp;
+                                    for (int e = 0; e < tl.n_exp; ++e)
+                                        tl.rc_score[(size_t) e] = std::max(tl.rc_score[(size_t) e], tp[jb + (size_t) e]);
+                                }
+                            }
+                        }
+                    }
+                }
                 if (disk_skip_auto && dsk_rule && !picks.empty()) {   // (the experts this answer leaves in RAM)
                     std::lock_guard<std::mutex> lk(sk_auto.mu);
                     for (const auto& pk_ : picks) {
@@ -24000,7 +24142,9 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         //  steps and the confidence head is its own sum - a row computed later is the same bits; only with a cut that
         //  can stop it early - a caller without one, --parallel's and --spec-eval's, keeps the one pass and one wait)
         const bool lazy = draft_lazy && hg.size() == 1 && dump_d == nullptr && (conf_min > 0.0f || cum_min > 0.0f);
-        const int Vd = (draft_shortlist_v > 0 && hg.size() == 1 && !mk && dump_d == nullptr && !drafts_q)
+        // DS4_DRAFT_SHORTLIST: lossless for both greedy AND sampled drafting (SpecList q(x)=0 for x >= Vd,
+        // and target verify() evaluates full V so acceptance + residual max(0, p - q) stay mathematically exact).
+        const int Vd = (draft_shortlist_v > 0 && hg.size() == 1 && !mk && dump_d == nullptr)
                            ? draft_shortlist_v
                            : V;
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
@@ -29657,6 +29801,11 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         float* out = mi == 0 ? d.logits : d.logits_part;
         const size_t ld = mi == 0 ? (size_t) V : (size_t) vn;
         cudaSetDevice(d.id);
+        if (d.head2.valid() && nm == 1) {
+            const int lim = (limit_v > 0 && limit_v < V) ? limit_v : V;
+            maya::head2::launch_full_f32(d.head2, xn + (size_t) r0 * D, out + (size_t) r0 * ld, rows, lim, d.st);
+            return true;
+        }
         x3::Mat hm = d.head;
         if (limit_v > 0 && nm == 1 && limit_v < d.head.n) {
             if (d.head.fmt == 0) hm = x3::view(d.head, 0, (limit_v / 128) * 128);

@@ -1,6 +1,8 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
 #include "../core/hkv_kv_opt.hpp"
+#include "maya/cuda_l2_hint.cuh"
+#include "maya/head2_bf16.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cmath>
@@ -1500,13 +1502,14 @@ k_bf16_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
     const uint4* w_r3 = w_r2 + K8;
     const uint4* a_row = reinterpret_cast<const uint4*>(A);
 
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (int j = lane; j < K8; j += 32) {
         uint4 av = __ldg(a_row + j);
-        uint4 wv0 = __ldg(w_r0 + j);
-        uint4 wv1 = __ldg(w_r1 + j);
-        uint4 wv2 = __ldg(w_r2 + j);
-        uint4 wv3 = __ldg(w_r3 + j);
+        uint4 wv0 = maya::cuda_hint::ld_evict_first_u4(w_r0 + j, l2pol);
+        uint4 wv1 = maya::cuda_hint::ld_evict_first_u4(w_r1 + j, l2pol);
+        uint4 wv2 = maya::cuda_hint::ld_evict_first_u4(w_r2 + j, l2pol);
+        uint4 wv3 = maya::cuda_hint::ld_evict_first_u4(w_r3 + j, l2pol);
         float2 a0 = nc_bf162_to_f32x2_dev(av.x);
         float2 a1 = nc_bf162_to_f32x2_dev(av.y);
         float2 a2 = nc_bf162_to_f32x2_dev(av.z);
@@ -1648,11 +1651,12 @@ k_bf16_gemv_exact_m(const __nv_bfloat16* __restrict__ A,
         for (int m = 0; m < M_EXACT; ++m) acc[r][m] = 0.0f;
     }
 
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     for (int j = lane; j < K8; j += 32) {
         uint4 wv[R_ROWS];
         #pragma unroll
         for (int r = 0; r < R_ROWS; ++r) {
-            wv[r] = __ldg(w_base + (int64_t)r * K8 + j);
+            wv[r] = maya::cuda_hint::ld_evict_first_u4(w_base + (int64_t)r * K8 + j, l2pol);
         }
         float2 a0[M_EXACT], a1[M_EXACT], a2[M_EXACT], a3[M_EXACT];
         #pragma unroll
@@ -2089,19 +2093,20 @@ k_fp8_block32_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
     const uint8_t* s_r3 = s_r2 + S_stride;
     const uint4* a_row = reinterpret_cast<const uint4*>(A);
 
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     for (int j = lane; j < K16; j += 32) {
         uint4 av0 = __ldg(a_row + (j << 1) + 0);
         uint4 av1 = __ldg(a_row + (j << 1) + 1);
-        uint4 wv0 = __ldg(w_r0 + j);
-        uint4 wv1 = __ldg(w_r1 + j);
-        uint4 wv2 = __ldg(w_r2 + j);
-        uint4 wv3 = __ldg(w_r3 + j);
+        uint4 wv0 = maya::cuda_hint::ld_evict_first_u4(w_r0 + j, l2pol);
+        uint4 wv1 = maya::cuda_hint::ld_evict_first_u4(w_r1 + j, l2pol);
+        uint4 wv2 = maya::cuda_hint::ld_evict_first_u4(w_r2 + j, l2pol);
+        uint4 wv3 = maya::cuda_hint::ld_evict_first_u4(w_r3 + j, l2pol);
         const int sj = j >> 1;
-        float sc0 = d_e8m0_to_f32(__ldg(s_r0 + sj));
-        float sc1 = d_e8m0_to_f32(__ldg(s_r1 + sj));
-        float sc2 = d_e8m0_to_f32(__ldg(s_r2 + sj));
-        float sc3 = d_e8m0_to_f32(__ldg(s_r3 + sj));
+        float sc0 = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s_r0 + sj, l2pol));
+        float sc1 = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s_r1 + sj, l2pol));
+        float sc2 = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s_r2 + sj, l2pol));
+        float sc3 = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s_r3 + sj, l2pol));
 
         const uint32_t* a32_0 = reinterpret_cast<const uint32_t*>(&av0);
         const uint32_t* a32_1 = reinterpret_cast<const uint32_t*>(&av1);
@@ -2272,11 +2277,252 @@ __global__ void k_fp8_block32_dequant_f16(const uint8_t* __restrict__ W_fp8,
     W_f16[idx] = __float2half(v);
 }
 
+// ---- RHT-128 Blackwell NVFP4 (E2M1 block-16 FP8-E4M3 scales + global tensor scale) ----
+__device__ __forceinline__ float d_nvfp4_e2m1_to_f32(uint32_t nib) {
+    static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float v = kLut[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float d_nvfp4_dot16(uint2 wp, const float a[16]) {
+    float acc = 0.0f;
+    uint32_t w0 = wp.x;
+    acc = fmaf(d_nvfp4_e2m1_to_f32(w0 & 0xFu),        a[0], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 4) & 0xFu), a[1], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 8) & 0xFu), a[2], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 12) & 0xFu),a[3], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 16) & 0xFu),a[4], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 20) & 0xFu),a[5], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 24) & 0xFu),a[6], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w0 >> 28) & 0xFu),a[7], acc);
+    uint32_t w1 = wp.y;
+    acc = fmaf(d_nvfp4_e2m1_to_f32(w1 & 0xFu),        a[8], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 4) & 0xFu), a[9], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 8) & 0xFu), a[10], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 12) & 0xFu),a[11], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 16) & 0xFu),a[12], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 20) & 0xFu),a[13], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 24) & 0xFu),a[14], acc);
+    acc = fmaf(d_nvfp4_e2m1_to_f32((w1 >> 28) & 0xFu),a[15], acc);
+    return acc;
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(128, 4)
+k_nvfp4_b16_gemv_m1_4r(const __nv_bfloat16* __restrict__ A,
+                       const uint8_t* __restrict__ W_packed,
+                       const uint8_t* __restrict__ W_e4m3,
+                       float tensor_scale,
+                       OutT* __restrict__ C,
+                       int N, int K) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0   = blockIdx.x * 16 + wid * 4;
+    if (r0 >= N) return;
+    const int K16 = K >> 4;
+    const uint64_t l2p = maya::cuda_hint::l2_evict_first_policy();
+
+    const uint4* a_row = reinterpret_cast<const uint4*>(A);
+    const uint2* w_base = reinterpret_cast<const uint2*>(W_packed);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    const bool has1 = (r0 + 1 < N);
+    const bool has2 = (r0 + 2 < N);
+    const bool has3 = (r0 + 3 < N);
+    const uint2* wr0 = w_base + (int64_t)(r0 + 0) * K16;
+    const uint2* wr1 = has1 ? (w_base + (int64_t)(r0 + 1) * K16) : wr0;
+    const uint2* wr2 = has2 ? (w_base + (int64_t)(r0 + 2) * K16) : wr0;
+    const uint2* wr3 = has3 ? (w_base + (int64_t)(r0 + 3) * K16) : wr0;
+
+    const uint8_t* sr0 = W_e4m3 + (int64_t)(r0 + 0) * K16;
+    const uint8_t* sr1 = has1 ? (W_e4m3 + (int64_t)(r0 + 1) * K16) : sr0;
+    const uint8_t* sr2 = has2 ? (W_e4m3 + (int64_t)(r0 + 2) * K16) : sr0;
+    const uint8_t* sr3 = has3 ? (W_e4m3 + (int64_t)(r0 + 3) * K16) : sr0;
+
+    for (int b = lane; b < K16; b += 32) {
+        uint4 a0 = __ldg(a_row + (b << 1));
+        uint4 a1 = __ldg(a_row + (b << 1) + 1);
+        float af[16];
+        float2 p0 = nc_bf162_to_f32x2_dev(a0.x); af[0]  = p0.x; af[1]  = p0.y;
+        float2 p1 = nc_bf162_to_f32x2_dev(a0.y); af[2]  = p1.x; af[3]  = p1.y;
+        float2 p2 = nc_bf162_to_f32x2_dev(a0.z); af[4]  = p2.x; af[5]  = p2.y;
+        float2 p3 = nc_bf162_to_f32x2_dev(a0.w); af[6]  = p3.x; af[7]  = p3.y;
+        float2 p4 = nc_bf162_to_f32x2_dev(a1.x); af[8]  = p4.x; af[9]  = p4.y;
+        float2 p5 = nc_bf162_to_f32x2_dev(a1.y); af[10] = p5.x; af[11] = p5.y;
+        float2 p6 = nc_bf162_to_f32x2_dev(a1.z); af[12] = p6.x; af[13] = p6.y;
+        float2 p7 = nc_bf162_to_f32x2_dev(a1.w); af[14] = p7.x; af[15] = p7.y;
+
+        uint2 w0 = maya::cuda_hint::ld_evict_first_u2(wr0 + b, l2p);
+        float s0 = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(sr0 + b, l2p));
+        acc0 = fmaf(d_nvfp4_dot16(w0, af), s0, acc0);
+
+        if (has1) {
+            uint2 w1 = maya::cuda_hint::ld_evict_first_u2(wr1 + b, l2p);
+            float s1 = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(sr1 + b, l2p));
+            acc1 = fmaf(d_nvfp4_dot16(w1, af), s1, acc1);
+        }
+        if (has2) {
+            uint2 w2 = maya::cuda_hint::ld_evict_first_u2(wr2 + b, l2p);
+            float s2 = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(sr2 + b, l2p));
+            acc2 = fmaf(d_nvfp4_dot16(w2, af), s2, acc2);
+        }
+        if (has3) {
+            uint2 w3 = maya::cuda_hint::ld_evict_first_u2(wr3 + b, l2p);
+            float s3 = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(sr3 + b, l2p));
+            acc3 = fmaf(d_nvfp4_dot16(w3, af), s3, acc3);
+        }
+    }
+    acc0 = warp_reduce_sum(acc0) * tensor_scale;
+    acc1 = warp_reduce_sum(acc1) * tensor_scale;
+    acc2 = warp_reduce_sum(acc2) * tensor_scale;
+    acc3 = warp_reduce_sum(acc3) * tensor_scale;
+    if (lane == 0) {
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            C[r0 + 0] = nc_f32_to_bf16_dev(acc0);
+            if (has1) C[r0 + 1] = nc_f32_to_bf16_dev(acc1);
+            if (has2) C[r0 + 2] = nc_f32_to_bf16_dev(acc2);
+            if (has3) C[r0 + 3] = nc_f32_to_bf16_dev(acc3);
+        } else {
+            C[r0 + 0] = acc0;
+            if (has1) C[r0 + 1] = acc1;
+            if (has2) C[r0 + 2] = acc2;
+            if (has3) C[r0 + 3] = acc3;
+        }
+    }
+}
+
+template <typename OutT, int MAX_M>
+__global__ void __launch_bounds__(128, 4)
+k_nvfp4_b16_gemv_vec(const __nv_bfloat16* __restrict__ A,
+                     const uint8_t* __restrict__ W_packed,
+                     const uint8_t* __restrict__ W_e4m3,
+                     float tensor_scale,
+                     OutT* __restrict__ C,
+                     int M, int N, int K) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wid;
+    if (row >= N) return;
+    const int K16 = K >> 4;
+    const uint64_t l2p = maya::cuda_hint::l2_evict_first_policy();
+    const uint2* wr = reinterpret_cast<const uint2*>(W_packed) + (int64_t)row * K16;
+    const uint8_t* sr = W_e4m3 + (int64_t)row * K16;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int b = lane; b < K16; b += 32) {
+        uint2 wp = maya::cuda_hint::ld_evict_first_u2(wr + b, l2p);
+        float sc = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(sr + b, l2p));
+        float wf[16];
+        uint32_t w0 = wp.x, w1 = wp.y;
+        wf[0]  = d_nvfp4_e2m1_to_f32(w0 & 0xFu);
+        wf[1]  = d_nvfp4_e2m1_to_f32((w0 >> 4) & 0xFu);
+        wf[2]  = d_nvfp4_e2m1_to_f32((w0 >> 8) & 0xFu);
+        wf[3]  = d_nvfp4_e2m1_to_f32((w0 >> 12) & 0xFu);
+        wf[4]  = d_nvfp4_e2m1_to_f32((w0 >> 16) & 0xFu);
+        wf[5]  = d_nvfp4_e2m1_to_f32((w0 >> 20) & 0xFu);
+        wf[6]  = d_nvfp4_e2m1_to_f32((w0 >> 24) & 0xFu);
+        wf[7]  = d_nvfp4_e2m1_to_f32((w0 >> 28) & 0xFu);
+        wf[8]  = d_nvfp4_e2m1_to_f32(w1 & 0xFu);
+        wf[9]  = d_nvfp4_e2m1_to_f32((w1 >> 4) & 0xFu);
+        wf[10] = d_nvfp4_e2m1_to_f32((w1 >> 8) & 0xFu);
+        wf[11] = d_nvfp4_e2m1_to_f32((w1 >> 12) & 0xFu);
+        wf[12] = d_nvfp4_e2m1_to_f32((w1 >> 16) & 0xFu);
+        wf[13] = d_nvfp4_e2m1_to_f32((w1 >> 20) & 0xFu);
+        wf[14] = d_nvfp4_e2m1_to_f32((w1 >> 24) & 0xFu);
+        wf[15] = d_nvfp4_e2m1_to_f32((w1 >> 28) & 0xFu);
+
+        for (int m = 0; m < M; ++m) {
+            const uint4* am = reinterpret_cast<const uint4*>(A + (int64_t)m * K);
+            uint4 a0 = __ldg(am + (b << 1));
+            uint4 a1 = __ldg(am + (b << 1) + 1);
+            float bacc = 0.0f;
+            float2 p0 = nc_bf162_to_f32x2_dev(a0.x); bacc = fmaf(wf[0],  p0.x, fmaf(wf[1],  p0.y, bacc));
+            float2 p1 = nc_bf162_to_f32x2_dev(a0.y); bacc = fmaf(wf[2],  p1.x, fmaf(wf[3],  p1.y, bacc));
+            float2 p2 = nc_bf162_to_f32x2_dev(a0.z); bacc = fmaf(wf[4],  p2.x, fmaf(wf[5],  p2.y, bacc));
+            float2 p3 = nc_bf162_to_f32x2_dev(a0.w); bacc = fmaf(wf[6],  p3.x, fmaf(wf[7],  p3.y, bacc));
+            float2 p4 = nc_bf162_to_f32x2_dev(a1.x); bacc = fmaf(wf[8],  p4.x, fmaf(wf[9],  p4.y, bacc));
+            float2 p5 = nc_bf162_to_f32x2_dev(a1.y); bacc = fmaf(wf[10], p5.x, fmaf(wf[11], p5.y, bacc));
+            float2 p6 = nc_bf162_to_f32x2_dev(a1.z); bacc = fmaf(wf[12], p6.x, fmaf(wf[13], p6.y, bacc));
+            float2 p7 = nc_bf162_to_f32x2_dev(a1.w); bacc = fmaf(wf[14], p7.x, fmaf(wf[15], p7.y, bacc));
+            acc[m] = fmaf(bacc, sc, acc[m]);
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        float s = warp_reduce_sum(acc[m]) * tensor_scale;
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>) C[(int64_t)m * N + row] = nc_f32_to_bf16_dev(s);
+            else C[(int64_t)m * N + row] = s;
+        }
+    }
+}
+
+__global__ void k_nvfp4_b16_dequant_bf16(const uint8_t* __restrict__ W_packed,
+                                         const uint8_t* __restrict__ W_e4m3,
+                                         float tensor_scale,
+                                         __nv_bfloat16* __restrict__ W_bf16,
+                                         int64_t n_blocks16) {
+    const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks16) return;
+    const uint64_t l2p = maya::cuda_hint::l2_evict_first_policy();
+    const uint2 wp = maya::cuda_hint::ld_evict_first_u2(reinterpret_cast<const uint2*>(W_packed) + b, l2p);
+    const float sc = d_fp8_e4m3_to_f32(maya::cuda_hint::ld_evict_first_u8(W_e4m3 + b, l2p)) * tensor_scale;
+    __nv_bfloat16 out0[8], out1[8];
+    uint32_t w0 = wp.x, w1 = wp.y;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out0[i] = nc_f32_to_bf16_dev(d_nvfp4_e2m1_to_f32((w0 >> (i * 4)) & 0xFu) * sc);
+        out1[i] = nc_f32_to_bf16_dev(d_nvfp4_e2m1_to_f32((w1 >> (i * 4)) & 0xFu) * sc);
+    }
+    uint4 u0, u1;
+    memcpy(&u0, out0, sizeof(u0));
+    memcpy(&u1, out1, sizeof(u1));
+    uint4* dst = reinterpret_cast<uint4*>(W_bf16);
+    dst[b * 2 + 0] = u0;
+    dst[b * 2 + 1] = u1;
+}
+
 void nc_linear(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
                __nv_bfloat16* scratch, cudaStream_t stream,
                const uint8_t* A_act_img, uint8_t* act_scratch) {
+    if (W.qtype == NcQuantType::NVFP4_B16) {
+        if (W.hadamard_block > 1) {
+            __nv_bfloat16* hs = W.had_scratch_pp ? *W.had_scratch_pp : W.had_scratch;
+            if (hs != nullptr) {
+                nc_hadamard_transform_bf16(A, hs, M, W.K, W.hadamard_block, W.d_hadamard_signs, stream);
+                A = hs;
+            }
+        }
+        if (M == 1 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_m1_4r<__nv_bfloat16><<<(W.N + 15) / 16, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, W.N, W.K);
+            return;
+        }
+        if (M <= 4 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<__nv_bfloat16, 4><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        if (M <= 8 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<__nv_bfloat16, 8><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        if (M <= 16 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<__nv_bfloat16, 16><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        int64_t nblk = ((int64_t)W.N * (int64_t)W.K) >> 4;
+        k_nvfp4_b16_dequant_bf16<<<(int)((nblk + 255) / 256), 256, 0, stream>>>(
+            W.raw, W.e8m0, W.nvfp4_tensor_scale, scratch, nblk);
+        nc_bf16_linear(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
+        return;
+    }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream);
         return;
@@ -2337,6 +2583,44 @@ void nc_linear_f32(cublasHandle_t handle,
                    float* C, int M,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img, uint8_t* act_scratch) {
+    if (W.head2 && W.head2->valid()) {
+        maya::head2::launch_full_bf16(*W.head2, reinterpret_cast<const uint16_t*>(A), C, M, W.N, stream);
+        return;
+    }
+    if (W.qtype == NcQuantType::NVFP4_B16) {
+        if (W.hadamard_block > 1) {
+            __nv_bfloat16* hs = W.had_scratch_pp ? *W.had_scratch_pp : W.had_scratch;
+            if (hs != nullptr) {
+                nc_hadamard_transform_bf16(A, hs, M, W.K, W.hadamard_block, W.d_hadamard_signs, stream);
+                A = hs;
+            }
+        }
+        if (M == 1 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_m1_4r<float><<<(W.N + 15) / 16, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, W.N, W.K);
+            return;
+        }
+        if (M <= 4 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<float, 4><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        if (M <= 8 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<float, 8><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        if (M <= 16 && (W.K & 15) == 0) {
+            k_nvfp4_b16_gemv_vec<float, 16><<<(W.N + 3) / 4, 128, 0, stream>>>(
+                A, W.raw, W.e8m0, W.nvfp4_tensor_scale, C, M, W.N, W.K);
+            return;
+        }
+        int64_t nblk = ((int64_t)W.N * (int64_t)W.K) >> 4;
+        k_nvfp4_b16_dequant_bf16<<<(int)((nblk + 255) / 256), 256, 0, stream>>>(
+            W.raw, W.e8m0, W.nvfp4_tensor_scale, scratch, nblk);
+        nc_bf16_linear_f32(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
+        return;
+    }
     if (W.qtype != NcQuantType::BF16 && W.qtype != NcQuantType::FP8_B32) {
         nc_kquant_linear_f32(handle, A, A_act_img, W, C, M, scratch, act_scratch, stream);
         return;
@@ -5854,6 +6138,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched(
         __syncthreads();
     }
 
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int blk = sub_lane; blk < n_blocks; blk += 8) {
         uint4 wv[4];
@@ -5861,8 +6146,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched(
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             int rr = (row0 + r < inter_dim) ? (row0 + r) : row0;
-            wv[r] = __ldg(reinterpret_cast<const uint4*>(w1_base + (int64_t)rr * pk_stride) + blk);
-            sc[r] = d_e8m0_to_f32(__ldg(s1_base + (int64_t)rr * n_blocks + blk));
+            wv[r] = maya::cuda_hint::ld_evict_first_u4(reinterpret_cast<const uint4*>(w1_base + (int64_t)rr * pk_stride) + blk, l2pol);
+            sc[r] = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s1_base + (int64_t)rr * n_blocks + blk, l2pol));
         }
         const uint4* xptr = use_sx ? (s_x + (blk << 2)) : (xp + (blk << 2));
         float bsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -5917,6 +6202,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     const uint8_t* s2_base = s2_ptrs[task_i];
     const uint4* xp = reinterpret_cast<const uint4*>(inter_in + (int64_t)task_i * inter_dim);
 
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int blk = lane; blk < n_blocks; blk += 32) {
         uint4 wv[4];
@@ -5924,8 +6210,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             int rr = (row0 + r < latent_dim) ? (row0 + r) : row0;
-            wv[r] = __ldg(reinterpret_cast<const uint4*>(w2_base + (int64_t)rr * pk_stride) + blk);
-            sc[r] = d_e8m0_to_f32(__ldg(s2_base + (int64_t)rr * n_blocks + blk));
+            wv[r] = maya::cuda_hint::ld_evict_first_u4(reinterpret_cast<const uint4*>(w2_base + (int64_t)rr * pk_stride) + blk, l2pol);
+            sc[r] = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s2_base + (int64_t)rr * n_blocks + blk, l2pol));
         }
         float bsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
@@ -5971,6 +6257,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_weighted_sum_t1(
 
     const int n_blocks = inter_dim >> 5;
     const int pk_stride = inter_dim >> 1;
+    const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
     float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int t = 0; t < n_tasks; ++t) {
         const uint8_t* w2_base = w2_ptrs[t];
@@ -5984,8 +6271,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_weighted_sum_t1(
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 int rr = (row0 + r < latent_dim) ? (row0 + r) : row0;
-                wv[r] = __ldg(reinterpret_cast<const uint4*>(w2_base + (int64_t)rr * pk_stride) + blk);
-                sc[r] = d_e8m0_to_f32(__ldg(s2_base + (int64_t)rr * n_blocks + blk));
+                wv[r] = maya::cuda_hint::ld_evict_first_u4(reinterpret_cast<const uint4*>(w2_base + (int64_t)rr * pk_stride) + blk, l2pol);
+                sc[r] = d_e8m0_to_f32(maya::cuda_hint::ld_evict_first_u8(s2_base + (int64_t)rr * n_blocks + blk, l2pol));
             }
             float bsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll

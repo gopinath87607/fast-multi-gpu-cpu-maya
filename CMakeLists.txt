@@ -394,6 +394,7 @@ add_executable(maya-ds4
   src/ds4/ds4_main.cpp
   src/ds4/ds4_model.cu
   src/ds4/ds4_kernels.cu
+  src/core/head2_bf16.cu
   src/ds4/ds4_vision.cu
   src/ds4/ds4_gguf.cu
   src/ds4/ds4_gguf_cpu.cpp

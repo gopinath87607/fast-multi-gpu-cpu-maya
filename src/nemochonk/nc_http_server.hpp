@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_engine.hpp"
+#include "nc_radix_cache.hpp"
 #include "nc_spec.hpp"
 #include "nc_tekken.hpp"
 
@@ -648,7 +649,7 @@ static inline std::string canonical_tool_calls_key(const std::vector<ToolCallOut
     std::string out;
     for (const auto& tc : tcs) {
         if (tc.name.empty()) continue;
-        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + (tc.args.empty() ? std::string("{}") : tc.args);
+        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + strata::nemochonk::nc_canonicalize_json_str(tc.args);
     }
     return out;
 }
@@ -657,7 +658,7 @@ static inline std::string canonical_tool_calls_key(const std::vector<TekkenToken
     std::string out;
     for (const auto& tc : tcs) {
         if (tc.name.empty()) continue;
-        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + (tc.arguments.empty() ? std::string("{}") : tc.arguments);
+        out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + strata::nemochonk::nc_canonicalize_json_str(tc.arguments);
     }
     return out;
 }
@@ -1751,6 +1752,19 @@ inline int run_openai_http_server(NcEngine& eng,
 
     http_detail::NcImageCache img_cache;
     http_detail::NcAssistantTokenCache asst_cache;
+    NcRadixCache radix_cache;
+    {
+        const char* rdir = std::getenv("STRATA_NC_RADIX_DISK_DIR");
+        const char* rgb  = std::getenv("STRATA_NC_RADIX_DISK_GB");
+        const char* rmin = std::getenv("STRATA_NC_RADIX_DISK_MIN_TOKS");
+        if (rdir && rdir[0] != '\0') {
+            double max_gb = (rgb && rgb[0] != '\0') ? std::atof(rgb) : 32.0;
+            int min_toks  = (rmin && rmin[0] != '\0') ? std::atoi(rmin) : 4096;
+            radix_cache.configure_disk(rdir, max_gb, min_toks);
+            std::fprintf(stderr, "[nc-http] 5-tier Hybrid Radix Cache NVMe spillover enabled: dir=%s budget=%.1f GiB min_toks=%d\n",
+                         rdir, max_gb, min_toks);
+        }
+    }
     std::atomic<uint64_t> req_counter{0};
     NcServerMetrics metrics;
 #ifndef _WIN32
@@ -2003,7 +2017,22 @@ inline int run_openai_http_server(NcEngine& eng,
             auto& as = slots[(size_t)s];
             if (!as) return;
             auto job = as->job;
-            if (!failed && !cancelled) eng.save_slot_kv_checkpoint(s);
+            if (!failed && !cancelled) {
+                eng.save_slot_kv_checkpoint(s);
+                std::vector<uint64_t> fin_hashes;
+                if (eng.slot_kv_hashes(s, fin_hashes)) {
+                    const int kv_v = (eng.ablate_active() && job->ablate_on) ? 1 : 0;
+                    radix_cache.record_turn_anchor(fin_hashes, kv_v, true);
+                    if (radix_cache.disk_enabled() && (int)fin_hashes.size() >= radix_cache.min_disk_tokens()) {
+                        std::string dpath = radix_cache.make_disk_path(fin_hashes, kv_v);
+                        uint64_t fbytes = 0;
+                        std::string derr;
+                        if (eng.save_slot_to_disk(s, dpath, &fbytes, derr)) {
+                            radix_cache.register_disk_checkpoint(fin_hashes, kv_v, dpath, fbytes);
+                        }
+                    }
+                }
+            }
             eng.release_slot_active(s);
             const auto& st = eng.stats();
             const uint64_t dl = st.total_expert_lookups - as->start_lookups;
@@ -2410,6 +2439,22 @@ inline int run_openai_http_server(NcEngine& eng,
                 as->job = next_job;
                 as->rng.seed(next_job->seed);
                 as->reused = eng.slot_cur_pos(s);
+                {
+                    const bool exact_cont = (as->reused > 0 && as->reused == pp_tot);
+                    auto rres = radix_cache.resolve(next_job->prompt_hashes, kv_variant, as->reused, exact_cont);
+                    if (rres.tier == RadixTier::NVME_RADIX && !rres.disk_path.empty()) {
+                        std::string derr;
+                        if (eng.load_slot_from_disk(s, rres.disk_path, &slot_busy, derr)) {
+                            as->reused = eng.slot_cur_pos(s);
+                            std::fprintf(stderr, "[nc-http] #%llu NVME-RADIX restore slot=%d %d/%d tokens (%s)\n",
+                                         (unsigned long long)next_job->req_id, s, as->reused, pp_tot,
+                                         rres.disk_path.c_str());
+                        } else {
+                            std::fprintf(stderr, "[nc-http] #%llu NVME-RADIX skipped (%s)\n",
+                                         (unsigned long long)next_job->req_id, derr.c_str());
+                        }
+                    }
+                }
                 as->rem = pp_tot - as->reused;
                 as->t_pp0 = std::chrono::steady_clock::now();
                 as->last_log_tp = as->t_pp0;
@@ -2580,6 +2625,18 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 if (is_final) {
                     eng.save_slot_kv_checkpoint(pf_s);
+                    {
+                        const int kv_v = (eng.ablate_active() && job.ablate_on) ? 1 : 0;
+                        radix_cache.record_turn_anchor(job.prompt_hashes, kv_v, true);
+                        if (radix_cache.disk_enabled() && (int)job.prompt_hashes.size() >= radix_cache.min_disk_tokens()) {
+                            std::string dpath = radix_cache.make_disk_path(job.prompt_hashes, kv_v);
+                            uint64_t fbytes = 0;
+                            std::string derr;
+                            if (eng.save_slot_to_disk(pf_s, dpath, &fbytes, derr)) {
+                                radix_cache.register_disk_checkpoint(job.prompt_hashes, kv_v, dpath, fbytes);
+                            }
+                        }
+                    }
                     as.spec = std::make_unique<NcSpecSession>(eng, opts);
                     as.spec->seed_prompt(job.prompt_ids, eng.config());
                     as.spec->seed_token(first_tok);
@@ -3137,7 +3194,26 @@ inline int run_openai_http_server(NcEngine& eng,
                 << ",\"max_ctx\":" << opts.max_ctx
                 << ",\"vram_experts\":" << pl.total_vram_experts
                 << ",\"total_experts\":" << pl.total_moe_experts
-                << ",\"requests_served\":" << done_n
+                << ",\"requests_served\":" << done_n;
+            {
+                const auto rs = radix_cache.stats();
+                oss << ",\"radix\":{\"disk_enabled\":" << (radix_cache.disk_enabled() ? "true" : "false")
+                    << ",\"nodes\":" << rs.nodes_count
+                    << ",\"anchors\":" << rs.anchors_count
+                    << ",\"hits\":{\"msg_continue\":" << rs.hits_msg_continue
+                    << ",\"turn_rewind\":" << rs.hits_turn_rewind
+                    << ",\"exact_prefix\":" << rs.hits_exact_prefix
+                    << ",\"radix_rewind\":" << rs.hits_radix_rewind
+                    << ",\"nvme_radix\":" << rs.hits_nvme_radix
+                    << ",\"miss\":" << rs.misses << "}"
+                    << ",\"disk\":{\"saves\":" << rs.disk_saves
+                    << ",\"loads\":" << rs.disk_loads
+                    << ",\"superseded\":" << rs.disk_superseded
+                    << ",\"evictions\":" << rs.disk_evictions
+                    << ",\"bytes_used\":" << rs.disk_bytes_used
+                    << ",\"bytes_budget\":" << rs.disk_bytes_budget << "}}";
+            }
+            oss
                 << ",\"defaults\":{\"reasoning_effort\":\"" << json_escape(scfg.default_reasoning_effort)
                 << "\",\"temperature\":" << scfg.default_temp
                 << ",\"top_p\":" << scfg.default_top_p

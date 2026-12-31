@@ -1,6 +1,7 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_gguf.cuh"
 #include "ds4_pdl.cuh"
+#include "maya/cuda_l2_hint.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
@@ -139,12 +140,12 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
 // floats a lane - are loaded once for the warp's R rows instead of once a row: with several columns the stock kernel
 // moves ~32 NC bytes of activations for 16 of weights a lane a step.  Each (row, column) sum is bf16_mv_kernel's
 // fmaf chain in the same order and its warp_sum, so the same bits (MAYA_DS4_BF16_ROWS, mv_launch)
-// a weight row's 16 bytes streamed past the caches on NVIDIA (the activations stay in L1); a plain load on AMD
+// a weight row's 16 bytes streamed past L1/L2 on NVIDIA (L2::evict_first on sm_80+, __ldcs on older; activations stay hot); plain on AMD
 __device__ __forceinline__ uint4 bf_ldcs(const uint16_t* p) {
 #if defined(MAYA_USE_HIP)
     return *(const uint4*) p;
 #else
-    return __ldcs((const uint4*) p);
+    return maya::cuda_hint::ld_evict_first_u4(p);
 #endif
 }
 template <int NC, int R>
@@ -587,11 +588,12 @@ struct Fetch {
     int n = 0;
     __device__ __forceinline__ void load(const uint8_t* row, int b0, int nbk) {
         const uint32_t* src = (const uint32_t*) (row + (size_t) b0 * BB);
+        const uint64_t l2pol = maya::cuda_hint::l2_evict_first_policy();
         n = nbk * BB / 4;
 #pragma unroll
         for (int j = 0; j < W; ++j) {
             const int i = (int) (threadIdx.x & 31) + 32 * j;
-            r[j] = i < n ? src[i] : 0u;
+            r[j] = i < n ? maya::cuda_hint::ld_evict_first_u32(src + i, l2pol) : 0u;
         }
     }
     __device__ __forceinline__ void store(uint32_t* st) const {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_t3_grid.hpp"
+#include "nc_direct_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -43,6 +44,7 @@ enum class NcQuantType : uint8_t {
     U9_2      = 16,  // TernaryNet GGUF type 73: 9-level expert stack, 256 elems, 106 B (grid scale per 128)
     T3_2_D    = 17,  // Internal host/expert decoded T3_2: 512 elems, 144 B (4 float scales + 2-bit codes)
     U9_2_D    = 18,  // Internal host/expert decoded U9_2: 256 elems, 136 B (2 float scales + 4-bit codes)
+    NVFP4_B16 = 19,  // RHT-128 Blackwell NVFP4: E2M1 nibbles [N,K/2] + FP8 E4M3 scales [N,K/16] + tensor_scale
     UNKNOWN   = 255
 };
 
@@ -85,6 +87,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::U9_2:      return "U9_2";
         case NcQuantType::T3_2_D:    return "T3_2_D";
         case NcQuantType::U9_2_D:    return "U9_2_D";
+        case NcQuantType::NVFP4_B16: return "NVFP4_B16";
         default:                     return "UNKNOWN";
     }
 }
@@ -110,6 +113,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::T3_2:      return 512;
         case NcQuantType::U9_2_D:    return 256;
         case NcQuantType::T3_2_D:    return 512;
+        case NcQuantType::NVFP4_B16: return 16;
         default:                     return 0;
     }
 }
@@ -135,6 +139,7 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::U9_2:      return 106;
         case NcQuantType::T3_2_D:    return 144;  // 4 fp32 scales (folded row scale) + 128 B packed 2-bit codes
         case NcQuantType::U9_2_D:    return 136;  // 2 fp32 scales (folded row scale) + 128 B packed 4-bit codes
+        case NcQuantType::NVFP4_B16: return 9;    // 8B E2M1 packed + 1B FP8 E4M3 scale
         default:                     return 0;
     }
 }
@@ -535,6 +540,8 @@ public:
         }
 #endif
         fds_.clear();
+        shard_sizes_.clear();
+        shard_odirect_.clear();
         shard_paths_.clear();
         meta_.clear();
         tensors_.clear();
@@ -627,18 +634,29 @@ public:
 
         shard_paths_ = std::move(shards);
         fds_.assign(shard_paths_.size(), -1);
+        shard_sizes_.assign(shard_paths_.size(), 0);
+        shard_odirect_.assign(shard_paths_.size(), 0);
+        const bool want_odirect = []() {
+            const char* e = std::getenv("STRATA_NC_ODIRECT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
         for (size_t si = 0; si < shard_paths_.size(); ++si) {
             if (!parse_shard((int)si, shard_paths_[si], err)) {
                 close();
                 return false;
             }
+            std::error_code sz_ec;
+            uint64_t fsz = fs::file_size(shard_paths_[si], sz_ec);
+            if (!sz_ec) shard_sizes_[si] = fsz;
 #ifndef _WIN32
-            int fd = ::open(shard_paths_[si].c_str(), O_RDONLY);
+            bool is_od = false;
+            int fd = nc_open_ro_maybe_direct(shard_paths_[si], want_odirect, is_od);
             if (fd < 0) {
                 err = "failed to open GGUF shard for pread: " + shard_paths_[si];
                 close();
                 return false;
             }
+            shard_odirect_[si] = is_od ? 1 : 0;
             fds_[si] = fd;
 #endif
         }
@@ -710,6 +728,8 @@ public:
 private:
     std::vector<std::string> shard_paths_;
     std::vector<int> fds_;
+    std::vector<uint64_t> shard_sizes_;
+    std::vector<uint8_t> shard_odirect_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
 
@@ -720,15 +740,11 @@ private:
         }
 #ifndef _WIN32
         int fd = fds_[(size_t)shard_idx];
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t done = 0;
-        while (done < nbytes) {
-            ssize_t r = ::pread(fd, p + done, nbytes - done, (off_t)(offset + done));
-            if (r <= 0) {
-                err = "pread failed on GGUF shard " + shard_paths_[(size_t)shard_idx];
-                return false;
-            }
-            done += (size_t)r;
+        const bool is_od = ((size_t)shard_idx < shard_odirect_.size()) && (shard_odirect_[(size_t)shard_idx] != 0);
+        const uint64_t fsz = ((size_t)shard_idx < shard_sizes_.size()) ? shard_sizes_[(size_t)shard_idx] : 0ULL;
+        if (!nc_direct_pread_aligned(fd, fsz, offset, dst, nbytes, is_od, err)) {
+            err = "GGUF shard " + shard_paths_[(size_t)shard_idx] + ": " + err;
+            return false;
         }
         return true;
 #else

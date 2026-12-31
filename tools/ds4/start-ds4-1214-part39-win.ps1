@@ -29,6 +29,9 @@ param(
     [int]$ReserveMiB = 750,
     [int]$MaxContext = 1048576,
     [int]$DraftVram = 100,
+    [int]$DraftRecent = -1,
+    [int]$DraftShortlist = 0,
+    [int]$RoutePred = 1,
     [int]$CpuThreads = 8,
     [ValidateSet("", "cores", "pcores", "node", "smt")]
     [string]$CpuLane = "",
@@ -96,6 +99,20 @@ if ($DecodeTrim -lt 0) {
 #   - Only 84 cold DSpark experts (~1.58 GB total) stay in Windows RAM (--mmap-experts off)
 $env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 $env:DS4_DRAFT_VRAM = "$DraftVram"
+if ($DraftRecent -lt 0) {
+    $DraftRecent = if ($DraftVram -gt 16 -and $DraftVram -lt 128) { 16 } else { 0 }
+}
+if ($DraftRecent -gt 0) {
+    $env:DS4_DRAFT_RECENT = "$DraftRecent"
+} else {
+    Remove-Item Env:DS4_DRAFT_RECENT -ErrorAction SilentlyContinue
+}
+# Leave DraftShortlist=0 (full vocab, default) on DeepSeek: its 129K tokenizer places code tokens above 49152.
+if ($DraftShortlist -ge 1024) {
+    $env:DS4_DRAFT_SHORTLIST = "$DraftShortlist"
+} else {
+    Remove-Item Env:DS4_DRAFT_SHORTLIST -ErrorAction SilentlyContinue
+}
 $env:DS4_DRAFT_PRIOR = "$DraftPrior"
 $env:DS4_DSPARK_CONF = "0.60"
 $env:DS4_MARKOV_Q8 = "1"
@@ -103,6 +120,11 @@ $env:DS4_MARKOV_MARGIN = "12.0"
 $env:DS4_RECENT = "32"
 $env:DS4_RECENT_FIT = "2"
 $env:DS4_RECENT_SCORE = "1"
+if ($RoutePred -gt 0) {
+    $env:DS4_ROUTE_PRED = "$RoutePred"
+} else {
+    Remove-Item Env:DS4_ROUTE_PRED -ErrorAction SilentlyContinue
+}
 $env:DS4_FLOW_COPY_DMA = "1"
 if (-not [string]::IsNullOrWhiteSpace($CpuLane)) {
     $env:MAYA_DS4_CPU_LANE = "$CpuLane"

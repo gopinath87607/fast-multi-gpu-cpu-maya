@@ -2,6 +2,7 @@
 #pragma once
 
 #include "safetensors_lite.hpp"
+#include "nc_direct_io.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,7 @@ struct SafetensorsDir {
     std::vector<std::string> shard_paths;
     std::vector<int> shard_fds;  // persistent read-only fds for fast thread-safe pread()
     std::vector<uint64_t> shard_sizes;
+    std::vector<uint8_t> shard_odirect;
     std::unordered_map<std::string, TensorLoc> tensors;
     bool auto_dontneed = false;
 
@@ -58,6 +60,7 @@ struct SafetensorsDir {
 #endif
         shard_fds.clear();
         shard_sizes.clear();
+        shard_odirect.clear();
         shard_paths.clear();
         tensors.clear();
         auto_dontneed = false;
@@ -88,8 +91,13 @@ struct SafetensorsDir {
         shard_paths = std::move(files);
         shard_fds.assign(shard_paths.size(), -1);
         shard_sizes.assign(shard_paths.size(), 0);
+        shard_odirect.assign(shard_paths.size(), 0);
         tensors.reserve(80000);
         uint64_t total_shard_bytes = 0;
+        const bool want_odirect = []() {
+            const char* e = std::getenv("STRATA_NC_ODIRECT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
 
         for (size_t s = 0; s < shard_paths.size(); ++s) {
             std::error_code sz_ec;
@@ -106,13 +114,15 @@ struct SafetensorsDir {
                 return false;
             }
 #if !defined(_WIN32)
-            int fd = ::open(shard_paths[s].c_str(), O_RDONLY);
+            bool is_od = false;
+            int fd = nc_open_ro_maybe_direct(shard_paths[s], want_odirect, is_od);
             if (fd < 0) {
                 err = "cannot open shard: " + shard_paths[s];
                 close();
                 return false;
             }
             shard_fds[s] = fd;
+            shard_odirect[s] = is_od ? 1 : 0;
 #endif
             for (const auto& kv : st.tensors) {
                 TensorLoc loc;
@@ -150,21 +160,14 @@ struct SafetensorsDir {
         }
 #if !defined(_WIN32)
         int fd = shard_fds[(size_t)loc.shard_idx];
-        uint8_t* p = static_cast<uint8_t*>(dst);
-        size_t rem = expected_bytes;
-        uint64_t off = loc.abs_offset;
-        while (rem > 0) {
-            ssize_t r = ::pread(fd, p, rem, (off_t)off);
-            if (r <= 0) {
-                err = "pread failed in " + shard_paths[(size_t)loc.shard_idx];
-                return false;
-            }
-            p += r;
-            off += (uint64_t)r;
-            rem -= (size_t)r;
+        const bool is_od = ((size_t)loc.shard_idx < shard_odirect.size()) && (shard_odirect[(size_t)loc.shard_idx] != 0);
+        const uint64_t fsz = ((size_t)loc.shard_idx < shard_sizes.size()) ? shard_sizes[(size_t)loc.shard_idx] : 0ULL;
+        if (!nc_direct_pread_aligned(fd, fsz, loc.abs_offset, dst, expected_bytes, is_od, err)) {
+            err = shard_paths[(size_t)loc.shard_idx] + ": " + err;
+            return false;
         }
 #if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
-        if (auto_dontneed && expected_bytes >= (1u << 20)) {
+        if (!is_od && auto_dontneed && expected_bytes >= (1u << 20)) {
             (void)::posix_fadvise(fd, (off_t)loc.abs_offset, (off_t)expected_bytes, POSIX_FADV_DONTNEED);
         }
 #endif

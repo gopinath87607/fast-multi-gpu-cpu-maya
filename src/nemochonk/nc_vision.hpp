@@ -40,10 +40,12 @@ public:
     NcVisionEncoder(const NcVisionEncoder&) = delete;
     NcVisionEncoder& operator=(const NcVisionEncoder&) = delete;
 
-    bool load(const NcConfig& cfg, const SafetensorsDir& st, int dev_id, std::string& err);
+    bool load(const NcConfig& cfg, const SafetensorsDir& st, int dev_id, std::string& err,
+              bool cpu_only = false);
     void unload();
 
     bool loaded() const { return loaded_; }
+    bool cpu_only() const { return cpu_only_; }
     int device() const { return dev_id_; }
     size_t host_bytes() const { return host_bytes_; }
 
@@ -69,11 +71,16 @@ public:
 
     /// Encode preprocessed image on `dev_id` inside caller-supplied 256-aligned `d_room` (`room_len >= room_bytes_for`).
     /// If `d_room == nullptr`, allocates temporary VRAM for the duration of this call only and frees it before returning.
+    /// When `cpu_only()` is true (STRATA_NC_VISION_CPU=1), executes 100% on host CPU with zero GPU VRAM.
     bool encode(const NcVisionImage& img, uint8_t* d_room, size_t room_len,
                 NcEncodedImage& out, std::string& err);
 
+    /// Explicit Zero-VRAM host CPU Pixtral encoder (matches CUDA path numerically, 0 B GPU VRAM).
+    bool encode_cpu(const NcVisionImage& img, NcEncodedImage& out, std::string& err);
+
 private:
     bool loaded_ = false;
+    bool cpu_only_ = false;
     NcConfig cfg_{};
     int dev_id_ = 0;
     int text_dim_ = 3072;

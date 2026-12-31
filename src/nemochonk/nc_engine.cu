@@ -4,7 +4,12 @@
 #include "nc_engine.hpp"
 #include "nc_borrow.hpp"
 #include "nc_dflash2.hpp"
+#include "nc_direct_io.hpp"
 #include "nc_engram.hpp"
+#include "nc_nvfp4.hpp"
+#include "maya/route_pred.hpp"
+#include "maya/topic_prior.hpp"
+#include "maya/head2_bf16.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -553,6 +558,7 @@ struct MoeLayerWeights {
     const uint8_t* peer_w1_s(int slot, const ExpertBytes& eb) const { return peer_w1_p(slot, eb) + eb.w1_packed; }
     const uint8_t* peer_w2_p(int slot, const ExpertBytes& eb) const { return peer_w1_s(slot, eb) + eb.w1_scale; }
     const uint8_t* peer_w2_s(int slot, const ExpertBytes& eb) const { return peer_w2_p(slot, eb) + eb.w2_packed; }
+    int moe_ord = -1;
 };
 
 struct BlockWeights {
@@ -846,6 +852,7 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    maya::head2::Head2DeviceMat output_head2;
     uint8_t*       d_draft_head_packed = nullptr; // optional draft-only MXFP4 block-32 copy of output_w
     uint8_t*       d_draft_head_scale = nullptr;
     int            draft_head_n = 0;
@@ -997,6 +1004,8 @@ struct GpuCtx {
         }
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        maya::head2::release_device(output_head2);
+        output_w.head2 = nullptr;
         had_signs.clear();
         d_had_scratch = nullptr;
         d_act_q8 = nullptr;
@@ -1189,6 +1198,16 @@ struct NcEngine::Impl {
     NcVisionEncoder vision;
     int vis_gpu_slot = 0;
 
+    // 100% lossless placement/prefetch hints (NimbleChonk RoutePred + Topics)
+    maya::opt::RoutePred route_pred;
+    bool route_pred_on = false;
+    std::vector<int> moe_ord_to_block;
+    std::unique_ptr<maya::opt::topics::Worker> topic_worker;
+    std::vector<uint32_t> topic_counts;
+    std::vector<float> topic_hist;
+    int topic_toks = 0;
+    int topic_upd_idx = 0;
+
     static constexpr int KV_PAGE_SIZE = NC_KV_PAGE_SIZE;
 
     // Multi-slot Paged KV & Host-RAM spillover swap structures
@@ -1275,6 +1294,9 @@ struct NcEngine::Impl {
     bool kv_fp8_active = false;
     bool kv_wht4_active = false;
     bool dense_fp8_active = false;
+    int  gdp_nvfp4_mode = 0;        // STRATA_NC_GDP_NVFP4=1 (QKVG) or 2 (QKVG+O), default 0 (off)
+    int  nvfp4_linear_count = 0;
+    bool vision_cpu_only = false;   // STRATA_NC_VISION_CPU=1 (0 B GPU VRAM host Pixtral encoder)
     bool use_t1_graphs = true;
     // Refusal-direction ablation (runtime projection only; weights untouched)
     bool                 ablate_loaded = false;
@@ -1848,8 +1870,11 @@ struct NcEngine::Impl {
                 } else if (max_chunk_run > 4) {
                     deq_b = std::max(g.max_fp8_elems, g.max_deq_elems);
                 }
-                const size_t dyn_had = (cfg.hadamard_present && max_chunk_run > 16)
-                    ? ((size_t)max_chunk_run * (size_t)std::max(1, cfg.hadamard_max_k))
+                const int eff_had_k = std::max(
+                    cfg.hadamard_present ? cfg.hadamard_max_k : 0,
+                    gdp_nvfp4_mode > 0 ? (gdp_nvfp4_mode >= 2 ? std::max(cfg.dim, cfg.gdp_o_dim()) : cfg.dim) : 0);
+                const size_t dyn_had = (eff_had_k > 0 && max_chunk_run > 16)
+                    ? ((size_t)max_chunk_run * (size_t)eff_had_k)
                     : g.perm_had_elems;
                 dyn_layout = compute_nc_workspace_layout(cfg, max_chunk_run, opts.max_ctx, is_gguf,
                                                          gi == n_gpus - 1, mtp.loaded, deq_b, stream_b, dyn_had);
@@ -3148,6 +3173,126 @@ struct NcEngine::Impl {
         }
     }
 
+    // Read a Safetensors BF16 or FP8-E4M3 block-32 tensor directly as float32 [N, K] on host.
+    bool st_read_linear_as_f32(const std::string& weight_name, int N, int K, float* dst, std::string& err) {
+        const TensorLoc* loc = st.find(weight_name);
+        if (!loc) { err = "missing linear weight: " + weight_name; return false; }
+        const size_t elems = (size_t)N * (size_t)K;
+        if (loc->dtype == "BF16") {
+            std::vector<uint16_t> raw(elems);
+            if (!st.read_bf16(weight_name, raw.data(), elems, err)) return false;
+            for (size_t i = 0; i < elems; ++i) dst[i] = nc_nvfp4_bf16_to_f32(raw[i]);
+            return true;
+        }
+        if (loc->dtype == "F8_E4M3" || loc->dtype == "U8") {
+            std::vector<uint8_t> wbuf(elems);
+            if (!st.read_into(*loc, wbuf.data(), elems, err)) return false;
+            std::string base = weight_name;
+            if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+                base = base.substr(0, base.size() - 7);
+            }
+            const TensorLoc* sloc = st.find(base + ".qscale_weight");
+            if (!sloc) sloc = st.find(base + ".weight_scale");
+            if (!sloc) sloc = st.find(base + ".weight_scale_inv");
+            if (!sloc) { err = "FP8 weight missing scale tensor: " + weight_name; return false; }
+            const size_t sbytes = (size_t)N * (size_t)(K / 32);
+            std::vector<float> scales(sbytes, 1.0f);
+            if (sloc->dtype == "U8" || sloc->dtype == "F8_E8M0") {
+                std::vector<uint8_t> e8(sbytes);
+                if (!st.read_into(*sloc, e8.data(), sbytes, err)) return false;
+                for (size_t i = 0; i < sbytes; ++i) {
+                    uint32_t u = (e8[i] == 0) ? 0u : ((uint32_t)e8[i] << 23);
+                    std::memcpy(&scales[i], &u, 4);
+                }
+            } else if (sloc->dtype == "F32") {
+                if (!st.read_into(*sloc, scales.data(), sbytes * 4, err)) return false;
+            } else {
+                err = "unsupported FP8 scale dtype: " + sloc->dtype;
+                return false;
+            }
+            for (size_t i = 0; i < elems; ++i) {
+                dst[i] = nc_nvfp4_fp8_e4m3_to_f32(wbuf[i]) * scales[i >> 5];
+            }
+            return true;
+        }
+        err = weight_name + ": unsupported dtype for NVFP4 conversion: " + loc->dtype;
+        return false;
+    }
+
+    bool upload_nvfp4_from_f32(GpuCtx& g, const float* wf32, int N, int K, NcLinearWeight& out, std::string& err) {
+        const float* d_signs = g.had_signs_for(K);
+        if (!d_signs || (K % 128) != 0) {
+            err = "RHT-128 NVFP4 requires K divisible by 128 and GPU signs";
+            return false;
+        }
+        std::vector<uint8_t> packed, scales;
+        float ts = 1.0f;
+        if (!nc_quantize_f32_to_nvfp4_rht128(wf32, N, K, packed, scales, ts)) {
+            err = "nc_quantize_f32_to_nvfp4_rht128 failed";
+            return false;
+        }
+        out = NcLinearWeight{};
+        out.qtype = NcQuantType::NVFP4_B16;
+        out.N = N;
+        out.K = K;
+        out.is_fp8 = false;
+        out.nvfp4_tensor_scale = ts;
+        out.hadamard_block = 128;
+        out.d_hadamard_signs = d_signs;
+        out.had_scratch = g.d_had_scratch;
+        out.had_scratch_pp = &g.d_had_scratch;
+        g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
+        g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
+        g.max_fp8_elems    = std::max(g.max_fp8_elems, (size_t)N * (size_t)K);
+        out.raw  = g.dev_alloc<uint8_t>(packed.size(), err);
+        out.e8m0 = g.dev_alloc<uint8_t>(scales.size(), err);
+        if (!out.raw || !out.e8m0) return false;
+        NC_CUDA_CHECK(cudaMemcpy(out.raw,  packed.data(), packed.size(), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(out.e8m0, scales.data(), scales.size(), cudaMemcpyHostToDevice));
+        nvfp4_linear_count++;
+        return true;
+    }
+
+    bool try_upload_st_nvfp4_stacked(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
+                                     int K, NcLinearWeight& out, bool& stacked, std::string& err) {
+        stacked = false;
+        if (items.empty() || (K % 128) != 0 || !g.had_signs_for(K)) return true;
+        int total_N = 0;
+        for (const auto& it : items) total_N += it.second;
+        std::vector<float> wf((size_t)total_N * (size_t)K);
+        size_t row_off = 0;
+        for (const auto& it : items) {
+            if (!st_read_linear_as_f32(it.first, it.second, K, wf.data() + row_off * (size_t)K, err)) return false;
+            row_off += (size_t)it.second;
+        }
+        if (!upload_nvfp4_from_f32(g, wf.data(), total_N, K, out, err)) return false;
+        stacked = true;
+        return true;
+    }
+
+    bool try_upload_gguf_nvfp4_stacked(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items,
+                                       int K, NcLinearWeight& out, bool& stacked, std::string& err) {
+        stacked = false;
+        if (items.empty() || (K % 128) != 0 || !g.had_signs_for(K)) return true;
+        int total_N = 0;
+        for (const auto& it : items) total_N += it.second;
+        std::vector<float> wf((size_t)total_N * (size_t)K);
+        size_t row_off = 0;
+        for (const auto& it : items) {
+            std::vector<float> sub;
+            if (!gguf.read_tensor_f32(it.first, sub, err)) return false;
+            if (sub.size() != (size_t)it.second * (size_t)K) {
+                err = "GGUF NVFP4 shape mismatch on " + it.first;
+                return false;
+            }
+            std::memcpy(wf.data() + row_off * (size_t)K, sub.data(), sub.size() * sizeof(float));
+            row_off += (size_t)it.second;
+        }
+        if (!upload_nvfp4_from_f32(g, wf.data(), total_N, K, out, err)) return false;
+        stacked = true;
+        return true;
+    }
+
     bool load_wide_conn(GpuCtx& g, const std::string& prefix, WideConnWeights& w, std::string& err) {
         if (!upload_f32(g, prefix + ".reader.read_logit", 3, w.d_read_logit, err)) return false;
         if (!upload_f32(g, prefix + ".writer.write_logit", 3, w.d_write_logit, err)) return false;
@@ -3705,7 +3850,21 @@ struct NcEngine::Impl {
         const int db = cfg.gdp_n_v_heads * cfg.gdp_num_householder;
 
         bool stacked = false;
-        if (!cfg.hadamard_present) {
+        if (gdp_nvfp4_mode > 0 && !cfg.hadamard_present && (H % 128) == 0 && g.had_signs_for(H) != nullptr) {
+            std::vector<std::pair<std::string, int>> items4 = {
+                {bpref + ".attn_q.weight", dq},
+                {bpref + ".attn_k.weight", dk},
+                {bpref + ".attn_v.weight", dv},
+                {bpref + ".attn_gate.weight", dg},
+            };
+            if (!try_upload_gguf_nvfp4_stacked(g, items4, H, w.w_fused_in, stacked, err)) return false;
+            if (stacked) {
+                w.fused_in_mode = 4;
+                if (!gguf_upload_linear_named(g, cfg, bpref + ".ssm_alpha.weight", dd, H, w.w_decay, err)) return false;
+                if (!gguf_upload_linear_named(g, cfg, bpref + ".ssm_beta.weight", db, H, w.w_beta, err)) return false;
+            }
+        }
+        if (!stacked && !cfg.hadamard_present) {
             std::vector<std::pair<std::string, int>> items6 = {
                 {bpref + ".attn_q.weight", dq},
                 {bpref + ".attn_k.weight", dk},
@@ -3715,9 +3874,10 @@ struct NcEngine::Impl {
                 {bpref + ".ssm_beta.weight", db},
             };
             if (!gguf_try_upload_linear_stacked(g, items6, H, w.w_fused_in, stacked, err)) return false;
+            if (stacked) w.fused_in_mode = 6;
         }
         if (stacked) {
-            w.fused_in_mode = 6;
+            // w.fused_in_mode already set (4 for NVFP4 QKVG, 6 for stacked)
         } else {
             if (!cfg.hadamard_present) {
                 std::vector<std::pair<std::string, int>> items5 = {
@@ -3792,7 +3952,13 @@ struct NcEngine::Impl {
         if (!gguf_upload_f32(g, ssm_a_name, (size_t)cfg.gdp_n_v_heads, w.A_log, err)) return false;
         if (!gguf_upload_f32(g, bpref + ".ssm_dt.bias", (size_t)cfg.gdp_n_v_heads, w.dt_bias, err)) return false;
         if (!gguf_upload_bf16(g, bpref + ".ssm_norm.weight", (size_t)dg, w.o_norm, err)) return false;
-        if (!gguf_upload_linear_named(g, cfg, bpref + ".attn_output.weight", H, dg, w.wo, err)) return false;
+        if (gdp_nvfp4_mode >= 2 && !cfg.hadamard_present && (dg % 128) == 0 && g.had_signs_for(dg) != nullptr) {
+            bool wo_ok = false;
+            if (!try_upload_gguf_nvfp4_stacked(g, {{bpref + ".attn_output.weight", H}}, dg, w.wo, wo_ok, err)) return false;
+            if (!wo_ok && !gguf_upload_linear_named(g, cfg, bpref + ".attn_output.weight", H, dg, w.wo, err)) return false;
+        } else {
+            if (!gguf_upload_linear_named(g, cfg, bpref + ".attn_output.weight", H, dg, w.wo, err)) return false;
+        }
         return true;
     }
 
@@ -5434,6 +5600,63 @@ struct NcEngine::Impl {
             }
             plan.n_gpu_tasks = gcnt;
             plan.n_peer_tasks = pcnt;
+            // STRATA_NC_ROUTE_PRED: host-only cross-layer expert prefetch hint for next MoE ordinal (100% lossless)
+            if (route_pred_on && m.moe_ord >= 0 && m.moe_ord < (int)moe_ord_to_block.size()) {
+                route_pred.note(m.moe_ord, h_tids, K, 0);
+                if (m.moe_ord + 1 < (int)moe_ord_to_block.size()) {
+                    route_pred.predict_next(m.moe_ord, nullptr, 0);
+                    int pred_ids[8];
+                    const int np = route_pred.top_m(std::min(K, 8), pred_ids, 0);
+                    const auto& nx = blocks[(size_t)moe_ord_to_block[(size_t)(m.moe_ord + 1)]].moe;
+                    const uint8_t* hbase = nx.host_arena.ptr;
+                    if (hbase) {
+                        for (int pi = 0; pi < np; ++pi) {
+                            const int pe = pred_ids[pi];
+                            if (pe < 0 || pe >= E || nx.expert_to_slot[(size_t)pe] >= 0) continue;
+                            const auto& sl = nx.slices[(size_t)pe];
+                            if (sl.nbytes == 0) continue;
+                            const uint8_t* p1 = hbase + sl.w1_off;
+                            const uint8_t* p2 = hbase + sl.w2_off;
+#if defined(__GNUC__) || defined(__clang__)
+                            __builtin_prefetch(p1, 0, 1);
+                            __builtin_prefetch(p1 + 4096, 0, 1);
+                            __builtin_prefetch(p2, 0, 1);
+#else
+                            (void)p1; (void)p2;
+#endif
+                        }
+                    }
+                }
+            }
+            // STRATA_NC_TOPICS_FILE: async EMA+IDF topic prior during early decode tokens (placement only)
+            if (topic_worker && m.moe_ord >= 0 && m.moe_ord < (int)moe_ord_to_block.size() &&
+                !slots.empty() && slots[0].pos < (int)maya::opt::topics::kLongPrompt) {
+                const size_t tbase = (size_t)m.moe_ord * (size_t)E;
+                for (int k = 0; k < K; ++k) {
+                    const int e = h_tids[k];
+                    if (e >= 0 && e < E && tbase + (size_t)e < topic_counts.size()) ++topic_counts[tbase + (size_t)e];
+                }
+                if (m.moe_ord + 1 == (int)moe_ord_to_block.size()) {
+                    ++topic_toks;
+                    if (topic_upd_idx < maya::opt::topics::kNumUpdates &&
+                        topic_toks >= maya::opt::topics::kUpdateAt[topic_upd_idx]) {
+                        ++topic_upd_idx;
+                        topic_worker->post(topic_counts, topic_hist);
+                    }
+                    std::vector<float> tp;
+                    if (topic_worker->take(tp) && tp.size() == moe_ord_to_block.size() * (size_t)E) {
+                        for (size_t mo = 0; mo < moe_ord_to_block.size(); ++mo) {
+                            auto& tm = blocks[(size_t)moe_ord_to_block[mo]].moe;
+                            const size_t mb = mo * (size_t)E;
+                            for (int e = 0; e < E; ++e) {
+                                if (tp[mb + (size_t)e] > 0.35f && tm.expert_hits[(size_t)e] < 2u) {
+                                    tm.expert_hits[(size_t)e] += 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (gcnt > 0) {
                 if (hp) {
                     cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
@@ -7415,6 +7638,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int max_act_rows = std::max({6, impl_->perm_T, eff_par + 1, 16});
             if (!(g.d_act_q8 = g.dev_alloc<uint8_t>((size_t)max_act_rows * nc_act_img_col_bytes(max_act_k), err))) return false;
         }
+        if (const char* nv_env = std::getenv("STRATA_NC_GDP_NVFP4")) {
+            impl_->gdp_nvfp4_mode = std::max(0, std::atoi(nv_env));
+        }
+        if (const char* vc_env = std::getenv("STRATA_NC_VISION_CPU")) {
+            impl_->vision_cpu_only = (std::atoi(vc_env) != 0);
+        }
         if (cfg_.hadamard_present) {
             for (const auto& kv : cfg_.hadamard_signs) {
                 if (kv.second.empty()) continue;
@@ -7423,6 +7652,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaMemcpy(dp, kv.second.data(), kv.second.size() * sizeof(float), cudaMemcpyHostToDevice));
                 g.had_signs[kv.first] = dp;
             }
+        }
+        if (impl_->gdp_nvfp4_mode > 0 && !cfg_.hadamard_present) {
+            auto ensure_rht128 = [&](int width) -> bool {
+                if (width <= 0 || (width % 128) != 0 || g.had_signs.find(width) != g.had_signs.end()) return true;
+                std::vector<float> s = nc_nvfp4_rht128_signs(width);
+                float* dp = g.dev_alloc<float>(s.size(), err);
+                if (!dp) return false;
+                NC_CUDA_CHECK(cudaMemcpy(dp, s.data(), s.size() * sizeof(float), cudaMemcpyHostToDevice));
+                g.had_signs[width] = dp;
+                return true;
+            };
+            if (!ensure_rht128(H)) return false;
+            if (impl_->gdp_nvfp4_mode >= 2 && !ensure_rht128(cfg_.gdp_o_dim())) return false;
         }
 
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
@@ -7536,24 +7778,40 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
             if (spec.mixer == MixerKind::GDP) {
                 std::string ap = mpref + ".attention";
-                std::vector<std::pair<std::string, int>> gdp_items = {
-                    {ap + ".wq.weight", cfg_.gdp_q_dim()},
-                    {ap + ".wk.weight", cfg_.gdp_k_dim()},
-                    {ap + ".wv.weight", cfg_.gdp_v_dim()},
-                    {ap + ".wo_gate.weight", cfg_.gdp_o_dim()},
-                    {ap + ".w_decay.weight", cfg_.gdp_n_v_heads},
-                    {ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder},
-                };
                 bool stacked = false;
-                if (!impl_->try_upload_linear_stacked(g, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
-                bw.gdp.fused_in_mode = stacked ? 6 : 0;
+                if (impl_->gdp_nvfp4_mode > 0 && !cfg_.hadamard_present && (H % 128) == 0 && g.had_signs_for(H) != nullptr) {
+                    std::vector<std::pair<std::string, int>> gdp_items4 = {
+                        {ap + ".wq.weight", cfg_.gdp_q_dim()},
+                        {ap + ".wk.weight", cfg_.gdp_k_dim()},
+                        {ap + ".wv.weight", cfg_.gdp_v_dim()},
+                        {ap + ".wo_gate.weight", cfg_.gdp_o_dim()},
+                    };
+                    if (!impl_->try_upload_st_nvfp4_stacked(g, gdp_items4, H, bw.gdp.w_fused_in, stacked, err)) return false;
+                    if (stacked) {
+                        bw.gdp.fused_in_mode = 4;
+                        if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+                    }
+                }
                 if (!stacked) {
-                    if (!impl_->upload_linear(g, ap + ".wq.weight", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
-                    if (!impl_->upload_linear(g, ap + ".wk.weight", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
-                    if (!impl_->upload_linear(g, ap + ".wv.weight", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
-                    if (!impl_->upload_linear(g, ap + ".wo_gate.weight", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
-                    if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
-                    if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+                    std::vector<std::pair<std::string, int>> gdp_items = {
+                        {ap + ".wq.weight", cfg_.gdp_q_dim()},
+                        {ap + ".wk.weight", cfg_.gdp_k_dim()},
+                        {ap + ".wv.weight", cfg_.gdp_v_dim()},
+                        {ap + ".wo_gate.weight", cfg_.gdp_o_dim()},
+                        {ap + ".w_decay.weight", cfg_.gdp_n_v_heads},
+                        {ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder},
+                    };
+                    if (!impl_->try_upload_linear_stacked(g, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
+                    bw.gdp.fused_in_mode = stacked ? 6 : 0;
+                    if (!stacked) {
+                        if (!impl_->upload_linear(g, ap + ".wq.weight", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".wk.weight", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".wv.weight", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".wo_gate.weight", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
+                        if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+                    }
                 }
                 if (!impl_->upload_bf16(g, ap + ".q_conv1d.weight", (size_t)cfg_.gdp_q_dim() * 4, bw.gdp.q_conv1d, err)) return false;
                 if (!impl_->upload_bf16(g, ap + ".k_conv1d.weight", (size_t)cfg_.gdp_k_dim() * 4, bw.gdp.k_conv1d, err)) return false;
@@ -7561,7 +7819,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->upload_f32(g, ap + ".decay.A_log", cfg_.gdp_n_v_heads, bw.gdp.A_log, err)) return false;
                 if (!impl_->upload_f32(g, ap + ".decay.dt_bias", cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
                 if (!impl_->upload_bf16(g, ap + ".o_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
-                if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+                if (impl_->gdp_nvfp4_mode >= 2 && !cfg_.hadamard_present && (cfg_.gdp_o_dim() % 128) == 0 &&
+                    g.had_signs_for(cfg_.gdp_o_dim()) != nullptr) {
+                    bool wo_ok = false;
+                    if (!impl_->try_upload_st_nvfp4_stacked(g, {{ap + ".wo.weight", H}}, cfg_.gdp_o_dim(), bw.gdp.wo, wo_ok, err)) return false;
+                    if (!wo_ok && !impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+                } else {
+                    if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+                }
 
                 auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
                 size_t sb0 = 0, sb1 = 0;
@@ -7640,6 +7905,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t last_act_bytes = 0;
         size_t last_kv_bytes = 0;
 
+        std::vector<uint16_t> head2_raw_bf16;
         if (impl_->is_gguf) {
             const std::string head_read = cfg_.is_mistral_large5_gguf ? "output_wres_read.weight" : "hc_head_read.weight";
             if (!impl_->gguf_upload_f32(gl, head_read, (size_t)R, gl.d_readout_logit, err)) return false;
@@ -7649,7 +7915,44 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const bool eff_head_fp8 = (opts.head_fp8 < 0) ? opts.dense_fp8 : (opts.head_fp8 != 0);
             if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
             if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
-            if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false, eff_head_fp8, eff_head_fp8)) return false;
+            const char* h2_env = std::getenv("STRATA_NC_HEAD2");
+            const bool want_head2 = (h2_env != nullptr && std::atoi(h2_env) != 0) && !eff_head_fp8 && (H % 32) == 0;
+            if (want_head2) {
+                const TensorLoc* ti_out = impl_->st.find("output.weight");
+                if (ti_out && ti_out->dtype == "BF16") {
+                    head2_raw_bf16.resize((size_t)cfg_.vocab_size * (size_t)H);
+                    if (impl_->st.read_into(*ti_out, head2_raw_bf16.data(), head2_raw_bf16.size() * 2u, err)) {
+                        std::string h2err;
+                        if (maya::head2::upload_bf16_device(head2_raw_bf16.data(), cfg_.vocab_size, H, gl.dev_id, gl.output_head2, &h2err)) {
+                            gl.output_w.qtype = NcQuantType::BF16;
+                            gl.output_w.N = cfg_.vocab_size;
+                            gl.output_w.K = H;
+                            gl.output_w.is_fp8 = false;
+                            gl.output_w.bf16 = nullptr;
+                            gl.output_w.head2 = &gl.output_head2;
+                            if (!opts.quiet) {
+                                const double raw_mb = (double)cfg_.vocab_size * (double)H * 2.0 / (1024.0 * 1024.0);
+                                const double h2_mb = (double)gl.output_head2.vram_bytes / (1024.0 * 1024.0);
+                                std::fprintf(stderr, "[nc] STRATA_NC_HEAD2=1: certified 12.25 bpw two-plane BF16 output head "
+                                                     "(%.1f MiB vs %.1f MiB raw BF16, saved %.1f MiB, %zu exceptions, 0 ULP)\n",
+                                             h2_mb, raw_mb, raw_mb - h2_mb, gl.output_head2.n_exc);
+                            }
+                        } else {
+                            head2_raw_bf16.clear();
+                            head2_raw_bf16.shrink_to_fit();
+                            if (!opts.quiet) {
+                                std::fprintf(stderr, "[nc] STRATA_NC_HEAD2 skipped (%s); using raw BF16 head\n", h2err.c_str());
+                            }
+                        }
+                    } else {
+                        head2_raw_bf16.clear();
+                        head2_raw_bf16.shrink_to_fit();
+                    }
+                }
+            }
+            if (gl.output_w.head2 == nullptr) {
+                if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false, eff_head_fp8, eff_head_fp8)) return false;
+            }
         }
         {
             size_t ab0 = 0, ab1 = 0;
@@ -7802,10 +8105,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         const bool output_kquant_ok = (!gl.output_w.is_fp8 && gl.output_w.raw != nullptr &&
                                        nc_qtype_is_kquant(gl.output_w.qtype));
+        const bool output_head2_ok  = (gl.output_w.head2 != nullptr && !head2_raw_bf16.empty());
         if ((impl_->mtp.loaded || impl_->dflash2.loaded()) && draft_head_q4_opt && (H & 31) == 0 &&
             ((gl.output_w.is_fp8 && gl.output_w.fp8 && gl.output_w.e8m0) ||
              (!gl.output_w.is_fp8 && gl.output_w.qtype == NcQuantType::BF16 && gl.output_w.bf16) ||
-             output_kquant_ok)) {
+             output_head2_ok || output_kquant_ok)) {
             const int q_rows = (!impl_->mtp.loaded && impl_->dflash2.loaded() &&
                                 impl_->dflash2.shortlist_k() > 0 && impl_->dflash2.shortlist_k() < cfg_.vocab_size)
                 ? impl_->dflash2.shortlist_k()
@@ -7815,7 +8119,29 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             gl.d_draft_head_packed = gl.dev_alloc<uint8_t>(pk_bytes, err);
             gl.d_draft_head_scale  = gl.dev_alloc<uint8_t>(sc_bytes, err);
             if (!gl.d_draft_head_packed || !gl.d_draft_head_scale) return false;
-            if (output_kquant_ok) {
+            if (output_head2_ok) {
+                // Quantize first q_rows of host BF16 head in 16K strips so GPU never allocates full BF16 head.
+                constexpr int STRIP = 16384;
+                const int strip_rows = std::min(STRIP, q_rows);
+                __nv_bfloat16* tmp_bf = nullptr;
+                NC_CUDA_CHECK(cudaMalloc(&tmp_bf, (size_t)strip_rows * (size_t)H * 2u));
+                for (int r0 = 0; r0 < q_rows; r0 += strip_rows) {
+                    const int nr = std::min(strip_rows, q_rows - r0);
+                    NC_CUDA_CHECK(cudaMemcpyAsync(tmp_bf, head2_raw_bf16.data() + (size_t)r0 * (size_t)H,
+                                                  (size_t)nr * (size_t)H * 2u, cudaMemcpyHostToDevice, gl.stream));
+                    NcLinearWeight w_sub{};
+                    w_sub.qtype = NcQuantType::BF16;
+                    w_sub.bf16 = tmp_bf;
+                    w_sub.N = nr;
+                    w_sub.K = H;
+                    nc_quant_to_mxfp4_blk32(w_sub,
+                                            gl.d_draft_head_packed + (size_t)r0 * (size_t)(H >> 1),
+                                            gl.d_draft_head_scale  + (size_t)r0 * (size_t)(H >> 5),
+                                            gl.stream);
+                }
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                NC_CUDA_CHECK(cudaFree(tmp_bf));
+            } else if (output_kquant_ok) {
                 // Dequantize K-quant LM head rows in small BF16 strips (<=16K rows) and quantize to MXFP4-B32.
                 constexpr int STRIP = 16384;
                 const int strip_rows = std::min(STRIP, q_rows);
@@ -7849,9 +8175,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!opts.quiet) {
                 std::fprintf(stderr, "[nc] Draft-only head quantized to MXFP4-B32 on GPU %d (rows=%d, %.1f MiB; trunk verify stays exact %s)\n",
                              gl.dev_id, q_rows, (double)(pk_bytes + sc_bytes) / (1024.0 * 1024.0),
-                             output_kquant_ok ? "KQuant" : (gl.output_w.is_fp8 ? "FP8" : "BF16"));
+                             output_head2_ok ? "BF16-head2" : (output_kquant_ok ? "KQuant" : (gl.output_w.is_fp8 ? "FP8" : "BF16")));
             }
         }
+        head2_raw_bf16.clear();
+        head2_raw_bf16.shrink_to_fit();
 
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
@@ -8032,7 +8360,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                 ((g.perm_T <= 16 && (!impl_->is_gguf || tiered_gemv16)) ||
                                  (g.perm_T <= 6 && impl_->is_gguf)) && (Tmax > g.perm_T);
         const size_t perm_deq = borrow_deq ? 0 : deq_need;
-        const size_t had_k = cfg_.hadamard_present ? (size_t)std::max(1, cfg_.hadamard_max_k) : 0u;
+        const int eff_had_k = std::max(
+            cfg_.hadamard_present ? cfg_.hadamard_max_k : 0,
+            impl_->gdp_nvfp4_mode > 0 ? (impl_->gdp_nvfp4_mode >= 2 ? std::max(H, cfg_.gdp_o_dim()) : H) : 0);
+        const size_t had_k = (size_t)std::max(0, eff_had_k);
         const size_t prefill_had = had_k * (size_t)std::max({Tmax, g.perm_T, eff_par, 16});
         const size_t perm_had = had_k * (size_t)std::max({g.perm_T, eff_par, 16});
         g.perm_deq_elems = perm_deq;
@@ -8337,18 +8668,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             // Keep the 3.1 GiB ViT in the safetensors files until the first image request; text-only
             // serving then avoids both the host RAM footprint and startup load time.
             placement_.vision_loaded = true;
-            placement_.vision_device = impl_->gpus[(size_t)best_vis].dev_id;
+            placement_.vision_device = impl_->vision_cpu_only ? -1 : impl_->gpus[(size_t)best_vis].dev_id;
             placement_.vision_ram_gib = 0.0;
         } else {
             std::string verr;
-            if (impl_->vision.load(cfg_, impl_->st, impl_->gpus[(size_t)best_vis].dev_id, verr)) {
+            if (impl_->vision.load(cfg_, impl_->st, impl_->gpus[(size_t)best_vis].dev_id, verr, impl_->vision_cpu_only)) {
                 placement_.vision_loaded = true;
-                placement_.vision_device = impl_->gpus[(size_t)best_vis].dev_id;
+                placement_.vision_device = impl_->vision_cpu_only ? -1 : impl_->gpus[(size_t)best_vis].dev_id;
                 placement_.vision_ram_gib = (double)impl_->vision.host_bytes() / (1024.0 * 1024.0 * 1024.0);
             } else if (!opts.quiet) {
                 std::fprintf(stderr, "[nc] Vision encoder disabled (%s)\n", verr.c_str());
             }
         }
+    }
+    if (impl_->nvfp4_linear_count > 0 && !opts.quiet) {
+        std::fprintf(stderr, "[nc] RHT-128 NVFP4 GDP active (mode=%d): %d projection group(s) at 4.5 bpw\n",
+                     impl_->gdp_nvfp4_mode, impl_->nvfp4_linear_count);
     }
 
     // Optional NemoSand-style cross-model Engram sidecar graft. Off unless explicitly configured via
@@ -8466,6 +8801,49 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             std::fprintf(stderr, ")");
         }
         std::fprintf(stderr, "\n");
+    }
+    // Initialize MoE ordinal mapping + optional lossless RoutePred / TopicPrior hints
+    impl_->moe_ord_to_block.clear();
+    for (int bi = 0; bi < (int)impl_->blocks.size(); ++bi) {
+        if (impl_->blocks[(size_t)bi].spec.ffn == FfnKind::MOE) {
+            impl_->blocks[(size_t)bi].moe.moe_ord = (int)impl_->moe_ord_to_block.size();
+            impl_->moe_ord_to_block.push_back(bi);
+        }
+    }
+    const int n_moe_ord = (int)impl_->moe_ord_to_block.size();
+    const char* rp_env = std::getenv("STRATA_NC_ROUTE_PRED");
+    const char* rp_file = std::getenv("STRATA_NC_ROUTE_PRED_FILE");
+    impl_->route_pred_on = false;
+    if (n_moe_ord > 1 && ((rp_env && std::atoi(rp_env) != 0) || (rp_file && *rp_file))) {
+        impl_->route_pred.init(n_moe_ord, cfg_.num_experts, cfg_.num_experts_per_tok);
+        impl_->route_pred_on = true;
+        if (rp_file && *rp_file) {
+            std::string rerr;
+            if (impl_->route_pred.load_wmp1(rp_file, cfg_.dim, &rerr)) {
+                if (!opts.quiet) std::fprintf(stderr, "[nc] RoutePred loaded WMP1 (%s, %dx%d)\n", rp_file, n_moe_ord, cfg_.num_experts);
+            } else if (!opts.quiet) {
+                std::fprintf(stderr, "[nc] RoutePred WMP1 skipped (%s); using online predictor\n", rerr.c_str());
+            }
+        } else if (!opts.quiet) {
+            std::fprintf(stderr, "[nc] STRATA_NC_ROUTE_PRED=1: online cross-layer expert predictor active (%dx%d)\n",
+                         n_moe_ord, cfg_.num_experts);
+        }
+    }
+    impl_->topic_worker.reset();
+    const char* tp_file = std::getenv("STRATA_NC_TOPICS_FILE");
+    if (n_moe_ord > 0 && tp_file && *tp_file) {
+        std::string terr;
+        auto lib = maya::opt::topics::load(tp_file, n_moe_ord, cfg_.num_experts, 0ull, &terr);
+        if (lib) {
+            impl_->topic_worker = std::make_unique<maya::opt::topics::Worker>(lib);
+            impl_->topic_counts.assign((size_t)n_moe_ord * (size_t)cfg_.num_experts, 0u);
+            impl_->topic_hist.assign((size_t)n_moe_ord * (size_t)cfg_.num_experts, 0.0f);
+            impl_->topic_toks = 0;
+            impl_->topic_upd_idx = 0;
+            if (!opts.quiet) std::fprintf(stderr, "[nc] TopicPrior loaded (%s, %d clusters)\n", tp_file, lib->rows);
+        } else if (!opts.quiet) {
+            std::fprintf(stderr, "[nc] TopicPrior skipped (%s): %s\n", tp_file, terr.c_str());
+        }
     }
     return true;
 }
@@ -9338,7 +9716,12 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                                            opts_.dump_taps_dir + "/final_norm.bin");
             impl_->taps_dumped = true;
         }
-        if (need_full_logits || out_greedy_id != nullptr) {
+        const bool use_head2_fast_argmax = (!need_full_logits && out_greedy_id != nullptr &&
+                                            gl.output_w.head2 != nullptr && gl.output_w.head2->valid());
+        if (use_head2_fast_argmax) {
+            maya::head2::launch_certified_argmax_bf16(*gl.output_w.head2, reinterpret_cast<const uint16_t*>(last_h),
+                                                      gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+        } else if (need_full_logits || out_greedy_id != nullptr) {
             // head_q8 aliases gl.d_act_q8, which MTP prefill/decode catch-up may have
             // overwritten after nc_wide_read_rmsnorm produced it. Re-quantize the
             // final hidden state immediately before the output head when prequantized.
@@ -9368,7 +9751,9 @@ bool NcEngine::forward_slot_tokens(int slot_id, const int* token_ids, int T,
                 *out_greedy_id = best;
             }
         } else if (out_greedy_id) {
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            if (!use_head2_fast_argmax) {
+                nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
             NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         } else if (!impl_->record_gdp_hist || use_borrow) {
@@ -11079,13 +11464,17 @@ bool NcEngine::encode_image(const NcVisionImage& img, NcEncodedImage& out, std::
         if (!impl_->vision.loaded()) {
             auto& vg0 = impl_->gpus[(size_t)impl_->vis_gpu_slot];
             std::string verr;
-            if (!impl_->vision.load(cfg_, impl_->st, vg0.dev_id, verr)) {
+            if (!impl_->vision.load(cfg_, impl_->st, vg0.dev_id, verr, impl_->vision_cpu_only)) {
                 err = "vision lazy load failed: " + verr;
                 return false;
             }
             placement_.vision_ram_gib = (double)impl_->vision.host_bytes() / (1024.0 * 1024.0 * 1024.0);
-            placement_.vision_device = vg0.dev_id;
+            placement_.vision_device = impl_->vision.cpu_only() ? -1 : vg0.dev_id;
         }
+    }
+    if (impl_->vision.cpu_only()) {
+        // Zero-VRAM host CPU Pixtral path: never touches GPU memory or borrows expert slots.
+        return impl_->vision.encode_cpu(img, out, err);
     }
     const int gi = impl_->vis_gpu_slot;
     auto& vg = impl_->gpus[(size_t)gi];
@@ -11204,6 +11593,295 @@ void NcEngine::save_slot_kv_checkpoint(int slot_id) {
         impl_->kv_ckpts.erase(impl_->kv_ckpts.begin() + (ptrdiff_t)victim);
     }
     impl_->kv_ckpts.push_back(std::move(cp));
+}
+
+uint64_t NcEngine::model_ckpt_fingerprint() const {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_bytes = [&](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= (uint64_t)b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
+    mix_bytes(opts_.model_dir.data(), opts_.model_dir.size());
+    mix_u64((uint64_t)cfg_.dim);
+    mix_u64((uint64_t)cfg_.vocab_size);
+    mix_u64((uint64_t)cfg_.num_gdp_layers);
+    mix_u64((uint64_t)cfg_.num_dsa_layers);
+    mix_u64((uint64_t)cfg_.head_dim);
+    mix_u64((uint64_t)cfg_.dsa_head_dim);
+    mix_u64((uint64_t)(impl_ && impl_->is_gguf ? 1 : 0));
+    mix_u64((uint64_t)(impl_ && impl_->kv_fp8_active ? 1 : 0));
+    mix_u64((uint64_t)(impl_ && impl_->kv_wht4_active ? 1 : 0));
+    mix_u64((uint64_t)(impl_ ? impl_->gdp_nvfp4_mode : 0));
+    mix_u64((uint64_t)(impl_ && impl_->mtp.loaded ? 1 : 0));
+    return h | 1ULL;
+}
+
+bool NcEngine::slot_kv_hashes(int slot_id, std::vector<uint64_t>& out_hashes) const {
+    if (!impl_ || slot_id < 0 || slot_id >= impl_->num_slots) return false;
+    const auto& sl = impl_->slots[(size_t)slot_id];
+    if (sl.pos <= 0 || sl.kv_hashes.size() < (size_t)sl.pos) return false;
+    out_hashes.assign(sl.kv_hashes.begin(), sl.kv_hashes.begin() + sl.pos);
+    return true;
+}
+
+bool NcEngine::save_slot_to_disk(int slot_id, const std::string& path, uint64_t* out_file_bytes, std::string& err) {
+    if (!impl_ || slot_id < 0 || slot_id >= impl_->num_slots) {
+        err = "save_slot_to_disk: invalid slot_id";
+        return false;
+    }
+    const auto& sl = impl_->slots[(size_t)slot_id];
+    if (!sl.resident || sl.pos <= 0) {
+        err = "save_slot_to_disk: slot not resident or empty";
+        return false;
+    }
+
+    Impl::SwappedSlot sw;
+    const int max_mtp_pos = (int)sl.pages.size() * Impl::KV_PAGE_SIZE;
+    sw.pos = sl.pos;
+    sw.mtp_pos = std::max(0, std::min(sl.mtp_pos, std::min(sl.pos, max_mtp_pos)));
+    sw.kv_variant = sl.kv_variant;
+    sw.kv_toks = sl.kv_toks;
+    sw.kv_hashes = sl.kv_hashes;
+
+    const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3u;
+    const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3u;
+    const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3u;
+    const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * (size_t)cfg_.gdp_v_head_dim * (size_t)cfg_.gdp_qk_head_dim;
+    const int n_gdp = (int)impl_->gdp_states.size();
+    sw.q_conv.resize((size_t)n_gdp);
+    sw.k_conv.resize((size_t)n_gdp);
+    sw.v_conv.resize((size_t)n_gdp);
+    sw.ssm.resize((size_t)n_gdp);
+    for (const auto& bw : impl_->blocks) {
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        const int gi = bw.spec.gdp_idx;
+        const auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        const auto& gs = impl_->gdp_states[(size_t)gi];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        sw.q_conv[(size_t)gi].resize(q_sz);
+        sw.k_conv[(size_t)gi].resize(k_sz);
+        sw.v_conv[(size_t)gi].resize(v_sz);
+        sw.ssm[(size_t)gi].resize(s_sz);
+        NC_CUDA_CHECK(cudaMemcpyAsync(sw.q_conv[(size_t)gi].data(), gs.q_conv_slot(slot_id, cfg_.gdp_q_dim()), q_sz * 2u, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(sw.k_conv[(size_t)gi].data(), gs.k_conv_slot(slot_id, cfg_.gdp_k_dim()), k_sz * 2u, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(sw.v_conv[(size_t)gi].data(), gs.v_conv_slot(slot_id, cfg_.gdp_v_dim()), v_sz * 2u, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(sw.ssm[(size_t)gi].data(),    gs.ssm_slot(slot_id, s_sz),               s_sz * 4u, cudaMemcpyDeviceToHost, g.stream));
+    }
+
+    auto& gl = impl_->gpus.back();
+    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    sw.saved_last_h.resize((size_t)cfg_.dim);
+    NC_CUDA_CHECK(cudaMemcpyAsync(sw.saved_last_h.data(), gl.saved_last_h_slot(slot_id, cfg_.dim),
+                                  (size_t)cfg_.dim * 2u, cudaMemcpyDeviceToHost, gl.stream));
+
+    auto targets = impl_->collect_dsa_targets(sl.pos, sw.mtp_pos);
+    sw.dsa_dumps.resize(targets.size());
+    const size_t hd = (size_t)cfg_.head_dim;
+    const size_t ihd = (size_t)cfg_.dsa_head_dim;
+    for (size_t ti = 0; ti < targets.size(); ++ti) {
+        auto& tgt = targets[ti];
+        auto& g = impl_->gpus[(size_t)tgt.gpu_idx];
+        auto& d = sw.dsa_dumps[ti];
+        const int n_t = tgt.pos_lim;
+        d.kv_fp8 = tgt.cache->kv_fp8;
+        d.kv_wht4 = tgt.cache->kv_wht4;
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        if (d.kv_fp8) {
+            const size_t kv_s = d.kv_wht4 ? (hd / 2u) : hd;
+            d.k_raw.resize((size_t)n_t * kv_s);
+            d.v_raw.resize((size_t)n_t * kv_s);
+            d.ik_raw.resize((size_t)n_t * ihd);
+            d.k_scale.resize((size_t)n_t);
+            d.v_scale.resize((size_t)n_t);
+            d.ik_scale.resize((size_t)n_t);
+        } else {
+            d.k_raw.resize((size_t)n_t * hd * 2u);
+            d.v_raw.resize((size_t)n_t * hd * 2u);
+            d.ik_raw.resize((size_t)n_t * ihd * 2u);
+        }
+        const int n_pg = (n_t + Impl::KV_PAGE_SIZE - 1) / Impl::KV_PAGE_SIZE;
+        if (n_pg > (int)sl.pages.size()) {
+            err = "save_slot_to_disk: MTP page span exceeds slot pages";
+            return false;
+        }
+        for (int lp = 0; lp < n_pg; ++lp) {
+            const int cnt = std::min(Impl::KV_PAGE_SIZE, n_t - lp * Impl::KV_PAGE_SIZE);
+            const size_t lt0 = (size_t)lp * Impl::KV_PAGE_SIZE;
+            const size_t pt0 = (size_t)sl.pages[(size_t)lp] * Impl::KV_PAGE_SIZE;
+            if (d.kv_fp8) {
+                const size_t kv_s = d.kv_wht4 ? (hd / 2u) : hd;
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.k_raw.data() + lt0 * kv_s, tgt.cache->k_cache_fp8 + pt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.v_raw.data() + lt0 * kv_s, tgt.cache->v_cache_fp8 + pt0 * kv_s, (size_t)cnt * kv_s, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.ik_raw.data() + lt0 * ihd, tgt.cache->idx_k_cache_fp8 + pt0 * ihd, (size_t)cnt * ihd, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.k_scale.data() + lt0, tgt.cache->k_scale + pt0, (size_t)cnt * 4u, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.v_scale.data() + lt0, tgt.cache->v_scale + pt0, (size_t)cnt * 4u, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.ik_scale.data() + lt0, tgt.cache->idx_k_scale + pt0, (size_t)cnt * 4u, cudaMemcpyDeviceToHost, g.stream));
+            } else {
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.k_raw.data() + lt0 * hd * 2u, tgt.cache->k_cache + pt0 * hd, (size_t)cnt * hd * 2u, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.v_raw.data() + lt0 * hd * 2u, tgt.cache->v_cache + pt0 * hd, (size_t)cnt * hd * 2u, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(d.ik_raw.data() + lt0 * ihd * 2u, tgt.cache->idx_k_cache + pt0 * ihd, (size_t)cnt * ihd * 2u, cudaMemcpyDeviceToHost, g.stream));
+            }
+        }
+    }
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    }
+
+    // Pack SwappedSlot into contiguous byte payload
+    std::vector<uint8_t> buf;
+    auto wr = [&](const void* src, size_t n) {
+        if (n == 0) return;
+        const size_t o = buf.size();
+        buf.resize(o + n);
+        std::memcpy(buf.data() + o, src, n);
+    };
+    auto wr_u32 = [&](uint32_t v) { wr(&v, 4); };
+    auto wr_u64 = [&](uint64_t v) { wr(&v, 8); };
+    auto wr_vec = [&](const auto& vec) {
+        wr_u64((uint64_t)vec.size());
+        if (!vec.empty()) wr(vec.data(), vec.size() * sizeof(vec[0]));
+    };
+
+    wr_u32(1u); // payload version
+    wr_u32((uint32_t)sw.pos);
+    wr_u32((uint32_t)sw.mtp_pos);
+    wr_u32((uint32_t)sw.kv_variant);
+    wr_vec(sw.kv_toks);
+    wr_vec(sw.kv_hashes);
+    wr_vec(sw.saved_last_h);
+    wr_u32((uint32_t)sw.q_conv.size());
+    for (size_t i = 0; i < sw.q_conv.size(); ++i) {
+        wr_vec(sw.q_conv[i]);
+        wr_vec(sw.k_conv[i]);
+        wr_vec(sw.v_conv[i]);
+        wr_vec(sw.ssm[i]);
+    }
+    wr_u32((uint32_t)sw.dsa_dumps.size());
+    for (const auto& d : sw.dsa_dumps) {
+        uint8_t flags[2] = {(uint8_t)(d.kv_fp8 ? 1 : 0), (uint8_t)(d.kv_wht4 ? 1 : 0)};
+        wr(flags, 2);
+        wr_vec(d.k_raw);
+        wr_vec(d.v_raw);
+        wr_vec(d.ik_raw);
+        wr_vec(d.k_scale);
+        wr_vec(d.v_scale);
+        wr_vec(d.ik_scale);
+    }
+
+    uint64_t aux[4] = {(uint64_t)sw.pos, (uint64_t)sw.kv_variant, 0ULL, 0ULL};
+    const bool want_odirect = []() {
+        const char* e = std::getenv("STRATA_NC_RADIX_ODIRECT");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    if (!nc_direct_write_crc32c_file(path, buf.data(), buf.size(), model_ckpt_fingerprint(), err, want_odirect, aux)) {
+        return false;
+    }
+    if (out_file_bytes) *out_file_bytes = (uint64_t)(kNcDirectHeaderPageBytes + buf.size());
+    return true;
+}
+
+bool NcEngine::load_slot_from_disk(int slot_id, const std::string& path,
+                                   const std::vector<bool>* busy_flags, std::string& err) {
+    if (!impl_ || slot_id < 0 || slot_id >= impl_->num_slots) {
+        err = "load_slot_from_disk: invalid slot_id";
+        return false;
+    }
+    const bool want_odirect = []() {
+        const char* e = std::getenv("STRATA_NC_RADIX_ODIRECT");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    std::vector<uint8_t> buf;
+    if (!nc_direct_read_crc32c_file(path, model_ckpt_fingerprint(), buf, err, want_odirect)) {
+        return false;
+    }
+
+    size_t off = 0;
+    auto rd = [&](void* dst, size_t n) -> bool {
+        if (off + n > buf.size()) return false;
+        if (n > 0) std::memcpy(dst, buf.data() + off, n);
+        off += n;
+        return true;
+    };
+    auto rd_u32 = [&](uint32_t& v) -> bool { return rd(&v, 4); };
+    auto rd_u64 = [&](uint64_t& v) -> bool { return rd(&v, 8); };
+    auto rd_vec = [&](auto& vec) -> bool {
+        uint64_t cnt = 0;
+        if (!rd_u64(cnt)) return false;
+        using Elem = typename std::decay<decltype(vec)>::type::value_type;
+        if (cnt > (buf.size() - off) / sizeof(Elem)) return false;
+        vec.resize((size_t)cnt);
+        return rd(vec.data(), (size_t)cnt * sizeof(Elem));
+    };
+
+    uint32_t ver = 0, upos = 0, umtp = 0, uvar = 0, ngdp = 0, ndsa = 0;
+    if (!rd_u32(ver) || ver != 1u || !rd_u32(upos) || !rd_u32(umtp) || !rd_u32(uvar)) {
+        err = "load_slot_from_disk: corrupt payload header";
+        return false;
+    }
+    Impl::SwappedSlot sw;
+    sw.pos = (int)upos;
+    sw.mtp_pos = (int)umtp;
+    sw.kv_variant = (int)uvar;
+    if (!rd_vec(sw.kv_toks) || !rd_vec(sw.kv_hashes) || !rd_vec(sw.saved_last_h) || !rd_u32(ngdp)) {
+        err = "load_slot_from_disk: truncated slot metadata";
+        return false;
+    }
+    if ((size_t)ngdp != impl_->gdp_states.size()) {
+        err = "load_slot_from_disk: GDP layer count mismatch";
+        return false;
+    }
+    sw.q_conv.resize(ngdp);
+    sw.k_conv.resize(ngdp);
+    sw.v_conv.resize(ngdp);
+    sw.ssm.resize(ngdp);
+    for (uint32_t i = 0; i < ngdp; ++i) {
+        if (!rd_vec(sw.q_conv[i]) || !rd_vec(sw.k_conv[i]) || !rd_vec(sw.v_conv[i]) || !rd_vec(sw.ssm[i])) {
+            err = "load_slot_from_disk: truncated GDP layer";
+            return false;
+        }
+    }
+    if (!rd_u32(ndsa)) {
+        err = "load_slot_from_disk: missing DSA count";
+        return false;
+    }
+    sw.dsa_dumps.resize(ndsa);
+    for (uint32_t i = 0; i < ndsa; ++i) {
+        uint8_t flags[2] = {0, 0};
+        if (!rd(flags, 2)) { err = "load_slot_from_disk: truncated DSA flags"; return false; }
+        auto& d = sw.dsa_dumps[i];
+        d.kv_fp8 = (flags[0] != 0);
+        d.kv_wht4 = (flags[1] != 0);
+        if (!rd_vec(d.k_raw) || !rd_vec(d.v_raw) || !rd_vec(d.ik_raw) ||
+            !rd_vec(d.k_scale) || !rd_vec(d.v_scale) || !rd_vec(d.ik_scale)) {
+            err = "load_slot_from_disk: truncated DSA dump";
+            return false;
+        }
+    }
+
+    // Drop any existing resident state in slot_id and restore from the verified SwappedSlot.
+    auto& sl = impl_->slots[(size_t)slot_id];
+    for (int32_t p : sl.pages) impl_->release_kv_page(p);
+    sl.pages.clear();
+    for (auto& g : impl_->gpus) {
+        if ((int)g.synced_slot_pages.size() > slot_id) g.synced_slot_pages[(size_t)slot_id] = 0;
+    }
+    sl.resident = false;
+    sl.pos = 0;
+    sl.mtp_pos = 0;
+    sl.kv_toks.clear();
+    sl.kv_hashes.clear();
+    sl.dsa_resident_hashes.clear();
+    for (auto it = impl_->kv_ckpts.begin(); it != impl_->kv_ckpts.end();) {
+        if (it->slot_id == slot_id) it = impl_->kv_ckpts.erase(it);
+        else ++it;
+    }
+    impl_->swapped_slots[slot_id] = std::move(sw);
+    return impl_->restore_slot_from_host(slot_id, busy_flags, cfg_, err);
 }
 
 int NcEngine::prepare_kv_prefix(const int* token_ids, int len, const uint64_t* token_hashes,

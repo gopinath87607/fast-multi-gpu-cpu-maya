@@ -8,6 +8,7 @@
 #include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
+#include "maya/cuda_l2_hint.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "maya/prefill/moe_mmq.hpp"
@@ -131,12 +132,31 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
 #else
 #define DS4_IQ_STRICT_FP 0
 #endif
-__device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
+__device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned global weight address
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && __CUDA_ARCH__ >= 800
+    const uint64_t pol = maya::cuda_hint::l2_evict_first_policy();
+    const uint16_t* q = (const uint16_t*) p;
+    return (uint32_t) maya::cuda_hint::ld_evict_first_u16(q, pol) |
+           ((uint32_t) maya::cuda_hint::ld_evict_first_u16(q + 1, pol) << 16);
+#else
     const uint16_t* q = (const uint16_t*) p;
     return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
+#endif
 }
-__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
-__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) {
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && __CUDA_ARCH__ >= 800
+    return maya::cuda_hint::ld_evict_first_u32(p, maya::cuda_hint::l2_evict_first_policy());
+#else
+    return *(const uint32_t*) p;
+#endif
+}
+__device__ __forceinline__ float h2f(const uint8_t* p) {
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && __CUDA_ARCH__ >= 800
+    return __half2float(__ushort_as_half(maya::cuda_hint::ld_evict_first_u16(p, maya::cuda_hint::l2_evict_first_policy())));
+#else
+    return __half2float(__ushort_as_half(*(const uint16_t*) p));
+#endif
+}
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
     v &= 127u;
