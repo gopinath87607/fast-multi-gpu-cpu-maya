@@ -5,7 +5,7 @@
 #   mix scheduler MIX_T=4096, CPU_HT=0, CPU_SPIN_US=0, lazy vision, 8 HTTP slots.
 #
 # Usage:
-#   tools/nc/start-nemochonk-1m-fast.sh [config.json|lowram|dflash2|ternary|ternary-mtp]
+#   tools/nc/start-nemochonk-1m-fast.sh [config.json|nvfp4|lowram|dflash2|ternary|ternary-mtp]
 # Env overrides:
 #   NC_PORT=8080        HTTP port
 #   NC_CONFIG=/path     Config path (default: configs/nemochonk/nemochonk-nano-1m.json)
@@ -17,6 +17,7 @@ set -euo pipefail
 ROOT=/home/gopi/strata-deepseek4
 CONFIG_ARG="${1:-${NC_CONFIG:-$ROOT/configs/nemochonk/nemochonk-nano-1m.json}}"
 case "$CONFIG_ARG" in
+  nvfp4|nvfp4-fast) CONFIG="$ROOT/configs/nemochonk/nemochonk-nano-1m-nvfp4-fast.json" ;;
   lowram|low-ram) CONFIG="$ROOT/configs/nemochonk/nemochonk-nano-1m-lowram.json" ;;
   dflash2) CONFIG="$ROOT/configs/nemochonk/nemochonk-nano-1m-dflash2.json" ;;
   ternary) CONFIG="$ROOT/configs/nemochonk/nemochonk-ternary-flash-422b-1m.json" ;;
