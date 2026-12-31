@@ -173,5 +173,34 @@ Tested pushing **8 trunk layers (`L32..39`) + 3 DSpark drafter blocks (`L40–42
 
 1. **1 Gbps Ethernet is never the bottleneck even at `52.56 GB` (`11` offloaded layers):** Across all **40,757 prompt tokens + 976 generated tokens**, total LAN transfer was only **`175–178 MB`** (`225 ms` total send time = **`0.6 ms/round`**). Because YOCO skips `L21..39` for 99.6% of `32.3K` prefill, pure Windows NVMe SSD streaming still hit **`1,075.4 tok/s`** (within `0.4%` of RAM mode!).
 2. **Decode ceiling is purely remote VRAM + RAM capacity:** On a `16 GB` RTX 3080 + `31.4 GB` (`24.7 GB` free) laptop, `part39` (`15.1 GB`) keeps `L39` 100% in `408.6 GB/s` VRAM (`1,152 ms` total verify → `29.9 tok/s`), `part37` (`25.8 GB`) is the default **zero-SSD VRAM+RAM ceiling** (`11.6 GB` spill fits inside `12.7 GB` Windows RAM copy), `part36` (`31.1 GB`) is the strict max with `DS4_COPY_GB=17` (`17.0 GB` spill), and `part32` (`52.6 GB`) spills `~30 GB` onto the `2.44 GB/s` NVMe SSD (`36.8–48.0 s` verify → `11.7–14.0 tok/s`) while freeing **`-50 GiB` Linux RAM** for running oversized `260–300 GB` quants swap-free.
-3. **`+580–664 MB` Remote VRAM Fix (`src/ds4/ds4_model.cu`):** Skipping `away(l0.il)` layers when marking `srcs[].ckv` / `srcs[].ik` on `--part-serve` cuts remote GPU caches from **`0.97 GB → 0.39 GB`** (`part32`) and **`0.31 GB`** (`part39`), freeing **`+43 to +49` extra VRAM expert slots** on a 16 GB remote GPU (lifting `part39` `UD-Q2_K_XL` DSpark from `100/128` to `~112/128` in VRAM!). Also added explicit `--threads on` (required for GGUF `--part-serve` when `tp` falls back to `1`) and `-MmapExperts off|on|auto` + `-CopyGb` to `tools/ds4/start-ds4-1214-part39-win.ps1`.
+3. **`+580–664 MB` Remote VRAM Fix (`src/ds4/ds4_model.cu`):** Skipping `away(l0.il)` layers when marking `srcs[].ckv` / `srcs[].ik` on `--part-serve` cuts remote GPU caches from **`0.97 GB → 0.39 GB`** (`part32`/`part36`) and **`0.31 GB`** (`part39`), freeing **`+43 to +49` extra VRAM expert slots** on a 16 GB remote GPU (lifting `part39` `UD-Q2_K_XL` DSpark from `100/128` to `~112/128` in VRAM!). Also added explicit `--threads on` (required for GGUF `--part-serve` when `tp` falls back to `1`), `--prefill-chunk 8384`, `--vision off`, `DS4_RECENT_SCORE=1`, `DS4_DRAFT_PRIOR=0.05`, `DS4_FLOW_COPY_DMA=1`, and `-MmapExperts off|on|auto` + `-CopyGb` to `tools/ds4/start-ds4-1214-part39-win.ps1`.
+
+---
+
+## New All-Time Decode Record (`2026-12-31`): `31.14 GB` (`--part-from 36`, `L36..39` + DSpark + Head) — **`26.50 tok/s` 5-Test Avg!**
+
+Combining the **`+580 MB` remote VRAM cache fix** (`0.97 → 0.39 GB`, giving RTX 3080 **`11.21 GB`** of expert VRAM = `131–147` slots/layer on `L36..39` + `64/128` DSpark) with the symmetric **`11 / 7 / 7 / 11`** Linux 4-GPU split (`DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,9@3` = **`901` Linux static VRAM experts + `144` `KV_GROW`**, **`1,519` total static VRAM experts across 5 GPUs — `3.2×` Solo!**) and zero DSpark taps over Ethernet (`-30%` decode wire traffic) achieved a **new all-time 6/6 average decode record** while saving **`-28.7 GiB` Linux RAM**:
+
+| Metric / Test (`PF / DEC tok/s`) | Solo 4-GPU *(Tier A)* | `part39` (`R6`) | **`part36` v1 (`-CopyGb 17`, 8C)** | **`part36` v2 (`-CopyGb 12` Pinned DMA, 12T SMT)** |
+| :--- | :---: | :---: | :---: | :---: |
+| `warmup` (`38t / 16t`) | `25.8 / 25.57` | `29.4 / 18.81` | `26.5 / 20.47` *(sha `b2b3761d22bf`)* | `28.0 / 19.72` |
+| `code_256` (`78t / 256t`) | `36.5 / 23.75` | `20.7 / 20.44` | **`17.9 / 24.83`** | `17.8 / 24.53` |
+| `reason_256` (`122t / 256t`) | `63.2 / 26.26` | `59.5 / 25.96` | **`45.7 / 27.02`** | `46.7 / 26.65` |
+| **`prefill4k_128` (`8.1K / 128t`)** | `724.1 / 27.11` | `717.0 / 29.94` | **`689.6 / 28.85`** | `668.8 / 28.47` |
+| `warm_code_256` (`78t / 256t`) | `52.2 / 25.98` | `50.5 / 19.52` | `40.6 / 25.22` | **`40.2 / 25.95` (`+0.73`!)** |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,290.5 / 25.37` | `1,244.6 / 26.38` | **`1,157.3 / 26.59`** *(exact Solo sha `3fa2b46618e2`!)* | **`1,149.1 / 26.59`** *(exact tie!)* |
+| **5-Test Avg Decode** | `25.69 tok/s` | `24.45 tok/s` | **`26.50 tok/s` (ALL-TIME RECORD!)** | **`26.44 tok/s`** *(`9.45 GiB` free Win RAM!)* |
+| **Linux Peak RSS / `VmSwap`** | `195.0 GiB` / `0M` | `189.3 GiB` / `0M` | **`166.6 GiB` (`-28.4 GiB`) / `0M`** | **`166.3 GiB` (`-28.7 GiB`) / `0M`** |
+| **Windows Free RAM / Commit** | — | — | `3.89 GiB` free / `33.88 GiB` *(unpinned)* | **`9.45 GiB` free / `28.73 GiB` (`12.0 GB` PINNED!)** |
+| **Windows Verify Windows / Rounds** | — | `1.15 s` | `364 rnds` / `46.5 ms/rnd` | **`5.79 s` Win verify**, `359 rnds` (`-5`!), `81.5%` 32K DSpark |
+| **1 Gbps Wire Sent (All 6 Tests)** | — | `~0.28 ms/rnd` | **`175.1 MB` (`224 ms` total send!)** | **`175.1 MB` (`225 ms` total send!)** |
+
+### Windows WDDM Pinning & Thread Findings (`32 GB` Windows Laptop)
+- **Exact WDDM `cudaHostRegister` pinning ceiling = `-CopyGb 12`:** `-CopyGb 14` hit WDDM's `~14 GB` locked-memory ceiling, `-CopyGb 13` triggered `MAYA_DS4_PIN_ROOM_GB`, and **`-CopyGb 12` pinned `12.0 GB` in `0.4 s` cleanly** — cutting prompt read wait by **`-7.0%` to `-21.5%`** across every prompt (`78t: 539 → 423 ms`, `122t: 616 → 500 ms`, `8.1K: 716 → 666 ms`, `warm 78t: 411 → 348 ms`, `32.3K: 874 → 736 ms`, `0.0 GB` unbuffered NVMe reads!) while freeing **`+5.56 GiB`** Windows RAM (`3.89 → 9.45 GiB`).
+- **Keep default `8` physical cores (`-CpuThreads 8`, `cores` mode):** Enabling `MAYA_DS4_CPU_LANE=smt` (`12` threads) caused Windows spin-preemption spikes (`31.1 ms` on `IQ2_XXS`, lower calibrated BW `19.2` vs `23.8 GB/s`). The cleanest Windows `part36` launch is:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File tools\ds4\start-ds4-1214-part39-win.ps1 `
+    -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 36 -DraftVram 64 -CopyGb 12 -CpuThreads 8
+  ```
+
 

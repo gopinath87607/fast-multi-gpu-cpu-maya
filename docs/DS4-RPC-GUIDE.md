@@ -134,7 +134,7 @@ ds4 pool: part server on port 50052, layers 39-39, the head and the drafter
 | **16 GB** *(any RAM — fastest)* | **`39`** | `15.1 / 13.0 GB` | `100–112` / **`128`** | `off` | `MAYA_MIXED_FRONT=39`, `DS4_SPLIT=5,5,5,6,6@0,3@1,3@2,7@3` *(default in `rpc39.json`)* |
 | **24 GB** *(or 16 GB + 32 GB RAM)* | `38` | `20.4 / 18.2 GB` | `128` / `128` | `off` | `MAYA_MIXED_FRONT=38`, `DS4_SPLIT=5,5,5,6,6@0,3@1,2@2,7@3` |
 | **32 GB** *(or 16 GB + 32 GB RAM, `-18 GiB` Linux RAM)* | `37` | `25.8 / 23.4 GB` | `64–128` | `off` | `MAYA_MIXED_FRONT=37`, `DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,7@3` |
-| **16 GB + 32 GB RAM** *(max zero-SSD with `-CopyGb 17`)* | `36` | `31.1 / 28.6 GB` | `64` | `off` | `MAYA_MIXED_FRONT=36`, `DS4_SPLIT=5,5,5,6,5@0,2@1,2@2,10@3` |
+| **16 GB + 32 GB RAM** *(NEW **`26.50 tok/s`** 5-test avg record, `-28.7 GiB` Linux RAM; use `-CopyGb 12 -CpuThreads 8` for WDDM pinned DMA)* | **`36`** | `31.1 / 28.6 GB` | `64` | `off` | `MAYA_MIXED_FRONT=36`, `DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,9@3` *(see `rpc36.json` & `start-ds4-1214-q2kxl-1m-rpc36.sh`)* |
 | **16 GB + NVMe SSD** *(deep `-50 GiB` Linux RAM relief)* | `32` | `52.6 / 49.0 GB` | `64` | `off` or `on` | `MAYA_MIXED_FRONT=32`, `DS4_SPLIT=5,5,5,6,4@0,2@1,2@2,11@3` *(see `rpc32.json` & `start-ds4-1214-q2kxl-1m-rpc32.sh`)* |
 
 *(Build from latest `main` to include the `+580–664 MB` `--part-serve` cache VRAM recovery — drops remote caches from `0.97 GB` → `0.31–0.39 GB` for `+43–49` extra VRAM experts — and explicit `--threads on` for GGUF part servers.)*

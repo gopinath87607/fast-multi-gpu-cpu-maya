@@ -1,15 +1,18 @@
 ﻿# Tuned Windows 16 GB+ GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
 # for DeepSeek-V4.1-Flash (auto-detects GGUF UD-Q2_K_XL vs EXL3 2.9bpw from ds4.txt!).
-#   - Default --part-from 39: Layer 39 (384/384 100% host-free in VRAM) + 100/128 DSpark experts
-#     in VRAM + LM head + Markov head + verified lossless decode fusions/TC/Q8-Markov.
+#   - --part-from 39 (15.1 GB): Layer 39 (384/384 host-free in VRAM) + 100-112/128 DSpark in VRAM
+#   - --part-from 36 (31.1 GB, NEW 26.50 tok/s 5-test avg record on 32 GB Windows):
+#       -PartFrom 36 -DraftVram 64 -CopyGb 12 -CpuThreads 8
+#       (11.2 GB VRAM + 12.0 GB WDDM-pinned RAM DMA, 0.0 GB unbuffered SSD reads, 9.45 GiB free Win RAM)
 #
 # Pre-sliced ~25 GB weights on HuggingFace (each supports --part-from 39, 38, or 37):
 #   UD-Q2_K_XL (GGUF): hf download gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37 --local-dir C:\maya-part37
 #   EXL3 2.9bpw:       hf download gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37 --local-dir C:\maya-part37-29bpw
 #
 # Pairs with Linux front launchers:
-#   UD-Q2_K_XL:  tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
-#   EXL3 2.9bpw: tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part39): tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part36): tools/ds4/start-ds4-1214-q2kxl-1m-rpc36.sh <WIN_IP>:50052
+#   EXL3 2.9bpw:         tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh <WIN_IP>:50052
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 param(
@@ -23,6 +26,10 @@ param(
     [int]$MaxContext = 1048576,
     [int]$DraftVram = 100,
     [int]$CpuThreads = 8,
+    [ValidateSet("", "cores", "pcores", "node", "smt")]
+    [string]$CpuLane = "",
+    [int]$PrefillChunk = 8384,
+    [double]$DraftPrior = 0.05,
     [int]$DecodeTrim = -1,
     [ValidateSet("off", "on", "auto")]
     [string]$MmapExperts = "off",
@@ -84,11 +91,19 @@ if ($DecodeTrim -lt 0) {
 #   - Only 84 cold DSpark experts (~1.58 GB total) stay in Windows RAM (--mmap-experts off)
 $env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 $env:DS4_DRAFT_VRAM = "$DraftVram"
+$env:DS4_DRAFT_PRIOR = "$DraftPrior"
 $env:DS4_DSPARK_CONF = "0.60"
 $env:DS4_MARKOV_Q8 = "1"
 $env:DS4_MARKOV_MARGIN = "12.0"
 $env:DS4_RECENT = "32"
 $env:DS4_RECENT_FIT = "2"
+$env:DS4_RECENT_SCORE = "1"
+$env:DS4_FLOW_COPY_DMA = "1"
+if (-not [string]::IsNullOrWhiteSpace($CpuLane)) {
+    $env:MAYA_DS4_CPU_LANE = "$CpuLane"
+} else {
+    Remove-Item Env:MAYA_DS4_CPU_LANE -ErrorAction SilentlyContinue
+}
 $env:DS4_HC_STREAM = "0"
 $env:MAYA_DS4_ATTN_OL = "1"
 $env:DS4_HC_FUSE = "2"
@@ -119,7 +134,8 @@ $argsList = @(
     "--gpus", "$Gpu",
     "--max-context", "$MaxContext",
     "--reserve-mib", "$ReserveMiB",
-    "--cpu-threads", "$CpuThreads",
+    "--prefill-chunk", "$PrefillChunk",
+    "--vision", "off",
     "--mmap-experts", "$MmapExperts",
     "--threads", "on",
     "--dspark-conf", "0.60",
@@ -127,6 +143,9 @@ $argsList = @(
     "--part-from", "$PartFrom",
     "--verbose"
 )
+if ($CpuThreads -gt 0) {
+    $argsList += @("--cpu-threads", "$CpuThreads")
+}
 
 if (Test-Path $Profile) {
     $argsList += @("--expert-profile", $Profile, "--profile-readonly")
