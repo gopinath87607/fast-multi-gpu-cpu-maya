@@ -6751,6 +6751,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         opt_hints_init();
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
+        prefill_recent_boot();
         reset();
         blas_warm_start();
         p2p_place();
@@ -11281,12 +11282,19 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 if (recent_score_mode() > 0) {
                     l.rc_score.assign((size_t) l.n_exp, 0.0f);
                     const size_t pbase = (size_t) l.il * (size_t) g.n_exp;
-                    if (pbase + (size_t) l.n_exp <= prof_load.size()) {
+                    if (!l.mtp && pbase + (size_t) l.n_exp <= prof_load.size()) {
                         uint32_t pmax = 0u;
                         for (int e = 0; e < l.n_exp; ++e) pmax = std::max(pmax, prof_load[pbase + (size_t) e]);
                         if (pmax > 0u) {
                             const float inv = 1.0f / (float) pmax;
                             for (int e = 0; e < l.n_exp; ++e) l.rc_score[(size_t) e] = (float) prof_load[pbase + (size_t) e] * inv;
+                        }
+                    } else if (l.heat.size() >= (size_t) l.n_exp) {
+                        float hmax = 0.0f;
+                        for (int e = 0; e < l.n_exp; ++e) hmax = std::max(hmax, l.heat[(size_t) e]);
+                        if (hmax > 0.0f) {
+                            const float inv = 1.0f / hmax;
+                            for (int e = 0; e < l.n_exp; ++e) l.rc_score[(size_t) e] = l.heat[(size_t) e] * inv;
                         }
                     }
                 }
@@ -17506,6 +17514,101 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
             } else {
                 std::fprintf(stderr, "ds4: TopicPrior skipped (%s): %s\n", tp_file, terr.c_str());
             }
+        }
+    }
+
+    // Pre-fill empty built-in recent VRAM slots (including DSpark DS4_DRAFT_RECENT and part-server layers where
+    // DS4_KV_GROW is off) with the next-hottest profile experts at boot so cold prompts suffer zero warmup dip
+    // while still adapting live via DS4_RECENT_SCORE / LRU. Opt-out via DS4_RECENT_PREFILL=0.
+    void prefill_recent_boot() {
+        const char* env_p = ds4_env("DS4_RECENT_PREFILL");
+        if (env_p != nullptr && std::atoi(env_p) == 0) return;
+        if (recent_n <= 0 && draft_recent_n <= 0) return;
+        const double t0 = now_ms();
+        int orig_dev = 0;
+        const bool has_dev = cudaGetDevice(&orig_dev) == cudaSuccess;
+        std::vector<uint8_t> touched(devs.size(), 0);
+        int filled = 0, filled_mtp = 0, total_slots = 0;
+        tick_begin();
+        unsigned now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (now == 0u) now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+        for (Layer& l : L) {
+            if (away(l.il) || (l.mtp && draft_recent_n <= 0) || l.rc_n <= 0 || l.rc_pin == nullptr || !l.maddr.empty())
+                continue;
+            const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
+            std::vector<int> empty_sl;
+            for (int ri = 0; ri < n0; ++ri) {
+                if (l.rc_exp[(size_t) ri] < 0 && l.rc_fill[(size_t) ri] < 0 && l.rc_land[(size_t) ri] < 0)
+                    empty_sl.push_back(ri);
+            }
+            if (empty_sl.empty()) continue;
+            total_slots += (int) empty_sl.size();
+            std::vector<int> exps;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0 || e == l.sw_in || helper_owned(l, e)) continue;
+                const bool has_ram = l.lay.fmt == gg::kFmtMXFP4
+                                         ? ((copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0) ||
+                                            pk.at(l.mx_file[0], 0) != nullptr)
+                                         : ((size_t) e < l.hh.size() && !l.hh[(size_t) e].empty() && l.hh[(size_t) e][0] != nullptr);
+                if (!has_ram) continue;
+                exps.push_back(e);
+            }
+            if (exps.empty()) continue;
+            const size_t pbase = (size_t) l.il * (size_t) g.n_exp;
+            const bool has_prof = !l.mtp && pbase + (size_t) l.n_exp <= prof_load.size();
+            std::stable_sort(exps.begin(), exps.end(), [&](int a, int b) {
+                const float ha = (size_t) a < l.heat.size() ? l.heat[(size_t) a] : 0.0f;
+                const float hb = (size_t) b < l.heat.size() ? l.heat[(size_t) b] : 0.0f;
+                if (ha != hb) return ha > hb;
+                if (has_prof) {
+                    const uint32_t pa = prof_load[pbase + (size_t) a], pb = prof_load[pbase + (size_t) b];
+                    if (pa != pb) return pa > pb;
+                }
+                return a < b;
+            });
+            const size_t take = std::min(empty_sl.size(), exps.size());
+            std::string err;
+            for (size_t k = 0; k < take; ++k) {
+                const int ri = empty_sl[k], e = exps[k];
+                bool ok = true;
+                for (int m = 0; m < l.nm && ok; ++m) {
+                    const Layer& x = member(l, m);
+                    if (cudaSetDevice(devs[(size_t) x.dev].id) != cudaSuccess) { ok = false; break; }
+                    touched[(size_t) x.dev] = 1;
+                    if (!stream_expert(l, m, e, sat(l, x, rc_slot(l, ri), unit(x)), 0, err)) ok = false;
+                }
+                if (!ok) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                l.slot[(size_t) e] = rc_slot(l, ri);
+                l.rc_exp[(size_t) ri] = e;
+                l.rc_stamp[(size_t) ri] = now;
+                if (l.nm == 1) set_vm(l, e, rc_slot(l, ri));
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
+                    tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) ri * l.nm + m]);
+                    if (rh_follows(x, e)) {
+                        tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + e));
+                        tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) ri * l.nm + m]);
+                    }
+                }
+                ++filled;
+                if (l.mtp) ++filled_mtp;
+            }
+        }
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (!touched[di]) continue;
+            cudaSetDevice(devs[di].id);
+            (void) cudaStreamSynchronize(0);
+        }
+        kg_sync_upd(false);
+        if (has_dev) cudaSetDevice(orig_dev);
+        if (filled > 0 && o.verbose) {
+            std::fprintf(stderr,
+                         "ds4: pre-filled %d/%d built-in recent VRAM slots at load (%d DSpark) in %.0f ms\n",
+                         filled, total_slots, filled_mtp, now_ms() - t0);
         }
     }
 

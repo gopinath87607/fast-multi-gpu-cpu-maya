@@ -81,7 +81,10 @@
     "STRATA_NC_MIX_T": "4096",
     "STRATA_NC_CPU_HT": "0",
     "STRATA_NC_CPU_SPIN_US": "0",
-    "STRATA_NC_CPU_MXFP4_Q8": "0"
+    "STRATA_NC_CPU_MXFP4_Q8": "0",
+    "STRATA_NC_HEAD2": "1",
+    "STRATA_NC_ROUTE_PRED": "1",
+    "STRATA_NC_ODIRECT": "1"
   },
   "lib_dirs": [
     "/usr/local/cuda-13.2/lib64",
