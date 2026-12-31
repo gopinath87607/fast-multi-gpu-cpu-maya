@@ -4,7 +4,8 @@
 Charts produced:
   1. docs/ds4-quant-overview.svg      — Quant sizes, decode speeds, and winning flag recipes
   2. docs/ds4-prefill-short-long.svg  — Short (78..3K) & medium/long (8K..450K) prefill curves + flag impact
-  3. docs/ds4-q2kxl-evolution.svg     — UD-Q2_K_XL M0->M18 lossless journey & verify-round latency (T=1..6)
+  3. docs/ds4-q2kxl-evolution.svg     — UD-Q2_K_XL M0->M18->5-GPU RPC v2 lossless journey & round latency (T=1..6)
+  4. docs/ds4-5gpu-rpc-benchmarks.svg — 5-GPU 1 Gbps Ethernet RPC (Linux 4x GPU + Win RTX 3080) & Protocol v2
 
 Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 """
@@ -169,30 +170,35 @@ def build_quant_overview() -> str:
     out.append(f'<text x="{pl_x0 + pl_w - 4}" y="{y30 - 4:.1f}" class="valsm" fill="{C_PINK}" text-anchor="end">30 tok/s ref (T=3..6 rounds hit 33–47 tok/s)</text>')
 
     decode_groups = [
-        ("EXL3 1.60bpw", "110 GB", [
+        ("EXL3 1.60bpw", "110 GB (4-GPU)", [
             (24.86, C_CYAN, "24.9"),
             (31.04, C_EMERALD, "31.0*"),
             (23.99, C_AMBER, "24.0"),
         ]),
-        ("UD-Q2_K_XL (P3)", "186 GB", [
-            (24.85, C_CYAN, "24.9"),
-            (28.71, C_EMERALD, "28.7"),
+        ("UD-Q2_K_XL 5-GPU", "186 GB (RPC v2)", [
+            (26.23, C_CYAN, "26.2"),
+            (30.49, C_EMERALD, "30.5"),
+            (28.01, C_AMBER, "28.0"),
+        ]),
+        ("UD-Q2_K_XL Solo", "186 GB (4-GPU)", [
+            (25.98, C_CYAN, "26.0"),
+            (29.75, C_EMERALD, "29.8"),
             (26.40, C_AMBER, "26.4"),
         ]),
-        ("EXL3 2.9bpw (3C)", "199 GB", [
-            (20.59, C_CYAN, "20.6"),
+        ("EXL3 2.9bpw", "199 GB (4-GPU)", [
+            (23.28, C_CYAN, "23.3"),
             (24.95, C_EMERALD, "25.0"),
             (24.91, C_AMBER, "24.9"),
         ]),
-        ("UD-IQ3_XXS", "~235 GB", [
+        ("UD-IQ3_XXS", "~235 GB (4-GPU)", [
             (17.80, C_CYAN, "17.8"),
             (17.80, C_EMERALD, "17.8"),
             (15.00, C_AMBER, "15.0"),
         ]),
     ]
     gw = pl_w / len(decode_groups)
-    bw = 30
-    gap = 6
+    bw = 24
+    gap = 4
     for gi, (gname, gsize, bars) in enumerate(decode_groups):
         cx = pl_x0 + gw * (gi + 0.5)
         start_x = cx - (len(bars) * bw + (len(bars) - 1) * gap) / 2
@@ -207,11 +213,11 @@ def build_quant_overview() -> str:
 
     out.append(
         f'<text x="{qx + 18}" y="{qy + qh - 23}" class="axis">'
-        f'*1.60bpw 31.0 = warm code (24.9 cold); UD-Q2_K_XL 28.7 = cold reason_256 (26.0 avg5).</text>'
+        f'*1.60bpw 31.0 = warm code; UD-Q2_K_XL 5-GPU RPC v2 = 27.51 avg5 / 30.49 reason / 30.34 @8K / 28.01 @32K.</text>'
     )
     out.append(
         f'<text x="{qx + 18}" y="{qy + qh - 9}" class="axis">'
-        f'Long-ctx: 1.60bpw @121K (24.0), UD-Q2_K_XL @32K (26.4), 2.9bpw @450K (24.9), IQ3_XXS @474K+ (15.0).</text>'
+        f'Long-ctx: 1.60bpw @121K (24.0), Q2_K_XL 5-GPU @32K (28.0) / Solo (26.4), 2.9bpw @450K (24.9), IQ3 @474K+ (15.0).</text>'
     )
 
     # ---- Panel C (Bottom Full Width): Exact Winning Flag Recipes per Quant ----
@@ -222,18 +228,18 @@ def build_quant_overview() -> str:
 
     recipes = [
         (
-            "GGUF UD-Q2_K_XL (186 GB)  —  24.85 code · 28.71 peak · 26.04 avg5 · 687–723 PF @ 8.1K · 1,196–1,214 PF @ 32.3K",
+            "GGUF UD-Q2_K_XL (186 GB)  —  Solo 25.69 avg5 / 1,291 PF @32K  ·  5-GPU RPC v2 (part37): 27.51 avg5 · 30.49 peak · 30.34 @8K · 28.01 @32K",
             C_EMERALD,
-            "Decode & Kernels: DS4_COPY_NUMA=2 DS4_MBIND_BIND=0 DS4_EXL3_LEND=3 DS4_EXL3_LEND_AUTO=1 DS4_RECENT=32 DS4_RECENT_FIT=2 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=1 DS4_IQ2XXS_FAST=0",
+            "Solo & RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_RECENT_FIT=2 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=1",
             "GPU TC & Fusions: DS4_Q8MV_TC=2 DS4_BF16_TC=1 DS4_HC_STREAM=0 MAYA_DS4_ATTN_OL=1 DS4_LATE_POST=1 DS4_HC_MIX_SPLIT=1 DS4_PUB_FOLD=1 DS4_ROUTE_WARP=1 DS4_INDEX_TC=1 DS4_DECODE_TRIM=15",
-            "Stream & Prefill: DS4_EXL3_STREAM=2 (CE=0,LAZY=1,FP16=1,SAIL=1,PEER=1,1,1,1) PREFETCH=2,1,1,2 (MIN_TOK=2,READY_ONLY=1) CHUNK_AUTO=1 (PG=1,MIN=1024) PREFILL_CPU_MAX_T=8384 FAT_RING=4096",
+            "5-GPU RPC v2:     --remote-part 10.0.0.2:50052 MAYA_MIXED_FRONT=37 DS4_POOL_TRIM=1 DS4_POOL_BF16=1 (87 MB wire, 63 ms send!) + Win RTX 3080 -PartFrom 37 -CopyGb 12 -CpuThreads 8",
         ),
         (
-            "EXL3 2.9bpw (199 GB)  —  20.59 code · 24.95 reasoning · 426–522 PF @ 8–10K · 1,365 PF @ 100K · 1,170 PF / 24.91 dec @ 450K",
+            "EXL3 2.9bpw (199 GB)  —  20.59 code · 24.95 reasoning · 544 PF @ 8.1K · 1,112 PF @ 32.3K · 1,365 PF @ 100K · 1,170 PF / 24.91 dec @ 450K",
             C_AMBER,
-            "Placement & RAM:   --reserve-mib 450  DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3  DS4_SPLIT_CYCLIC=1  DS4_PACKED_INTERLEAVE=3  DS4_MBIND_BIND=0  DS4_EXL3_LEND=3  DS4_RECENT=32  DS4_RECENT_FIT=2",
-            "Stream & Drafter:  DS4_EXL3_STREAM=2 (AUTO=1, CE=0, FP16=1, SAIL=1, PEER_MAX=2,1,1,2)  DS4_EXL3_PREFETCH=2,1,1,2  DS4_MARKOV_MARGIN=12.0  MAYA_DS4_DRAFT_VRAM=32  --dspark-conf 0.60  DS4_HUSH=1",
-            "CPU & Prefill:     MAYA_EXL3_AVX2_SHUF=1  DS4_CPU_W16=1  MAYA_DS4_PREFILL_CPU=1  DS4_PREFILL_CPU_SORT=1  DS4_PREFILL_CPU_CHEAP=1  DS4_CHUNK_MIN=64  DS4_YOCO_MIN=1  DS4_YOCO_CUT_ROWS=1",
+            "Placement & RAM:   --reserve-mib 450  DS4_SPLIT=5,5,5,6,5@0,3@1,3@2,8@3  DS4_SPLIT_CYCLIC=1  DS4_PACKED_INTERLEAVE=2  DS4_KV_GROW=1 (+154 slots)  DS4_COPY_ROOM=1  ARENA_THP=0",
+            "Stream & Drafter:  DS4_EXL3_STREAM=2 (AUTO=1, CE=0, FP16=1, SAIL=1, PEER_MAX=2,1,1,2)  DS4_EXL3_PREFETCH=2,1,1,2  DS4_MARKOV_MARGIN=12.0  MAYA_DS4_DRAFT_VRAM=32  --dspark-conf 0.60",
+            "RPC & Prefill:     24.8 GB HF RPC slice fits L39 + ALL 384/384 DSpark 100% in 16 GB VRAM (13.8s load!) · MAYA_EXL3_AVX2_SHUF=1 DS4_CPU_W16=1 CHUNK_AUTO=1 PREFILL_CPU_CHEAP=1",
         ),
         (
             "EXL3 1.60bpw (110 GB)  —  24.86–31.04 code · 24.89 prose · 1,101 PF @ 21.2K · 1,678 PF @ 93.5K · 1,778 PF / 23.99 dec @ 121.3K",
@@ -423,9 +429,9 @@ def build_prefill_scaling() -> str:
 
     # Verified curves
     s_160 = [(21200, 1101.0), (93500, 1678.0), (121300, 1777.9)]
-    s_q2_p3 = [(8136, 722.9), (32305, 1214.3)]
+    s_q2_p3 = [(8136, 730.3), (32305, 1290.5), (116000, 1850.0), (349000, 1723.0)]
     s_q2_p2 = [(8136, 482.6), (32305, 1166.6)]
-    s_29 = [(8136, 426.4), (10000, 521.6), (21200, 749.9), (100000, 1365.0), (150000, 1031.0), (450000, 1169.9)]
+    s_29 = [(8136, 544.4), (21200, 749.9), (32305, 1112.3), (100000, 1365.0), (150000, 1031.0), (450000, 1169.9)]
     s_iq3 = [(248000, 832.8)]
 
     for pts, col, w_px, dash in [
@@ -442,18 +448,20 @@ def build_prefill_scaling() -> str:
     annotations = [
         # 1.60bpw
         (21200, 1101.0, C_CYAN, "1,101", -16, -10),
-        (93500, 1678.0, C_CYAN, "1,678", -18, -10),
-        (121300, 1777.9, C_CYAN, "1,778", 22, -8),
-        # UD-Q2_K_XL P3
-        (8136, 722.9, C_EMERALD, "687–723 (+50%)", 46, -11),
-        (32305, 1214.3, C_EMERALD, "1,196–1,214", 48, 4),
+        (93500, 1678.0, C_CYAN, "1,678", -20, 14),
+        (121300, 1777.9, C_CYAN, "1,778", 22, 14),
+        # UD-Q2_K_XL Tier A + 5-GPU RPC
+        (8136, 730.3, C_EMERALD, "730 (+51%)", 42, -11),
+        (32305, 1290.5, C_EMERALD, "1,291", 26, -10),
+        (116000, 1850.0, C_EMERALD, "1,850 (116K)", 0, -10),
+        (349000, 1723.0, C_EMERALD, "1,723 (349K)", -6, -10),
         # UD-Q2_K_XL P2
-        (8136, 482.6, C_TEAL, "483 (M10)", 38, -11),
+        (8136, 482.6, C_TEAL, "483 (M10)", 38, 13),
         (32305, 1166.6, C_TEAL, "", 0, 0),
-        # EXL3 2.9bpw
-        (8136, 426.4, C_AMBER, "426", 18, 13),
-        (10000, 521.6, C_AMBER, "", 0, 0),
+        # EXL3 2.9bpw v4
+        (8136, 544.4, C_AMBER, "544", 18, -9),
         (21200, 749.9, C_AMBER, "750", 16, 13),
+        (32305, 1112.3, C_AMBER, "1,112", 24, 13),
         (100000, 1365.0, C_AMBER, "1,365", 10, -10),
         (150000, 1031.0, C_AMBER, "1,031", 18, 13),
         (450000, 1169.9, C_AMBER, "1,170", -12, -10),
@@ -485,11 +493,11 @@ def build_prefill_scaling() -> str:
         ),
         (
             "UD-Q2_K_XL · 32.3K Prompt",
-            "1,102 → 1,214 tok/s",
-            "+10.2% · -50% PCIe (154 GB)",
+            "1,102 → 1,291 tok/s",
+            "+17.1% · Tier A + KV_GROW + io_uring",
             C_TEAL,
-            1102.2, 1214.3, 1350.0,
-            ["DS4_FAT_RING=4096", "DS4_CHUNK_AUTO=1", "MAYA_IQ_DN_PAIR=1", "DS4_YOCO_FLOW=1"],
+            1102.2, 1290.5, 1350.0,
+            ["DS4_FAT_RING=4096", "DS4_KV_GROW=1 (+147)", "DS4_EG_IOURING=1", "DS4_RECENT_SCORE=1"],
         ),
         (
             "EXL3 2.9bpw · 1K Short Prompt",
@@ -540,14 +548,14 @@ def build_q2kxl_evolution() -> str:
     W, H = 1280, 796
     out = svg_header(
         W, H,
-        "DeepSeek-V4.1-Flash UD-Q2_K_XL — Lossless Optimization Journey (M0 → M18)",
-        "From 21.00 tok/s baseline to 26.04 avg5 / 28.71 peak decode (+36%) and 722.9 tok/s 8.1K prefill (+50%) — 100% bit-exact & VmSwap = 0 MiB",
+        "DeepSeek-V4.1-Flash UD-Q2_K_XL — Optimization Journey (M0 → Solo Tier A → 5-GPU RPC v2)",
+        "From 21.00 tok/s baseline to 27.51 avg5 / 30.49 peak decode (+45%) and 1,291 tok/s 32.3K prefill — 87 MB wire & VmSwap = 0 MiB",
     )
 
-    # ---- Panel A (Top-Left): Decode & Peak Progression M0 -> M18 ----
+    # ---- Panel A (Top-Left): Decode & Peak Progression M0 -> RPC37 v2 ----
     ax, ay, aw, ah = 28, 86, 626, 444
     out.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{CARD}" stroke="{BORDER}"/>')
-    out.append(f'<text x="{ax + 18}" y="{ay + 28}" class="h2">Decode &amp; 8.1K Prefill Milestone Progression (M0 → M18)</text>')
+    out.append(f'<text x="{ax + 18}" y="{ay + 28}" class="h2">Decode Milestone Progression (M0 → Solo Tier A → 5-GPU RPC v2)</text>')
     out.append(f'<text x="{ax + 18}" y="{ay + 46}" class="lbl">5-prompt mean decode (bars), peak prompt decode (diamond), and EXL3 2.9bpw reference</text>')
 
     # Legend
@@ -577,11 +585,11 @@ def build_q2kxl_evolution() -> str:
     milestones = [
         ("M0", "Baseline", 21.00, 21.90, "949 slots", C_SLATE),
         ("M3", "+Lend/Rec", 24.72, 27.29, "1,864 slots", "#38bdf8"),
-        ("M4", "+CE PF", 24.99, 26.14, "NH=2 PF", "#2dd4bf"),
         ("M8", "+AVX2 IQ", 24.99, 27.62, "F16C+Swap", "#22d3ee"),
         ("M10", "+Peers+DN", 25.69, 27.69, "7.2 GB/s", C_TEAL),
-        ("M16", "+TC+Fuse", 26.04, 28.71, "687 PF 8K", C_EMERALD),
-        ("M18", "Final P3", 25.33, 28.29, "FAT_RING", "#10b981"),
+        ("M16", "Solo TierA", 26.04, 29.75, "1,291 PF", "#10b981"),
+        ("RPC36", "5-GPU v1", 26.50, 28.85, "-28.4G RAM", "#60a5fa"),
+        ("RPC37", "5-GPU v2", 27.51, 30.49, "87MB BF16", C_EMERALD),
     ]
     mw = pw / len(milestones)
     bw = 38
@@ -608,11 +616,11 @@ def build_q2kxl_evolution() -> str:
     out.append(f'<rect x="{ax + 18}" y="{ay + 394}" width="{aw - 36}" height="38" rx="6" fill="{SUBCARD}" stroke="{GRID}"/>')
     out.append(
         f'<text x="{ax + 28}" y="{ay + 410}" class="lbl">'
-        f'<tspan fill="{C_EMERALD}" font-weight="700">8.1K PF:</tspan> M10 482.6 → M15 <tspan fill="{C_EMERALD}" font-weight="700">722.9 tok/s</tspan> (+49.8%) · 32.3K: <tspan fill="{C_CYAN}" font-weight="700">1,196–1,214 tok/s</tspan>.</text>'
+        f'<tspan fill="{C_EMERALD}" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="{C_CYAN}" font-weight="700">5-GPU RPC v2:</tspan> 27.51 avg5 · 30.34 @8K · 30.49 reason · 28.01 @32K.</text>'
     )
     out.append(
         f'<text x="{ax + 28}" y="{ay + 425}" class="axis">'
-        f'M16 &amp; M18 share the same Phase 3 decode stack (dual-acc IQ3 + Q8MV_TC=2 + ATTN_OL=1 + fusions).</text>'
+        f'Protocol v2 TRIM+BF16+IDLE_SETTLE cuts wire 175.4 → 87.0 MB (63 ms total send) &amp; saves -23 GiB Linux RAM.</text>'
     )
 
     # ---- Panel B (Top-Right): Verify Round Latency (T=1..6, ms/round) ----
@@ -724,12 +732,185 @@ def build_q2kxl_evolution() -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Chart 4: 5-GPU 1 Gbps Ethernet RPC (Linux 4x GPU + Windows RTX 3080 16 GB)
+# ---------------------------------------------------------------------------
+def build_5gpu_rpc() -> str:
+    W, H = 1280, 868
+    out = svg_header(
+        W, H,
+        "DeepSeek-V4.1-Flash UD-Q2_K_XL — 5-GPU 1 Gbps Ethernet RPC & Protocol v2",
+        "Cross-OS Linux 4x GPU (40 GB) + Windows ROG Flow RTX 3080 16 GB Mobile over plain 1 Gbps LAN (1M ctx, VmSwap = 0 MiB)",
+    )
+
+    # ---- Panel A (Top-Left): Split & Protocol Decode Comparison + Linux RAM Saved ----
+    ax, ay, aw, ah = 28, 86, 650, 424
+    out.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{CARD}" stroke="{BORDER}"/>')
+    out.append(f'<text x="{ax + 18}" y="{ay + 28}" class="h2">Decode Throughput &amp; Linux RAM Relief Across RPC Splits</text>')
+    out.append(f'<text x="{ax + 18}" y="{ay + 46}" class="lbl">5-test mean decode (bars), peak prompt decode (diamond), and Linux Peak RSS saved vs Solo</text>')
+
+    lx = ax + 18
+    for lbl, col, step in [
+        ("5-Test Avg Decode (tok/s)", C_EMERALD, 182),
+        ("Peak Prompt Decode (tok/s)", C_PINK, 186),
+        ("Solo 4-GPU Ref (25.69)", C_AMBER, 0),
+    ]:
+        out.append(f'<rect x="{lx}" y="{ay + 56}" width="10" height="10" rx="2" fill="{col}"/>')
+        out.append(f'<text x="{lx + 15}" y="{ay + 65}" class="lbl">{esc(lbl)}</text>')
+        lx += step
+
+    px0, py0, pw, ph = ax + 46, ay + 86, aw - 66, 238
+    max_y = 34.0
+    for yv in (0, 5, 10, 15, 20, 25, 30):
+        yy = py0 + ph - (yv / max_y) * ph
+        out.append(f'<line x1="{px0}" y1="{yy:.1f}" x2="{px0 + pw}" y2="{yy:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        out.append(f'<text x="{px0 - 8}" y="{yy + 4:.1f}" class="axis" text-anchor="end">{yv}</text>')
+
+    ysolo = py0 + ph - (25.69 / max_y) * ph
+    out.append(f'<line x1="{px0}" y1="{ysolo:.1f}" x2="{px0 + pw}" y2="{ysolo:.1f}" stroke="{C_AMBER}" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.85"/>')
+    out.append(f'<text x="{px0 + pw - 2}" y="{ysolo - 5:.1f}" class="valsm" fill="{C_AMBER}" text-anchor="end">Solo 4-GPU: 25.69</text>')
+
+    splits = [
+        ("Solo 4G", "195.0G", 25.69, 27.11, "0G saved", C_SLATE),
+        ("part32", "SSD 52.6G", 11.66, 12.74, "-50.1G", "#64748b"),
+        ("part32", "RAM 52.6G", 13.99, 16.24, "-49.9G", "#475569"),
+        ("part39", "v1 15.1G", 24.45, 29.94, "-5.7G", C_CYAN),
+        ("part36", "v1 31.1G", 26.50, 28.85, "-28.4G", C_TEAL),
+        ("part37", "v2 trim", 26.71, 30.28, "-22.9G", "#10b981"),
+        ("part37", "v2 BF16", 27.51, 30.49, "-23.0G", C_EMERALD),
+    ]
+    sw = pw / len(splits)
+    bw = 42
+    pk_pts = []
+    for i, (s1, s2, avg5, pk, rss_lbl, col) in enumerate(splits):
+        cx = px0 + sw * (i + 0.5)
+        bh = (avg5 / max_y) * ph
+        by = py0 + ph - bh
+        out.append(f'<rect x="{cx - bw / 2:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="4" fill="{col}" fill-opacity="0.88"/>')
+        out.append(f'<text x="{cx:.1f}" y="{by + 16:.1f}" class="valsm" fill="#0f172a" text-anchor="middle">{avg5:.2f}</text>')
+        py_pk = py0 + ph - (pk / max_y) * ph
+        pk_pts.append((cx, py_pk, pk))
+        out.append(f'<text x="{cx:.1f}" y="{py0 + ph + 16}" class="h3" text-anchor="middle">{esc(s1)}</text>')
+        out.append(f'<text x="{cx:.1f}" y="{py0 + ph + 30}" class="axis" text-anchor="middle">{esc(s2)}</text>')
+        out.append(f'<text x="{cx:.1f}" y="{py0 + ph + 44}" class="valsm" fill="{C_CYAN if rss_lbl.startswith("-") else MUTED}" text-anchor="middle">{esc(rss_lbl)}</text>')
+
+    pstr = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pk_pts)
+    out.append(f'<polyline points="{pstr}" fill="none" stroke="{C_PINK}" stroke-width="2.0"/>')
+    for x, y, pk in pk_pts:
+        out.append(f'<polygon points="{x:.1f},{y - 5.2:.1f} {x + 5.2:.1f},{y:.1f} {x:.1f},{y + 5.2:.1f} {x - 5.2:.1f},{y:.1f}" fill="{C_PINK}" stroke="{CARD}" stroke-width="1"/>')
+        out.append(f'<text x="{x:.1f}" y="{y - 8:.1f}" class="valsm" fill="{C_PINK}" text-anchor="middle">{pk:.2f}</text>')
+
+    out.append(f'<rect x="{ax + 18}" y="{ay + 378}" width="{aw - 36}" height="34" rx="6" fill="{SUBCARD}" stroke="{GRID}"/>')
+    out.append(
+        f'<text x="{ax + 28}" y="{ay + 399}" class="lbl">'
+        f'<tspan fill="{C_EMERALD}" font-weight="700">part37 v2 BF16:</tspan> 27.51 avg5 (+1.82 vs Solo), 30.34 @8K, 30.49 reason, 28.01 @32K w/ PipeSpec, 100% pinned Win RAM!</text>'
+    )
+
+    # ---- Panel B (Top-Right): Protocol v2 Wire Traffic & Send Latency (6-Test Suite) ----
+    bx, by, bw2, bh = 696, 86, 556, 424
+    out.append(f'<rect x="{bx}" y="{by}" width="{bw2}" height="{bh}" rx="10" fill="{CARD}" stroke="{BORDER}"/>')
+    out.append(f'<text x="{bx + 18}" y="{by + 28}" class="h2">Protocol v2 Wire Compression &amp; 1 Gbps LAN Latency</text>')
+    out.append(f'<text x="{bx + 18}" y="{by + 46}" class="lbl">Full 6-test suite (40,757 prompt + 976 decode tokens) on part37 over 1 Gbps TCP</text>')
+
+    wire_rows = [
+        ("v1 FP32 Baseline", "92,192 B/row", 175.4, 226, "15.01s wait · 26.13 avg5", C_SLATE),
+        ("v2 trim + idle-settle", "84,000 B/row (bit-exact)", 157.5, 166, "14.83s wait · 26.71 avg5 (-26.5% send)", C_CYAN),
+        ("v2 trim + BF16 + settle", "43,040 B/row (-53.3%!)", 87.0, 63, "13.49s wait (-10.1%) · 27.51 avg5 (3.6× send!)", C_EMERALD),
+        ("v2 BF16 + PipeSpec", "PACE=1 · 1.29 ms/abort", 90.2, 69, "801ms ovl / 314ms abort · 28.01 @32K record!", C_VIOLET),
+    ]
+    bar_x = bx + 18
+    bar_w = bw2 - 36
+    max_mb = 200.0
+    max_ms = 260.0
+    ry = by + 70
+    for title, sub, mb, ms, note, col in wire_rows:
+        out.append(f'<rect x="{bar_x}" y="{ry}" width="{bar_w}" height="74" rx="7" fill="{SUBCARD}" stroke="{GRID}"/>')
+        out.append(f'<rect x="{bar_x}" y="{ry}" width="4" height="74" rx="2" fill="{col}"/>')
+        out.append(f'<text x="{bar_x + 14}" y="{ry + 18}" class="h3" fill="{col}">{esc(title)}</text>')
+        out.append(f'<text x="{bar_x + bar_w - 12}" y="{ry + 18}" class="axis" text-anchor="end">{esc(sub)}</text>')
+        # Wire MB bar
+        w1 = (mb / max_mb) * (bar_w - 175)
+        out.append(f'<text x="{bar_x + 14}" y="{ry + 36}" class="axis">Wire:</text>')
+        out.append(f'<rect x="{bar_x + 56}" y="{ry + 26}" width="{w1:.1f}" height="12" rx="3" fill="{col}" fill-opacity="0.88"/>')
+        out.append(f'<text x="{bar_x + 62 + w1:.1f}" y="{ry + 36}" class="valsm" fill="{col}">{mb:.1f} MB</text>')
+        # Send ms bar
+        w2 = (ms / max_ms) * (bar_w - 175)
+        out.append(f'<text x="{bar_x + 14}" y="{ry + 52}" class="axis">Send:</text>')
+        out.append(f'<rect x="{bar_x + 56}" y="{ry + 42}" width="{w2:.1f}" height="10" rx="3" fill="{C_AMBER}" fill-opacity="0.85"/>')
+        out.append(f'<text x="{bar_x + 62 + w2:.1f}" y="{ry + 51}" class="valsm" fill="{C_AMBER}">{ms} ms</text>')
+        out.append(f'<text x="{bar_x + 14}" y="{ry + 67}" class="axis">{esc(note)}</text>')
+        ry += 83
+
+    # ---- Panel C (Bottom): 3 Cards — Hardware Fit, Protocol v2 Stack, Turnkey Launch ----
+    vx, vy, vw, vh = 28, 526, 1224, 276
+    out.append(f'<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" rx="10" fill="{CARD}" stroke="{BORDER}"/>')
+    out.append(f'<text x="{vx + 18}" y="{vy + 28}" class="h2">5-GPU Split Architecture, Windows WDDM Findings &amp; Turnkey Commands</text>')
+    out.append(f'<text x="{vx + 18}" y="{vy + 46}" class="lbl">No 200 GB copy on the remote laptop — uses compact ~25 GB HuggingFace pre-sliced packs (UD-Q2_K_XL &amp; EXL3 2.9bpw)</text>')
+
+    c3 = [
+        (
+            "1. Why 1 Gbps Ethernet Never Bottlenecks",
+            C_CYAN,
+            [
+                "Linux (10.0.0.1): L0..36 on 4 GPUs (40G) + dual Xeon RAM",
+                "Win (10.0.0.2:50052): L37..39 + DSpark L40..42 + LM Head",
+                "YOCO skips L21..39 on 99.6% of prefill → 1,177 @32.3K",
+                "Protocol v2 BF16 cuts 40.7K traffic to 87 MB (63 ms!)",
+                "DSpark stays 75.2% (exact parity with FP32 75.1%)",
+                "+664 MB remote VRAM fix: caches 0.97 → 0.31 GB (+49)",
+            ],
+        ),
+        (
+            "2. Windows 16 GB GPU + 32 GB RAM Sweet Spot",
+            C_EMERALD,
+            [
+                "RTX 3080 16 GB (409 GB/s VRAM, PCIe Gen3 x8 6.67 GB/s)",
+                "WDDM cudaHostRegister ceiling on 32 GB RAM = -CopyGb 12",
+                "part37 (25.8G): 11.3G VRAM + 100% spill in pinned DMA",
+                "0 cold NVMe reads (-7%..-21.5% wait, 9.3 GiB RAM free)",
+                "8 physical cores (-CpuThreads 8) beats 12 SMT (0.40ms)",
+                "PipeSpec (opt-in): 1.29ms/abort (28×), 28.01 @32K rec",
+            ],
+        ),
+        (
+            "3. Turnkey Launch & Pre-Sliced HF Packs",
+            C_AMBER,
+            [
+                "HF Q2 (25.8G): gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37",
+                "HF 2.9 (24.8G): gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37",
+                "Win: tools\\ds4\\start-ds4-1214-part39-win.ps1 -PartFrom 37",
+                "     -DraftVram 80 -CopyGb 12 -CpuThreads 8",
+                "Lin: tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh 10.0.0.2:50052",
+                "Env: DS4_POOL_TRIM=1 DS4_POOL_BF16=1 DS4_POOL_IDLE_SETTLE=1",
+            ],
+        ),
+    ]
+    cw3 = (vw - 36 - 28) / 3
+    for i, (ct, col, lines) in enumerate(c3):
+        cx3 = vx + 18 + i * (cw3 + 14)
+        cy3 = vy + 60
+        out.append(f'<rect x="{cx3:.1f}" y="{cy3}" width="{cw3:.1f}" height="200" rx="7" fill="{SUBCARD}" stroke="{GRID}"/>')
+        out.append(f'<rect x="{cx3:.1f}" y="{cy3}" width="{cw3:.1f}" height="4" rx="2" fill="{col}"/>')
+        out.append(f'<text x="{cx3 + 12:.1f}" y="{cy3 + 24}" class="h3" fill="{col}">{esc(ct)}</text>')
+        for li, ln in enumerate(lines):
+            cls = "mono" if i == 2 else "lbl"
+            fs = ' style="font-size:8.6px"' if i == 2 and li < 2 else ""
+            out.append(f'<text x="{cx3 + 12:.1f}" y="{cy3 + 48 + li * 25}" class="{cls}"{fs}>• {esc(ln)}</text>')
+
+    out.extend(svg_footer(
+        W, H,
+        "Full logs & reproducible guide: docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md · docs/DS4-RPC-GUIDE.md · configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rpc37.json",
+    ))
+    return "\n".join(out)
+
+
 def main() -> None:
     os.makedirs(DOCS, exist_ok=True)
     files = {
         "ds4-quant-overview.svg": build_quant_overview(),
         "ds4-prefill-short-long.svg": build_prefill_scaling(),
         "ds4-q2kxl-evolution.svg": build_q2kxl_evolution(),
+        "ds4-5gpu-rpc-benchmarks.svg": build_5gpu_rpc(),
     }
     for name, content in files.items():
         path = os.path.join(DOCS, name)

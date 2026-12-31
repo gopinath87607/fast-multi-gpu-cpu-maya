@@ -779,7 +779,7 @@ bool part_verify(int y, const std::vector<int>& drafts, float temperature, float
         int pm = 0;
         if (pspec.p0 == p0)
             while (pm < T && pm < pspec.T && tk[pm] == pspec.tk[pm]) ++pm;
-        const int min_pm = pspec_exact() ? T : std::min(T, pspec_min_pm());
+        const int min_pm = (pspec_exact() || T > 6) ? T : std::min(T, pspec_min_pm());
         if (pspec.p0 == p0 && pm >= min_pm) {
             used_pspec = true;
             T_use = pm;

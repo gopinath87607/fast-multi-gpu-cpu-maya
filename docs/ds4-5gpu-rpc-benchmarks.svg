@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="868" viewBox="0 0 1280 868">
+<rect width="100%" height="100%" fill="#0f172a" rx="12"/>
+<style>
+  text { font-family: 'DejaVu Sans', 'Segoe UI', Arial, sans-serif; fill: #e2e8f0; }
+  .title { font-size: 20px; font-weight: 700; }
+  .sub { font-size: 11.5px; fill: #94a3b8; }
+  .h2 { font-size: 14.5px; font-weight: 700; }
+  .h3 { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+  .lbl { font-size: 11px; fill: #94a3b8; }
+  .axis { font-size: 10.5px; fill: #64748b; }
+  .val { font-size: 11px; font-weight: 700; }
+  .valsm { font-size: 10px; font-weight: 700; }
+  .mono { font-family: 'DejaVu Sans Mono', Consolas, monospace; font-size: 9.6px; fill: #e2e8f0; }
+  .credit { font-size: 11px; font-weight: 600; fill: #e2e8f0; }
+</style>
+<text x="28" y="34" class="title">DeepSeek-V4.1-Flash UD-Q2_K_XL — 5-GPU 1 Gbps Ethernet RPC &amp; Protocol v2</text>
+<text x="28" y="54" class="sub">Cross-OS Linux 4x GPU (40 GB) + Windows ROG Flow RTX 3080 16 GB Mobile over plain 1 Gbps LAN (1M ctx, VmSwap = 0 MiB)</text>
+<text x="28" y="70" class="axis">Rig: 2× RTX 3060 12 GB (sm_86) + 2× RTX 5060 8 GB (sm_120) [40 GiB VRAM] · 2× Xeon E5-2680 v4 (28c AVX-2+F16C) · 247 GiB DDR4 · 1M ctx · VmSwap = 0 MiB</text>
+<rect x="28" y="86" width="650" height="424" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="114" class="h2">Decode Throughput &amp; Linux RAM Relief Across RPC Splits</text>
+<text x="46" y="132" class="lbl">5-test mean decode (bars), peak prompt decode (diamond), and Linux Peak RSS saved vs Solo</text>
+<rect x="46" y="142" width="10" height="10" rx="2" fill="#34d399"/>
+<text x="61" y="151" class="lbl">5-Test Avg Decode (tok/s)</text>
+<rect x="228" y="142" width="10" height="10" rx="2" fill="#f472b6"/>
+<text x="243" y="151" class="lbl">Peak Prompt Decode (tok/s)</text>
+<rect x="414" y="142" width="10" height="10" rx="2" fill="#fbbf24"/>
+<text x="429" y="151" class="lbl">Solo 4-GPU Ref (25.69)</text>
+<line x1="74" y1="410.0" x2="658" y2="410.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="414.0" class="axis" text-anchor="end">0</text>
+<line x1="74" y1="375.0" x2="658" y2="375.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="379.0" class="axis" text-anchor="end">5</text>
+<line x1="74" y1="340.0" x2="658" y2="340.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="344.0" class="axis" text-anchor="end">10</text>
+<line x1="74" y1="305.0" x2="658" y2="305.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="309.0" class="axis" text-anchor="end">15</text>
+<line x1="74" y1="270.0" x2="658" y2="270.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="274.0" class="axis" text-anchor="end">20</text>
+<line x1="74" y1="235.0" x2="658" y2="235.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="239.0" class="axis" text-anchor="end">25</text>
+<line x1="74" y1="200.0" x2="658" y2="200.0" stroke="#1e293b" stroke-width="1"/>
+<text x="66" y="204.0" class="axis" text-anchor="end">30</text>
+<line x1="74" y1="230.2" x2="658" y2="230.2" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.85"/>
+<text x="656" y="225.2" class="valsm" fill="#fbbf24" text-anchor="end">Solo 4-GPU: 25.69</text>
+<rect x="94.7" y="230.2" width="42" height="179.8" rx="4" fill="#64748b" fill-opacity="0.88"/>
+<text x="115.7" y="246.2" class="valsm" fill="#0f172a" text-anchor="middle">25.69</text>
+<text x="115.7" y="426" class="h3" text-anchor="middle">Solo 4G</text>
+<text x="115.7" y="440" class="axis" text-anchor="middle">195.0G</text>
+<text x="115.7" y="454" class="valsm" fill="#94a3b8" text-anchor="middle">0G saved</text>
+<rect x="178.1" y="328.4" width="42" height="81.6" rx="4" fill="#64748b" fill-opacity="0.88"/>
+<text x="199.1" y="344.4" class="valsm" fill="#0f172a" text-anchor="middle">11.66</text>
+<text x="199.1" y="426" class="h3" text-anchor="middle">part32</text>
+<text x="199.1" y="440" class="axis" text-anchor="middle">SSD 52.6G</text>
+<text x="199.1" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-50.1G</text>
+<rect x="261.6" y="312.1" width="42" height="97.9" rx="4" fill="#475569" fill-opacity="0.88"/>
+<text x="282.6" y="328.1" class="valsm" fill="#0f172a" text-anchor="middle">13.99</text>
+<text x="282.6" y="426" class="h3" text-anchor="middle">part32</text>
+<text x="282.6" y="440" class="axis" text-anchor="middle">RAM 52.6G</text>
+<text x="282.6" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-49.9G</text>
+<rect x="345.0" y="238.8" width="42" height="171.2" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="366.0" y="254.8" class="valsm" fill="#0f172a" text-anchor="middle">24.45</text>
+<text x="366.0" y="426" class="h3" text-anchor="middle">part39</text>
+<text x="366.0" y="440" class="axis" text-anchor="middle">v1 15.1G</text>
+<text x="366.0" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-5.7G</text>
+<rect x="428.4" y="224.5" width="42" height="185.5" rx="4" fill="#2dd4bf" fill-opacity="0.88"/>
+<text x="449.4" y="240.5" class="valsm" fill="#0f172a" text-anchor="middle">26.50</text>
+<text x="449.4" y="426" class="h3" text-anchor="middle">part36</text>
+<text x="449.4" y="440" class="axis" text-anchor="middle">v1 31.1G</text>
+<text x="449.4" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-28.4G</text>
+<rect x="511.9" y="223.0" width="42" height="187.0" rx="4" fill="#10b981" fill-opacity="0.88"/>
+<text x="532.9" y="239.0" class="valsm" fill="#0f172a" text-anchor="middle">26.71</text>
+<text x="532.9" y="426" class="h3" text-anchor="middle">part37</text>
+<text x="532.9" y="440" class="axis" text-anchor="middle">v2 trim</text>
+<text x="532.9" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-22.9G</text>
+<rect x="595.3" y="217.4" width="42" height="192.6" rx="4" fill="#34d399" fill-opacity="0.88"/>
+<text x="616.3" y="233.4" class="valsm" fill="#0f172a" text-anchor="middle">27.51</text>
+<text x="616.3" y="426" class="h3" text-anchor="middle">part37</text>
+<text x="616.3" y="440" class="axis" text-anchor="middle">v2 BF16</text>
+<text x="616.3" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-23.0G</text>
+<polyline points="115.7,220.2 199.1,320.8 282.6,296.3 366.0,200.4 449.4,208.0 532.9,198.0 616.3,196.6" fill="none" stroke="#f472b6" stroke-width="2.0"/>
+<polygon points="115.7,215.0 120.9,220.2 115.7,225.4 110.5,220.2" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="115.7" y="212.2" class="valsm" fill="#f472b6" text-anchor="middle">27.11</text>
+<polygon points="199.1,315.6 204.3,320.8 199.1,326.0 193.9,320.8" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="199.1" y="312.8" class="valsm" fill="#f472b6" text-anchor="middle">12.74</text>
+<polygon points="282.6,291.1 287.8,296.3 282.6,301.5 277.4,296.3" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="282.6" y="288.3" class="valsm" fill="#f472b6" text-anchor="middle">16.24</text>
+<polygon points="366.0,195.2 371.2,200.4 366.0,205.6 360.8,200.4" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="366.0" y="192.4" class="valsm" fill="#f472b6" text-anchor="middle">29.94</text>
+<polygon points="449.4,202.8 454.6,208.0 449.4,213.2 444.2,208.0" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="449.4" y="200.0" class="valsm" fill="#f472b6" text-anchor="middle">28.85</text>
+<polygon points="532.9,192.8 538.1,198.0 532.9,203.2 527.7,198.0" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="532.9" y="190.0" class="valsm" fill="#f472b6" text-anchor="middle">30.28</text>
+<polygon points="616.3,191.4 621.5,196.6 616.3,201.8 611.1,196.6" fill="#f472b6" stroke="#111827" stroke-width="1"/>
+<text x="616.3" y="188.6" class="valsm" fill="#f472b6" text-anchor="middle">30.49</text>
+<rect x="46" y="464" width="614" height="34" rx="6" fill="#0b1220" stroke="#1e293b"/>
+<text x="56" y="485" class="lbl"><tspan fill="#34d399" font-weight="700">part37 v2 BF16:</tspan> 27.51 avg5 (+1.82 vs Solo), 30.34 @8K, 30.49 reason, 28.01 @32K w/ PipeSpec, 100% pinned Win RAM!</text>
+<rect x="696" y="86" width="556" height="424" rx="10" fill="#111827" stroke="#334155"/>
+<text x="714" y="114" class="h2">Protocol v2 Wire Compression &amp; 1 Gbps LAN Latency</text>
+<text x="714" y="132" class="lbl">Full 6-test suite (40,757 prompt + 976 decode tokens) on part37 over 1 Gbps TCP</text>
+<rect x="714" y="156" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="714" y="156" width="4" height="74" rx="2" fill="#64748b"/>
+<text x="728" y="174" class="h3" fill="#64748b">v1 FP32 Baseline</text>
+<text x="1222" y="174" class="axis" text-anchor="end">92,192 B/row</text>
+<text x="728" y="192" class="axis">Wire:</text>
+<rect x="770" y="182" width="302.6" height="12" rx="3" fill="#64748b" fill-opacity="0.88"/>
+<text x="1078.6" y="192" class="valsm" fill="#64748b">175.4 MB</text>
+<text x="728" y="208" class="axis">Send:</text>
+<rect x="770" y="198" width="299.9" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
+<text x="1075.9" y="207" class="valsm" fill="#fbbf24">226 ms</text>
+<text x="728" y="223" class="axis">15.01s wait · 26.13 avg5</text>
+<rect x="714" y="239" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="714" y="239" width="4" height="74" rx="2" fill="#38bdf8"/>
+<text x="728" y="257" class="h3" fill="#38bdf8">v2 trim + idle-settle</text>
+<text x="1222" y="257" class="axis" text-anchor="end">84,000 B/row (bit-exact)</text>
+<text x="728" y="275" class="axis">Wire:</text>
+<rect x="770" y="265" width="271.7" height="12" rx="3" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1047.7" y="275" class="valsm" fill="#38bdf8">157.5 MB</text>
+<text x="728" y="291" class="axis">Send:</text>
+<rect x="770" y="281" width="220.3" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
+<text x="996.3" y="290" class="valsm" fill="#fbbf24">166 ms</text>
+<text x="728" y="306" class="axis">14.83s wait · 26.71 avg5 (-26.5% send)</text>
+<rect x="714" y="322" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="714" y="322" width="4" height="74" rx="2" fill="#34d399"/>
+<text x="728" y="340" class="h3" fill="#34d399">v2 trim + BF16 + settle</text>
+<text x="1222" y="340" class="axis" text-anchor="end">43,040 B/row (-53.3%!)</text>
+<text x="728" y="358" class="axis">Wire:</text>
+<rect x="770" y="348" width="150.1" height="12" rx="3" fill="#34d399" fill-opacity="0.88"/>
+<text x="926.1" y="358" class="valsm" fill="#34d399">87.0 MB</text>
+<text x="728" y="374" class="axis">Send:</text>
+<rect x="770" y="364" width="83.6" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
+<text x="859.6" y="373" class="valsm" fill="#fbbf24">63 ms</text>
+<text x="728" y="389" class="axis">13.49s wait (-10.1%) · 27.51 avg5 (3.6× send!)</text>
+<rect x="714" y="405" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="714" y="405" width="4" height="74" rx="2" fill="#a78bfa"/>
+<text x="728" y="423" class="h3" fill="#a78bfa">v2 BF16 + PipeSpec</text>
+<text x="1222" y="423" class="axis" text-anchor="end">PACE=1 · 1.29 ms/abort</text>
+<text x="728" y="441" class="axis">Wire:</text>
+<rect x="770" y="431" width="155.6" height="12" rx="3" fill="#a78bfa" fill-opacity="0.88"/>
+<text x="931.6" y="441" class="valsm" fill="#a78bfa">90.2 MB</text>
+<text x="728" y="457" class="axis">Send:</text>
+<rect x="770" y="447" width="91.6" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
+<text x="867.6" y="456" class="valsm" fill="#fbbf24">69 ms</text>
+<text x="728" y="472" class="axis">801ms ovl / 314ms abort · 28.01 @32K record!</text>
+<rect x="28" y="526" width="1224" height="276" rx="10" fill="#111827" stroke="#334155"/>
+<text x="46" y="554" class="h2">5-GPU Split Architecture, Windows WDDM Findings &amp; Turnkey Commands</text>
+<text x="46" y="572" class="lbl">No 200 GB copy on the remote laptop — uses compact ~25 GB HuggingFace pre-sliced packs (UD-Q2_K_XL &amp; EXL3 2.9bpw)</text>
+<rect x="46.0" y="586" width="386.7" height="200" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="46.0" y="586" width="386.7" height="4" rx="2" fill="#38bdf8"/>
+<text x="58.0" y="610" class="h3" fill="#38bdf8">1. Why 1 Gbps Ethernet Never Bottlenecks</text>
+<text x="58.0" y="634" class="lbl">• Linux (10.0.0.1): L0..36 on 4 GPUs (40G) + dual Xeon RAM</text>
+<text x="58.0" y="659" class="lbl">• Win (10.0.0.2:50052): L37..39 + DSpark L40..42 + LM Head</text>
+<text x="58.0" y="684" class="lbl">• YOCO skips L21..39 on 99.6% of prefill → 1,177 @32.3K</text>
+<text x="58.0" y="709" class="lbl">• Protocol v2 BF16 cuts 40.7K traffic to 87 MB (63 ms!)</text>
+<text x="58.0" y="734" class="lbl">• DSpark stays 75.2% (exact parity with FP32 75.1%)</text>
+<text x="58.0" y="759" class="lbl">• +664 MB remote VRAM fix: caches 0.97 → 0.31 GB (+49)</text>
+<rect x="446.7" y="586" width="386.7" height="200" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="446.7" y="586" width="386.7" height="4" rx="2" fill="#34d399"/>
+<text x="458.7" y="610" class="h3" fill="#34d399">2. Windows 16 GB GPU + 32 GB RAM Sweet Spot</text>
+<text x="458.7" y="634" class="lbl">• RTX 3080 16 GB (409 GB/s VRAM, PCIe Gen3 x8 6.67 GB/s)</text>
+<text x="458.7" y="659" class="lbl">• WDDM cudaHostRegister ceiling on 32 GB RAM = -CopyGb 12</text>
+<text x="458.7" y="684" class="lbl">• part37 (25.8G): 11.3G VRAM + 100% spill in pinned DMA</text>
+<text x="458.7" y="709" class="lbl">• 0 cold NVMe reads (-7%..-21.5% wait, 9.3 GiB RAM free)</text>
+<text x="458.7" y="734" class="lbl">• 8 physical cores (-CpuThreads 8) beats 12 SMT (0.40ms)</text>
+<text x="458.7" y="759" class="lbl">• PipeSpec (opt-in): 1.29ms/abort (28×), 28.01 @32K rec</text>
+<rect x="847.3" y="586" width="386.7" height="200" rx="7" fill="#0b1220" stroke="#1e293b"/>
+<rect x="847.3" y="586" width="386.7" height="4" rx="2" fill="#fbbf24"/>
+<text x="859.3" y="610" class="h3" fill="#fbbf24">3. Turnkey Launch &amp; Pre-Sliced HF Packs</text>
+<text x="859.3" y="634" class="mono" style="font-size:8.6px">• HF Q2 (25.8G): gopi87/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-RPC-Part37</text>
+<text x="859.3" y="659" class="mono" style="font-size:8.6px">• HF 2.9 (24.8G): gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37</text>
+<text x="859.3" y="684" class="mono">• Win: tools\ds4\start-ds4-1214-part39-win.ps1 -PartFrom 37</text>
+<text x="859.3" y="709" class="mono">•      -DraftVram 80 -CopyGb 12 -CpuThreads 8</text>
+<text x="859.3" y="734" class="mono">• Lin: tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh 10.0.0.2:50052</text>
+<text x="859.3" y="759" class="mono">• Env: DS4_POOL_TRIM=1 DS4_POOL_BF16=1 DS4_POOL_IDLE_SETTLE=1</text>
+<line x1="28" y1="820" x2="1252" y2="820" stroke="#1e293b" stroke-width="1"/>
+<text x="28" y="838" class="axis">Full logs &amp; reproducible guide: docs/benchmarks/2026-12-30-ds4-rpc-rtx3080-and-tierA.md · docs/DS4-RPC-GUIDE.md · configs/ds4/maya-ds4-1214-ud-q2-k-xl-1m-rpc37.json</text>
+<text x="28" y="855" class="credit">Benchmarks &amp; optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya</text>
+</svg>
