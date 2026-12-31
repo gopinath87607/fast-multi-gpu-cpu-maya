@@ -211,23 +211,25 @@ Combining the **`+580 MB` remote VRAM cache fix** (`0.97 → 0.39 GB`, giving RT
 
 Moving the split 1 layer back from `part36` to **`--part-from 37`** (`L37..39` + DSpark `L40–42` + Head = `25.8 GB`, `MAYA_MIXED_FRONT=37`, `DS4_SPLIT=5,5,5,6,6@0,3@1,2@2,8@3`) puts **100% of Windows' spilled experts inside the `12.0 GB` WDDM-pinned DMA arena (`0` cold SSD experts)** while keeping `80/128` DSpark experts in RTX 3080 VRAM (`caches 0.31 GB`) and saving **`-23.4 GiB`** Linux RAM:
 
-| Metric / Test (`PF / DEC tok/s`) | `part36` v3 (`8C`, `-CopyGb 12`) | **`part37` (`8C`, `-CopyGb 12`, 100% Pinned)** | **`part37` + `PipeSpec v3`** *(v1 Win, no `-FullDraft` yet)* |
-| :--- | :---: | :---: | :---: |
-| `warmup` (`38t / 16t`) | `28.5 / 21.79` | **`22.5 / 27.40` (ALL-TIME WARMUP RECORD!)** *(sha `b2b3761d22bf`)* | `35.1 / 19.48` *(exact sha `b2b3761d22bf`)* |
-| `code_256` (`78t / 256t`) | `17.5 / 23.82` | `17.3 / 23.79` | `19.2 / 23.37` |
-| **`reason_256` (`122t / 256t`)** | `45.3 / 27.16` | **`51.0 / 30.49` (FIRST >30 TOK/S REASONING RECORD!)** *(`81.6%` DSpark)* | `51.0 / 26.96` |
-| **`prefill4k_128` (`8.1K / 128t`)** | `699.4 / 25.00` | `679.3 / 25.10` | **`693.9 / 29.47` (`+17.4%` vs `part37` base!)** *(sha `35e97b216a6d`)* |
-| `warm_code_256` (`78t / 256t`) | `40.7 / 24.43` | `43.3 / 24.56` | `44.7 / 23.63` |
-| **`prefill16k_64` (`32.3K / 64t`)** | `1,166.6 / 27.36` | `1,162.5 / 26.68` | **`1,163.3`** / `24.59` |
-| **5-Test Avg / 6-Test Avg Decode** | `25.55` / `24.93` | **`26.12` / `26.34 tok/s` (ALL-TIME 6-TEST AVG!)** | `25.60` / `24.58` |
-| **Linux Peak RSS / `VmSwap`** | `166.4 GiB` / `0M` | **`171.6 GiB` (`-23.4 GiB`) / `0M`** | `172.1 GiB` / `0M` |
-| **Windows Wait / Rounds** | `16.4 s` / `353 rnds` | **`15.01 s` (`41.8 ms/rnd`) / `359 rnds`** | `15.07 s` / `357 rnds` (`0` discards, `4.4 ms/abort`) |
+| Metric / Test (`PF / DEC tok/s`) | `part37` v1 *(FP32, 92.2 KB/row)* | **`part37` v2 `trim + idle-settle`** *(100% bit-exact, 84.0 KB/row)* | **`part37` v2 `trim + bf16 + idle-settle`** *(43.0 KB/row — NEW REPO RECORD!)* | **`part37` v2 `bf16 + PipeSpec`** *(PACE=1, NGRAM=4, Win `-FullDraft`)* |
+| :--- | :---: | :---: | :---: | :---: |
+| `warmup` (`38t / 16t`) | **`22.5 / 27.40`** *(sha `b2b3761d22bf`)* | `32.9 / 19.29` *(exact sha)* | `34.2 / 26.93` *(exact sha `b2b3761d22bf`!)* | `28.4 / 22.17` *(exact sha)* |
+| **`code_256` (`78t / 256t`)** | `17.3 / 23.79` | `19.3 / 24.80` | **`19.6 / 25.84` (ALL-TIME CODE RECORD!)** | `19.9 / 24.09` |
+| **`reason_256` (`122t / 256t`)** | **`51.0 / 30.49` (FIRST >30 REASONING!)** | `52.4 / 27.82` | `54.3 / 28.65` | `54.0 / 25.13` |
+| **`prefill4k_128` (`8.1K / 128t`)** | `679.3 / 25.10` | `699.3 / 30.28` *(exact sha `35e97b216a6d`)* | **`677.0 / 30.34` (ALL-TIME 8.1K RECORD!)** | `688.3 / 27.15` |
+| **`warm_code_256` (`78t / 256t`)** | `43.3 / 24.56` | `44.9 / 22.87` | **`45.5 / 26.23` (ALL-TIME WARM-CODE RECORD!)** | `45.5 / 23.63` |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,162.5 / 26.68` | `1,166.1 / 27.76` | **`1,176.8 PF`** / `26.51` | **`1,176.7 / 28.01` (ALL-TIME 32.3K DEC!)** *(exact Solo sha `3fa2b46618e2`)* |
+| **5-Test Avg / 6-Test Avg Decode** | `26.13` / `26.34` | **`26.71`** / `25.47` *(bit-exact record)* | **`27.51` / `27.42 tok/s` (ALL-TIME REPO RECORD!)** | `25.60` / `25.03` |
+| **DSpark Total Accepted / Offered** | `559 / 750` (`74.5%`) | `564 / 751` (`75.1%`) | **`592 / 787` (`75.2%` — zero BF16 loss!)** | `538 / 873` (`61.6%`, partial cuts) |
+| **1 Gbps Wire Sent / Send Time** | `175.4 MB` (`226 ms`) | **`157.5 MB` (`166 ms`, `-26.5%`)** | **`87.0 MB` (`63 ms` — `-50.4%`, `3.6×` faster!)** | `90.2 MB` (`69 ms`) |
+| **Waiting for Windows / Rounds** | `15,011 ms` / `359` | `14,832 ms` / `333` | **`13,489 ms` (`-10.1%`) / `322` rnds** | `14,580 ms` / `354` (`801 ms` ovl vs `314 ms` abort = **`1.29 ms/abort`**, `1` discard) |
+| **Linux Peak RSS / `VmSwap`** | `171.6 GiB` / `0M` | `172.1 GiB` / `0M` | **`172.0 GiB` (`-23.0 GiB`) / `0M`** | `172.1 GiB` / `0M` |
 
 ### Protocol v2 Wire & Pipeline Optimizations Implemented (`src/ds4/ds4_part_impl.inc`, `src/ds4/ds4_model.cu`)
-1. **Protocol v2 Wire-Trim (`DS4_POOL_TRIM=1`, default ON, 100% bit-exact):** Backward-compatible `kHello` v2 capability negotiation omits dead per-row fields (`cand` `-8,192 B/row` & `ik` `-100%` on `part37..39`; `topk` `-2,048 B/row` & `<16K` `cand` on `part36`).
-2. **Optional BF16 Handoff/Tap Packing (`DS4_POOL_BF16=1`, opt-in):** In-place round-to-nearest-even FP32→BF16 compaction on `h` and front DSpark taps cuts `part37/39` wire bytes **`-53.3%`** (`92,192 → 43,040 B/row`) and `part36 <16K` **`-55.5%`** (`92,192 → 40,992 B/row`). Verified in `tests/test_ds4_pool_v2_pipespec.cpp`.
+1. **Protocol v2 Wire-Trim (`DS4_POOL_TRIM=1`, default ON, 100% bit-exact):** Backward-compatible `kHello` v2 capability negotiation omits dead per-row fields (`cand` `-8,192 B/row` & `ik` `-100%` on `part37..39`; `topk` `-2,048 B/row` & `<16K` `cand` on `part36`). Verified **`175.4 → 157.5 MB` (`-10.2%`)**, **`226 → 166 ms` (`-26.5%`)**, and **`26.71 tok/s` 5-test avg** (bit-exact record).
+2. **BF16 Handoff/Tap Packing (`DS4_POOL_BF16=1`, opt-in, enabled in `rpc37.json`):** In-place round-to-nearest-even FP32→BF16 compaction on `h` and front DSpark taps cuts `part37/39` wire bytes **`-53.3%`** (`92,192 → 43,040 B/row`) and total 6-test traffic **`175.4 → 87.0 MB`** (`226 → 63 ms` send, **`3.6×` faster**), cutting Windows wait by **`-1,522 ms` (`-10.1%`)** and setting a **new all-time repo record of `27.51 tok/s` 5-test avg / `27.42 tok/s` 6-test avg** (`+1.82 tok/s` over 4-GPU Solo!) with identical **`75.2%`** DSpark acceptance and exact `warmup` SHA `b2b3761d22bf`.
 3. **Windows Idle-Window Cache Settle (`DS4_POOL_IDLE_SETTLE=1`, default ON, 100% bit-exact):** Calls `rc_settle_done()` on the part server right before each `kVerify`/`kWin` to map already-completed background recent-slot PCIe fills into `vram_tab` without decaying `rc_score` or polling idle GPUs.
-4. **`PipeSpec` Full-Window Speculative Pipeline Overlap (`DS4_POOL_PIPESPEC=1`, opt-in, 100% lossless):** Overlaps front `L0..K-1` of Round `R+1` during the remote part server's verify wait using double-buffered rollback slots (`ring_bak2`/`c_snap2`/`c_rows2`), lazy mailbox `seq_issued` assignment (zero `serve_lane()` deadlock on mid-layer abort), GPU event pacing (`DS4_POOL_PIPESPEC_PACE=1` → `~2.5–4.4 ms` abort tail, down `8.2×` from `36.1 ms`), full pre-draft prefix matching (`0` discards), and 4-gram suffix + DSpark leftover (`-FullDraft`) predictors.
+4. **`PipeSpec` Full-Window Speculative Pipeline Overlap (`DS4_POOL_PIPESPEC=1`, opt-in, 100% lossless):** Overlaps front `L0..K-1` of Round `R+1` during the remote part server's verify wait using double-buffered rollback slots (`ring_bak2`/`c_snap2`/`c_rows2`), lazy mailbox `seq_issued` assignment (zero `serve_lane()` deadlock on mid-layer abort), GPU event pacing (`DS4_POOL_PIPESPEC_PACE=1` → **`1.29 ms/abort`**, down **`28×`** from `36.1 ms`!), full pre-draft prefix matching (`1` discard in `275` launches), and 4-gram suffix + DSpark leftover (`-FullDraft`) predictors. Delivered **`801 ms` overlapped vs `314 ms` abort tail (`2.55×` positive ratio)** and a **new all-time `32.3K` decode record of `28.01 tok/s`** (exact Solo SHA `3fa2b46618e2`), making it ideal for repetitive/long-context RAG/code workloads while keeping `DS4_POOL_PIPESPEC=0` for general prose (`27.51 tok/s` avg).
 
 
 
