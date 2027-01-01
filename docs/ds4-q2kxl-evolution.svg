@@ -14,7 +14,7 @@
   .credit { font-size: 11px; font-weight: 600; fill: #e2e8f0; }
 </style>
 <text x="28" y="34" class="title">DeepSeek-V4.1-Flash UD-Q2_K_XL — Optimization Journey (M0 → Solo Tier A → 5-GPU RPC v6)</text>
-<text x="28" y="54" class="sub">From 21.00 tok/s baseline to 27.98 avg5 / 32.35 peak decode (+54%) and 1,291 tok/s 32.3K prefill — 87 MB wire &amp; VmSwap = 0 MiB</text>
+<text x="28" y="54" class="sub">From 21.00 tok/s baseline to 28.36 avg5 / 32.35 peak decode (+54%) and 1,291 tok/s 32.3K prefill — 100% lossless &amp; VmSwap = 0 MiB</text>
 <text x="28" y="70" class="axis">Rig: 2× RTX 3060 12 GB (sm_86) + 2× RTX 5060 8 GB (sm_120) [40 GiB VRAM] · 2× Xeon E5-2680 v4 (28c AVX-2+F16C) · 247 GiB DDR4 · 1M ctx · VmSwap = 0 MiB</text>
 <rect x="28" y="86" width="626" height="444" rx="10" fill="#111827" stroke="#334155"/>
 <text x="46" y="114" class="h2">Decode Milestone Progression (M0 → Solo Tier A → 5-GPU RPC v6)</text>
@@ -78,11 +78,11 @@
 <text x="529.0" y="438" class="h3" text-anchor="middle">RPC37</text>
 <text x="529.0" y="452" class="axis" text-anchor="middle">5-GPU v2</text>
 <text x="529.0" y="466" class="axis" text-anchor="middle">87MB BF16</text>
-<rect x="582.0" y="222.1" width="34" height="199.9" rx="4" fill="#34d399" fill-opacity="0.85"/>
-<text x="599.0" y="238.1" class="valsm" fill="#0f172a" text-anchor="middle">27.98</text>
+<rect x="582.0" y="219.4" width="34" height="202.6" rx="4" fill="#34d399" fill-opacity="0.85"/>
+<text x="599.0" y="235.4" class="valsm" fill="#0f172a" text-anchor="middle">28.36</text>
 <text x="599.0" y="438" class="h3" text-anchor="middle">RPC37</text>
-<text x="599.0" y="452" class="axis" text-anchor="middle">v6 Q8+RP</text>
-<text x="599.0" y="466" class="axis" text-anchor="middle">-529M DSpk</text>
+<text x="599.0" y="452" class="axis" text-anchor="middle">v6+DN2</text>
+<text x="599.0" y="466" class="axis" text-anchor="middle">6-type RW4</text>
 <polyline points="109.0,265.6 179.0,227.1 249.0,224.7 319.0,224.2 389.0,209.5 459.0,215.9 529.0,204.2 599.0,190.9" fill="none" stroke="#f472b6" stroke-width="2.2"/>
 <polygon points="109.0,260.1 114.5,265.6 109.0,271.1 103.5,265.6" fill="#f472b6" stroke="#111827" stroke-width="1"/>
 <text x="109.0" y="256.6" class="valsm" fill="#f472b6" text-anchor="middle">21.90</text>
@@ -101,7 +101,7 @@
 <polygon points="599.0,185.4 604.5,190.9 599.0,196.4 593.5,190.9" fill="#f472b6" stroke="#111827" stroke-width="1"/>
 <text x="599.0" y="181.9" class="valsm" fill="#f472b6" text-anchor="middle">32.35</text>
 <rect x="46" y="480" width="590" height="38" rx="6" fill="#0b1220" stroke="#1e293b"/>
-<text x="56" y="496" class="lbl"><tspan fill="#34d399" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="#38bdf8" font-weight="700">5-GPU RPC v6:</tspan> 27.98 avg5 · 32.35 @8K · 29.93 @32K · 30.49 reason.</text>
+<text x="56" y="496" class="lbl"><tspan fill="#34d399" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="#38bdf8" font-weight="700">5-GPU v6+DN2:</tspan> 28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K.</text>
 <text x="56" y="511" class="axis">DS4_DRAFT_DENSE_Q8=1 (-529 MB DSpark VRAM) + ROUTE_PRED + Protocol v2 BF16 (87 MB wire, -23 GiB Linux RAM).</text>
 <rect x="670" y="86" width="582" height="444" rx="10" fill="#111827" stroke="#334155"/>
 <text x="688" y="114" class="h2">Verify Round Latency (T = 1..6, ms/round — lower is faster)</text>

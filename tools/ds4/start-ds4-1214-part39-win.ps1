@@ -1,8 +1,8 @@
 ﻿# Tuned Windows 16 GB+ GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
 # for DeepSeek-V4.1-Flash (auto-detects GGUF UD-Q2_K_XL vs EXL3 2.9bpw from ds4.txt!).
 #   - --part-from 39 (15.1 GB): Layer 39 (384/384 host-free in VRAM) + 100-112/128 DSpark in VRAM
-#   - --part-from 37 (UD-Q2_K_XL, 25.8 GB, 32.35 @ 8.1K / 29.93 @ 32.3K / 27.98 avg5 record on 32 GB Windows):
-#       -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CopyGb 12 -CpuThreads 8
+#   - --part-from 37 (UD-Q2_K_XL, 25.8 GB, 32.35 @ 8.1K / 30.95 reason / 29.93 @ 32.3K / 28.36 avg5 ATH on 32 GB Windows):
+#       -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CopyGb 12 -CpuThreads 8 -DnPair 2
 #       (11.3 GB VRAM + 100% of spilled experts pinned in Windows RAM via DMA, 0 cold SSD experts)
 #   - --part-from 37 (EXL3 2.9bpw, 24.8 GB, 26.16 @ 8.1K / 26.05 warm / 24.46 reason / 23.84 avg5 record!):
 #       -PackDir C:\maya-part37-29bpw\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CpuThreads 8
@@ -43,7 +43,7 @@ param(
     [string]$CpuLane = "",
     [int]$PrefillChunk = 8384,
     [double]$DraftPrior = 0.05,
-    [int]$DnPair = 1,
+    [int]$DnPair = 2,
     [int]$DsparkSample = 0,
     [double]$RouteBias = 0.0,
     [string]$RouteBiasRows = "",

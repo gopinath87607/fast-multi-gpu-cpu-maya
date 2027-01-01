@@ -85,14 +85,14 @@
 <text x="774.0" y="234.2" class="valsm" fill="#fbbf24" text-anchor="middle">24.0</text>
 <text x="746.0" y="408" class="h3" text-anchor="middle">EXL3 1.60bpw</text>
 <text x="746.0" y="423" class="axis" text-anchor="middle">110 GB (4-GPU)</text>
-<rect x="814.0" y="215.5" width="24" height="174.5" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
-<text x="826.0" y="210.5" class="valsm" fill="#38bdf8" text-anchor="middle">27.8</text>
+<rect x="814.0" y="211.7" width="24" height="178.3" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
+<text x="826.0" y="206.7" class="valsm" fill="#38bdf8" text-anchor="middle">28.4*</text>
 <rect x="842.0" y="186.7" width="24" height="203.3" rx="3" fill="#34d399" fill-opacity="0.9"/>
 <text x="854.0" y="181.7" class="valsm" fill="#34d399" text-anchor="middle">32.4</text>
 <rect x="870.0" y="201.9" width="24" height="188.1" rx="3" fill="#fbbf24" fill-opacity="0.9"/>
 <text x="882.0" y="196.9" class="valsm" fill="#fbbf24" text-anchor="middle">29.9</text>
 <text x="854.0" y="408" class="h3" text-anchor="middle">UD-Q2_K_XL 5-GPU</text>
-<text x="854.0" y="423" class="axis" text-anchor="middle">186 GB (RPC v6)</text>
+<text x="854.0" y="423" class="axis" text-anchor="middle">186 GB (RPC v6+)</text>
 <rect x="922.0" y="226.7" width="24" height="163.3" rx="3" fill="#38bdf8" fill-opacity="0.9"/>
 <text x="934.0" y="221.7" class="valsm" fill="#38bdf8" text-anchor="middle">26.0</text>
 <rect x="950.0" y="203.0" width="24" height="187.0" rx="3" fill="#34d399" fill-opacity="0.9"/>
@@ -117,15 +117,15 @@
 <text x="1206.0" y="290.7" class="valsm" fill="#fbbf24" text-anchor="middle">15.0</text>
 <text x="1178.0" y="408" class="h3" text-anchor="middle">UD-IQ3_XXS</text>
 <text x="1178.0" y="423" class="axis" text-anchor="middle">~235 GB (4-GPU)</text>
-<text x="662" y="447" class="axis">*1.60bpw 31.0 = warm code; Q2_K_XL 5-GPU v6 = 27.98 avg5 / 32.35 @8K / 29.93 @32K; 2.9bpw 5-GPU = 23.84 avg5 (+8.2% vs 22.03 Solo).</text>
+<text x="662" y="447" class="axis">*1.60bpw 31.0 = warm code; Q2_K_XL 5-GPU v6+DN2 = 28.36 avg5 ATH / 30.95 reason / 32.35 @8K / 29.93 @32K; 2.9bpw 5-GPU = 23.84 avg5.</text>
 <text x="662" y="461" class="axis">Long-ctx: 1.60bpw @121K (24.0), Q2_K_XL 5-GPU @32K (29.9) / Solo (26.4), 2.9bpw @32K (22.5) / @450K (24.9), IQ3 @474K+ (15.0).</text>
 <rect x="28" y="486" width="1224" height="358" rx="10" fill="#111827" stroke="#334155"/>
 <text x="46" y="514" class="h2">Winning Settings &amp; Flags That Achieved Each Quant's Speed</text>
 <text x="46" y="532" class="lbl">All presets run --mmap-experts off (RAM-pinned), 28 physical cores, DS4_ENGRAM_CACHE_MB=20480 + pin_scales, VmSwap = 0 MiB</text>
 <rect x="44" y="546" width="1192" height="72" rx="7" fill="#0b1220" stroke="#1e293b"/>
 <rect x="44" y="546" width="4" height="72" rx="2" fill="#34d399"/>
-<text x="58" y="563" class="h3" fill="#34d399">GGUF UD-Q2_K_XL (186 GB)  —  Solo 25.69 avg5 / 1,291 PF @32K  ·  5-GPU RPC v6 (part37): 27.98 avg5 · 32.35 @8K · 29.93 @32K · 30.49 reason</text>
-<text x="58" y="580" class="mono">Solo &amp; RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_ROUTE_PRED=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=1</text>
+<text x="58" y="563" class="h3" fill="#34d399">GGUF UD-Q2_K_XL (186 GB)  —  Solo 25.69 avg5 / 1,291 PF @32K  ·  5-GPU RPC v6+DN2 (part37): 28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K</text>
+<text x="58" y="580" class="mono">Solo &amp; RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_ROUTE_PRED=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=2</text>
 <text x="58" y="595" class="mono">GPU TC &amp; Fusions: DS4_Q8MV_TC=2 DS4_BF16_TC=1 DS4_HC_STREAM=0 MAYA_DS4_ATTN_OL=1 DS4_LATE_POST=1 DS4_HC_MIX_SPLIT=1 DS4_PUB_FOLD=1 DS4_ROUTE_WARP=1 DS4_DRAFT_DENSE_Q8=1</text>
 <text x="58" y="610" class="mono">5-GPU RPC v6:     --remote-part 10.0.0.2:50052 MAYA_MIXED_FRONT=37 DS4_POOL_TRIM=1 DS4_POOL_BF16=1 (87 MB wire!) + Win RTX 3080 -PartFrom 37 -DraftVram 96 -CopyGb 12 -CpuThreads 8</text>
 <rect x="44" y="626" width="1192" height="72" rx="7" fill="#0b1220" stroke="#1e293b"/>

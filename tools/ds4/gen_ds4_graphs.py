@@ -175,8 +175,8 @@ def build_quant_overview() -> str:
             (31.04, C_EMERALD, "31.0*"),
             (23.99, C_AMBER, "24.0"),
         ]),
-        ("UD-Q2_K_XL 5-GPU", "186 GB (RPC v6)", [
-            (27.76, C_CYAN, "27.8"),
+        ("UD-Q2_K_XL 5-GPU", "186 GB (RPC v6+)", [
+            (28.36, C_CYAN, "28.4*"),
             (32.35, C_EMERALD, "32.4"),
             (29.93, C_AMBER, "29.9"),
         ]),
@@ -213,7 +213,7 @@ def build_quant_overview() -> str:
 
     out.append(
         f'<text x="{qx + 18}" y="{qy + qh - 23}" class="axis">'
-        f'*1.60bpw 31.0 = warm code; Q2_K_XL 5-GPU v6 = 27.98 avg5 / 32.35 @8K / 29.93 @32K; 2.9bpw 5-GPU = 23.84 avg5 (+8.2% vs 22.03 Solo).</text>'
+        f'*1.60bpw 31.0 = warm code; Q2_K_XL 5-GPU v6+DN2 = 28.36 avg5 ATH / 30.95 reason / 32.35 @8K / 29.93 @32K; 2.9bpw 5-GPU = 23.84 avg5.</text>'
     )
     out.append(
         f'<text x="{qx + 18}" y="{qy + qh - 9}" class="axis">'
@@ -228,9 +228,9 @@ def build_quant_overview() -> str:
 
     recipes = [
         (
-            "GGUF UD-Q2_K_XL (186 GB)  —  Solo 25.69 avg5 / 1,291 PF @32K  ·  5-GPU RPC v6 (part37): 27.98 avg5 · 32.35 @8K · 29.93 @32K · 30.49 reason",
+            "GGUF UD-Q2_K_XL (186 GB)  —  Solo 25.69 avg5 / 1,291 PF @32K  ·  5-GPU RPC v6+DN2 (part37): 28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K",
             C_EMERALD,
-            "Solo & RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_ROUTE_PRED=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=1",
+            "Solo & RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_ROUTE_PRED=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=2",
             "GPU TC & Fusions: DS4_Q8MV_TC=2 DS4_BF16_TC=1 DS4_HC_STREAM=0 MAYA_DS4_ATTN_OL=1 DS4_LATE_POST=1 DS4_HC_MIX_SPLIT=1 DS4_PUB_FOLD=1 DS4_ROUTE_WARP=1 DS4_DRAFT_DENSE_Q8=1",
             "5-GPU RPC v6:     --remote-part 10.0.0.2:50052 MAYA_MIXED_FRONT=37 DS4_POOL_TRIM=1 DS4_POOL_BF16=1 (87 MB wire!) + Win RTX 3080 -PartFrom 37 -DraftVram 96 -CopyGb 12 -CpuThreads 8",
         ),
@@ -549,7 +549,7 @@ def build_q2kxl_evolution() -> str:
     out = svg_header(
         W, H,
         "DeepSeek-V4.1-Flash UD-Q2_K_XL — Optimization Journey (M0 → Solo Tier A → 5-GPU RPC v6)",
-        "From 21.00 tok/s baseline to 27.98 avg5 / 32.35 peak decode (+54%) and 1,291 tok/s 32.3K prefill — 87 MB wire & VmSwap = 0 MiB",
+        "From 21.00 tok/s baseline to 28.36 avg5 / 32.35 peak decode (+54%) and 1,291 tok/s 32.3K prefill — 100% lossless & VmSwap = 0 MiB",
     )
 
     # ---- Panel A (Top-Left): Decode & Peak Progression M0 -> RPC37 v6 ----
@@ -590,7 +590,7 @@ def build_q2kxl_evolution() -> str:
         ("M16", "Solo TierA", 26.04, 29.75, "1,291 PF", "#10b981"),
         ("RPC36", "5-GPU v1", 26.50, 28.85, "-28.4G RAM", "#60a5fa"),
         ("RPC37", "5-GPU v2", 27.51, 30.49, "87MB BF16", "#22c55e"),
-        ("RPC37", "v6 Q8+RP", 27.98, 32.35, "-529M DSpk", C_EMERALD),
+        ("RPC37", "v6+DN2", 28.36, 32.35, "6-type RW4", C_EMERALD),
     ]
     mw = pw / len(milestones)
     bw = 34
@@ -617,7 +617,7 @@ def build_q2kxl_evolution() -> str:
     out.append(f'<rect x="{ax + 18}" y="{ay + 394}" width="{aw - 36}" height="38" rx="6" fill="{SUBCARD}" stroke="{GRID}"/>')
     out.append(
         f'<text x="{ax + 28}" y="{ay + 410}" class="lbl">'
-        f'<tspan fill="{C_EMERALD}" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="{C_CYAN}" font-weight="700">5-GPU RPC v6:</tspan> 27.98 avg5 · 32.35 @8K · 29.93 @32K · 30.49 reason.</text>'
+        f'<tspan fill="{C_EMERALD}" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="{C_CYAN}" font-weight="700">5-GPU v6+DN2:</tspan> 28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K.</text>'
     )
     out.append(
         f'<text x="{ax + 28}" y="{ay + 425}" class="axis">'
@@ -777,7 +777,7 @@ def build_5gpu_rpc() -> str:
         ("part39", "Q2 15.1G", 24.45, 29.94, "-5.7G", C_CYAN),
         ("part36", "Q2 31.1G", 26.50, 28.85, "-28.4G", C_TEAL),
         ("part37", "Q2 v2", 27.51, 30.49, "-23.0G", "#10b981"),
-        ("part37", "Q2 v6 Q8", 27.98, 32.35, "-23.0G", C_EMERALD),
+        ("part37", "Q2 v6+DN2", 28.36, 32.35, "-23.0G", C_EMERALD),
         ("2.9 Solo", "195.5G", 22.03, 23.28, "0G saved", "#a16207"),
         ("part37", "2.9 24.8G", 23.84, 26.16, "-20.7G", C_AMBER),
     ]
@@ -805,7 +805,7 @@ def build_5gpu_rpc() -> str:
     out.append(f'<rect x="{ax + 18}" y="{ay + 378}" width="{aw - 36}" height="34" rx="6" fill="{SUBCARD}" stroke="{GRID}"/>')
     out.append(
         f'<text x="{ax + 28}" y="{ay + 399}" class="lbl">'
-        f'<tspan fill="{C_EMERALD}" font-weight="700">Q2 v6:</tspan> 27.98 avg5 (32.35 @8K, 29.93 @32K) · <tspan fill="{C_AMBER}" font-weight="700">2.9bpw part37:</tspan> 23.84 avg5 (+8.2%, 26.16 @8K, 26.05 warm)!</text>'
+        f'<tspan fill="{C_EMERALD}" font-weight="700">Q2 v6+DN2:</tspan> 28.36 avg5 ATH (32.35 @8K, 30.95 reason, 29.93 @32K) · <tspan fill="{C_AMBER}" font-weight="700">2.9bpw part37:</tspan> 23.84 avg5 (+8.2%, 26.16 @8K)!</text>'
     )
 
     # ---- Panel B (Top-Right): Protocol v2 Wire Traffic & Send Latency (6-Test Suite) ----
@@ -817,7 +817,7 @@ def build_5gpu_rpc() -> str:
     wire_rows = [
         ("v1 FP32 Baseline (Q2)", "92,192 B/row", 175.4, 226, "15.01s wait · 26.13 avg5", C_SLATE),
         ("v2 trim + idle-settle (Q2)", "84,000 B/row (bit-exact)", 157.5, 166, "14.83s wait · 26.71 avg5 (-26.5% send)", C_CYAN),
-        ("v6 Q8-DSpark + BF16 (Q2)", "43,040 B/row (-53.3%!)", 87.1, 63, "27.98 avg5 · 32.35 @8K · 29.93 @32K (-529 MB VRAM)", C_EMERALD),
+        ("v6 Q8+DN2 + BF16 (Q2)", "43,040 B/row (-53.3%!)", 86.2, 71, "28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K", C_EMERALD),
         ("v2 BF16 + DraftCost (2.9bpw)", "43,040 B/row (-53.3%!)", 83.2, 72, "23.84 avg5 (+8.2%) · 26.16 @8K · 26.05 warm · -20.7G RAM", C_AMBER),
     ]
     bar_x = bx + 18

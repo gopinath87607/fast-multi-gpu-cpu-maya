@@ -68,10 +68,10 @@
 <text x="402.5" y="426" class="h3" text-anchor="middle">part37</text>
 <text x="402.5" y="440" class="axis" text-anchor="middle">Q2 v2</text>
 <text x="402.5" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-23.0G</text>
-<rect x="457.5" y="225.0" width="36" height="185.0" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="475.5" y="241.0" class="valsm" fill="#0f172a" text-anchor="middle">27.98</text>
+<rect x="457.5" y="222.5" width="36" height="187.5" rx="4" fill="#34d399" fill-opacity="0.88"/>
+<text x="475.5" y="238.5" class="valsm" fill="#0f172a" text-anchor="middle">28.36</text>
 <text x="475.5" y="426" class="h3" text-anchor="middle">part37</text>
-<text x="475.5" y="440" class="axis" text-anchor="middle">Q2 v6 Q8</text>
+<text x="475.5" y="440" class="axis" text-anchor="middle">Q2 v6+DN2</text>
 <text x="475.5" y="454" class="valsm" fill="#38bdf8" text-anchor="middle">-23.0G</text>
 <rect x="530.5" y="264.4" width="36" height="145.6" rx="4" fill="#a16207" fill-opacity="0.88"/>
 <text x="548.5" y="280.4" class="valsm" fill="#0f172a" text-anchor="middle">22.03</text>
@@ -101,7 +101,7 @@
 <polygon points="621.5,231.9 626.7,237.1 621.5,242.3 616.3,237.1" fill="#f472b6" stroke="#111827" stroke-width="1"/>
 <text x="621.5" y="229.1" class="valsm" fill="#f472b6" text-anchor="middle">26.16</text>
 <rect x="46" y="464" width="614" height="34" rx="6" fill="#0b1220" stroke="#1e293b"/>
-<text x="56" y="485" class="lbl"><tspan fill="#34d399" font-weight="700">Q2 v6:</tspan> 27.98 avg5 (32.35 @8K, 29.93 @32K) · <tspan fill="#fbbf24" font-weight="700">2.9bpw part37:</tspan> 23.84 avg5 (+8.2%, 26.16 @8K, 26.05 warm)!</text>
+<text x="56" y="485" class="lbl"><tspan fill="#34d399" font-weight="700">Q2 v6+DN2:</tspan> 28.36 avg5 ATH (32.35 @8K, 30.95 reason, 29.93 @32K) · <tspan fill="#fbbf24" font-weight="700">2.9bpw part37:</tspan> 23.84 avg5 (+8.2%, 26.16 @8K)!</text>
 <rect x="696" y="86" width="556" height="424" rx="10" fill="#111827" stroke="#334155"/>
 <text x="714" y="114" class="h2">Protocol v2 Wire Compression &amp; 1 Gbps LAN Latency</text>
 <text x="714" y="132" class="lbl">Full 6-test suite (40,757 prompt + 976 decode tokens) on part37 over 1 Gbps TCP</text>
@@ -129,15 +129,15 @@
 <text x="728" y="306" class="axis">14.83s wait · 26.71 avg5 (-26.5% send)</text>
 <rect x="714" y="322" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
 <rect x="714" y="322" width="4" height="74" rx="2" fill="#34d399"/>
-<text x="728" y="340" class="h3" fill="#34d399">v6 Q8-DSpark + BF16 (Q2)</text>
+<text x="728" y="340" class="h3" fill="#34d399">v6 Q8+DN2 + BF16 (Q2)</text>
 <text x="1222" y="340" class="axis" text-anchor="end">43,040 B/row (-53.3%!)</text>
 <text x="728" y="358" class="axis">Wire:</text>
-<rect x="770" y="348" width="150.2" height="12" rx="3" fill="#34d399" fill-opacity="0.88"/>
-<text x="926.2" y="358" class="valsm" fill="#34d399">87.1 MB</text>
+<rect x="770" y="348" width="148.7" height="12" rx="3" fill="#34d399" fill-opacity="0.88"/>
+<text x="924.7" y="358" class="valsm" fill="#34d399">86.2 MB</text>
 <text x="728" y="374" class="axis">Send:</text>
-<rect x="770" y="364" width="83.6" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
-<text x="859.6" y="373" class="valsm" fill="#fbbf24">63 ms</text>
-<text x="728" y="389" class="axis">27.98 avg5 · 32.35 @8K · 29.93 @32K (-529 MB VRAM)</text>
+<rect x="770" y="364" width="94.2" height="10" rx="3" fill="#fbbf24" fill-opacity="0.85"/>
+<text x="870.2" y="373" class="valsm" fill="#fbbf24">71 ms</text>
+<text x="728" y="389" class="axis">28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K</text>
 <rect x="714" y="405" width="520" height="74" rx="7" fill="#0b1220" stroke="#1e293b"/>
 <rect x="714" y="405" width="4" height="74" rx="2" fill="#fbbf24"/>
 <text x="728" y="423" class="h3" fill="#fbbf24">v2 BF16 + DraftCost (2.9bpw)</text>

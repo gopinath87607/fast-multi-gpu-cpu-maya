@@ -231,5 +231,34 @@ Moving the split 1 layer back from `part36` to **`--part-from 37`** (`L37..39` +
 3. **Windows Idle-Window Cache Settle (`DS4_POOL_IDLE_SETTLE=1`, default ON, 100% bit-exact):** Calls `rc_settle_done()` on the part server right before each `kVerify`/`kWin` to map already-completed background recent-slot PCIe fills into `vram_tab` without decaying `rc_score` or polling idle GPUs.
 4. **`PipeSpec` Full-Window Speculative Pipeline Overlap (`DS4_POOL_PIPESPEC=1`, opt-in, 100% lossless):** Overlaps front `L0..K-1` of Round `R+1` during the remote part server's verify wait using double-buffered rollback slots (`ring_bak2`/`c_snap2`/`c_rows2`), lazy mailbox `seq_issued` assignment (zero `serve_lane()` deadlock on mid-layer abort), GPU event pacing (`DS4_POOL_PIPESPEC_PACE=1` → **`1.29 ms/abort`**, down **`28×`** from `36.1 ms`!), full pre-draft prefix matching (`1` discard in `275` launches), and 4-gram suffix + DSpark leftover (`-FullDraft`) predictors. Delivered **`801 ms` overlapped vs `314 ms` abort tail (`2.55×` positive ratio)** and a **new all-time `32.3K` decode record of `28.01 tok/s`** (exact Solo SHA `3fa2b46618e2`), making it ideal for repetitive/long-context RAG/code workloads while keeping `DS4_POOL_PIPESPEC=0` for general prose (`27.51 tok/s` avg).
 
+---
+
+## `MAYA_IQ_DN_PAIR=2` (`DOWN72` 6-Type Lossless Kernel) & Opt-In `kTurbo` Routing A/B (`2027-01-01`)
+
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607)) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya**
+
+Implemented and benchmarked two upgrades inspired by [`musicurgy/delta-inference-engine`](https://github.com/musicurgy/delta-inference-engine) (MIT) on **5-GPU 1 Gbps RPC `part37`** (`UD-Q2_K_XL`, `L0..36` on `4× Linux GPUs` + `L37..39` / DSpark `96/128` / Head on `Windows RTX 3080 16 GB`, Protocol v2 `[v2 trim bf16 vision turbo]`, `DS4_DRAFT_DENSE_Q8=1`, `DS4_ROUTE_PRED=1`, boot-prefilled `DS4_DRAFT_RECENT=16`, `VmSwap=0M`):
+
+1. **`MAYA_IQ_DN_PAIR=2` (100% bit-exact lossless, now baked into all `UD-Q2_K_XL` configs):** Extends the `down_kernel` `PAIR` (`RW=4`, 8 lanes/row, 9 full sub-block iterations with zero idle tail lanes on `n_ff=2304`, matching Delta 1.0 `STRATA_DOWN72` / Basalt sub8) to all 6 DeepSeek 256-value `down` types (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K`, `NE=1..8`).
+2. **Opt-in Delta 1.0-style Turbo routing (`DS4_ROUTE_BIAS`, `DS4_ROUTE_BIAS_ROWS`, `DS4_OFFVRAM_SKIP_W`/`_ROWS`, `DS4_ANSWER_ROUTE_BIAS=0.0` auto-flip at `</think>`, live RPC `part::kTurbo`):** All `0` (OFF) by default so 100% exact routing stays untouched.
+
+| Benchmark (`PF / DEC tok/s`) | `t1`: `DN_PAIR=2` *(1st Win boot, `535 MiB < 750 MiB`)* | `t2`: Smart Turbo (`0.05/0.22` + `skip=0.10`, exact ans) | `t3`: Max Turbo (`0.22` + `skip=0.10`, exact ans) | **`t1b`: `DN_PAIR=2` WDDM-Safe (`970 MiB` Win free — NEW ALL-TIME ATH!)** |
+| :--- | :---: | :---: | :---: | :---: |
+| `warmup` (`38t / 16t`) | `20.41` *(exact SHA)* | `25.93` | `24.85` | **`25.30`** (`+18.4%` vs `v6` `21.37`) |
+| `code_256` (`78t / 256t`) | `22.48` | `23.72` | `24.32` | `23.99` |
+| **`reason_256` (`122t / 256t`)** | `29.22` | `26.65` | `26.15` | **`30.95 tok/s` (ALL-TIME REASONING ATH!)** |
+| **`prefill4k_128` (`8.1K / 128t`)** | `703.4 / 29.36` | `693.1 / 28.48` | `696.3 / 28.73` | **`716.5 PF / 32.34 dec`** (`97%` pos-1 DSpark!) |
+| `warm_code_256` (`78t / 256t`) | `26.29` | `24.95` | `24.60` | `25.13` |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,186.8 / 26.92` *(Solo SHA `3fa2b46618e2`)* | `1,173.4 / 26.77` | `1,187.1 / 24.00` | **`1,185.3 PF / 29.37 dec`** *(exact `v6` SHA `28c61f2cb0b8`!)* |
+| **5-Test Avg Decode (`avg5`)** | `26.85` | `26.11` | `25.56` | **`28.36 tok/s` (NEW ALL-TIME REPO ATH! `+0.38` over `v6` `27.98`)** |
+| **6-Test Avg Decode (`avg6`)** | `25.78` | `26.08` | `25.44` | **`27.85 tok/s` (NEW ALL-TIME REPO ATH! `+0.54` over `v6` `27.31`)** |
+| **Linux Own / Win Wait / Wire** | `46.6 ms/r` Win (`+2.27 s` WDDM) | `354` rnds (`74–76%` DSpark) | `356` rnds (`74–76%` DSpark) | **`23,286 ms` Linux / `12,757 ms` (`37.3 ms/r`) Win / `86.2 MB` (`71 ms`)** |
+| **Memory & Integrity** | `VmSwap=0M`, `0` MISMATCH | `VmSwap=0M`, `0` MISMATCH | `VmSwap=0M`, `0` MISMATCH | **`171.6 GiB` RSS / `55.4 GiB` MinAvail / `VmSwap=0M` / `0 MISMATCH / 0 LATE`** |
+
+### Key Conclusions
+- **100% lossless `MAYA_IQ_DN_PAIR=2` sets brand-new all-time repo records (`28.36 avg5` / `27.85 avg6` / `30.95` reasoning / `32.34 @ 8.1K` / `29.37 @ 32.3K`)** with bit-identical greedy output (`28c61f2cb0b8`), `-429 ms` Linux layer time vs `v6`, and `-2,307 ms` Windows wait once WDDM sits cleanly above the `750 MiB` free floor (`970 MiB` CUDA free via `vram-late.txt`).
+- **100% exact routing beats lossy `DS4_ROUTE_BIAS` on FastMaya's RAM-pinned 5-GPU Dual-Xeon rig (`28.36` vs `26.11` / `25.56`):** Lossy routing bias cuts single-round latency (`-6%` to `-28%`), but shifting trunk routing away from DSpark's training distribution lowers DSpark pos-1 acceptance from `88–97%` to `74–76%`, adding `+10%–22%` more verify rounds (`323 → 356`). Lossy `DS4_ROUTE_BIAS` + `DS4_ANSWER_ROUTE_BIAS=0.0` remains available as an opt-in flag (`0` by default) for low-RAM/SSD (`--mmap-experts on`) setups where avoiding `5.5 ms` NVMe reads dominates.
+
+
 
 

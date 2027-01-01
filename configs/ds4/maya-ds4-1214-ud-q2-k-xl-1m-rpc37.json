@@ -136,7 +136,7 @@
     "DS4_HUSH": "1",
     "DS4_INDEX_TC": "1",
     "DS4_IQ2XXS_FAST": "0",
-    "MAYA_IQ_DN_PAIR": "1",
+    "MAYA_IQ_DN_PAIR": "2",
     "DS4_CPU_PREPARE_ROWS": "1",
     "DS4_POOL_TRIM": "1",
     "DS4_POOL_BF16": "1"
