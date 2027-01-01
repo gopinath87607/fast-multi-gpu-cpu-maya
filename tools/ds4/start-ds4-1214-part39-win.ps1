@@ -1,10 +1,13 @@
 ﻿# Tuned Windows 16 GB+ GPU (e.g. ROG Flow XG Mobile RTX 3080 16 GB) RPC part-server launcher
 # for DeepSeek-V4.1-Flash (auto-detects GGUF UD-Q2_K_XL vs EXL3 2.9bpw from ds4.txt!).
 #   - --part-from 39 (15.1 GB): Layer 39 (384/384 host-free in VRAM) + 100-112/128 DSpark in VRAM
-#   - --part-from 37 (25.8 GB, 30.49 tok/s reasoning / 26.34 6-test avg record on 32 GB Windows):
-#       -PartFrom 37 -DraftVram 80 -CopyGb 12 -CpuThreads 8
+#   - --part-from 37 (UD-Q2_K_XL, 25.8 GB, 32.35 @ 8.1K / 29.93 @ 32.3K / 27.98 avg5 record on 32 GB Windows):
+#       -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CopyGb 12 -CpuThreads 8
 #       (11.3 GB VRAM + 100% of spilled experts pinned in Windows RAM via DMA, 0 cold SSD experts)
-#   - --part-from 36 (31.1 GB, 26.50 tok/s 5-test avg record on 32 GB Windows):
+#   - --part-from 37 (EXL3 2.9bpw, 24.8 GB, 26.16 @ 8.1K / 26.05 warm / 24.46 reason / 23.84 avg5 record!):
+#       -PackDir C:\maya-part37-29bpw\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CpuThreads 8
+#       (10.65 GB VRAM + 784 MiB free above WDDM floor + 100% RAM-backed spill, -22.5 GiB Linux RAM!)
+#   - --part-from 36 (UD-Q2_K_XL, 31.1 GB, 26.50 tok/s 5-test avg on 32 GB Windows):
 #       -PartFrom 36 -DraftVram 64 -CopyGb 12 -CpuThreads 8
 #       (11.2 GB VRAM + 12.0 GB WDDM-pinned RAM DMA, 0.0 GB unbuffered SSD reads, 9.45 GiB free Win RAM)
 #
@@ -13,10 +16,11 @@
 #   EXL3 2.9bpw:       hf download gopi87/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw-RPC-Part37 --local-dir C:\maya-part37-29bpw
 #
 # Pairs with Linux front launchers:
-#   UD-Q2_K_XL (part39): tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
-#   UD-Q2_K_XL (part37): tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh <WIN_IP>:50052
-#   UD-Q2_K_XL (part36): tools/ds4/start-ds4-1214-q2kxl-1m-rpc36.sh <WIN_IP>:50052
-#   EXL3 2.9bpw:         tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part39):  tools/ds4/restart-ds4-1214-q2kxl-1m-rpc-clean.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part37):  tools/ds4/start-ds4-1214-q2kxl-1m-rpc37.sh <WIN_IP>:50052
+#   UD-Q2_K_XL (part36):  tools/ds4/start-ds4-1214-q2kxl-1m-rpc36.sh <WIN_IP>:50052
+#   EXL3 2.9bpw (part37): tools/ds4/start-ds4-1214-2.9bpw-1m-rpc37.sh <WIN_IP>:50052
+#   EXL3 2.9bpw (part39): tools/ds4/restart-ds4-1214-2.9bpw-1m-rpc-clean.sh <WIN_IP>:50052
 #
 # Benchmarks & optimization by Gopi (@gopinath87607) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya
 param(
