@@ -163,6 +163,18 @@ $env:DS4_KV_ONE = "1"
 $env:DS4_X_EARLY = "1"
 $env:DS4_LATE_POST = "1"
 $env:DS4_SMCOPY_IN = "1"
+if (-not $IsGguf) {
+    # Verified lossless EXL3 GPU/CPU speedups (zero effect on GGUF packs)
+    $env:MAYA_EXL3_MV12_OPT = "1"
+    $env:MAYA_EXL3_AVX2_SHUF = "1"
+    $env:DS4_CPU_W16 = "1"
+    $env:DS4_X3_FAT_ROWS = "64"
+    $env:DS4_STREAM_COALESCE = "1"
+    $env:DS4_EXL3_DIRECT_SWAPS = "1"
+    $env:DS4_EXL3_DIRECT_SWAPS_PP = "1"
+    $env:DS4_ATTN_SLAB_MB = "16"
+    $env:DS4_W16_MB = "32"
+}
 # Keep profiling off for max throughput (set DS4_POOL_PROF=1 only for diagnostics)
 Remove-Item Env:DS4_POOL_PROF -ErrorAction SilentlyContinue
 if ($CopyGb -gt 0) {
