@@ -548,21 +548,21 @@ def build_q2kxl_evolution() -> str:
     W, H = 1280, 796
     out = svg_header(
         W, H,
-        "DeepSeek-V4.1-Flash UD-Q2_K_XL — Optimization Journey (M0 → Solo Tier A → 5-GPU RPC v2)",
-        "From 21.00 tok/s baseline to 27.51 avg5 / 30.49 peak decode (+45%) and 1,291 tok/s 32.3K prefill — 87 MB wire & VmSwap = 0 MiB",
+        "DeepSeek-V4.1-Flash UD-Q2_K_XL — Optimization Journey (M0 → Solo Tier A → 5-GPU RPC v6)",
+        "From 21.00 tok/s baseline to 27.98 avg5 / 32.35 peak decode (+54%) and 1,291 tok/s 32.3K prefill — 87 MB wire & VmSwap = 0 MiB",
     )
 
-    # ---- Panel A (Top-Left): Decode & Peak Progression M0 -> RPC37 v2 ----
+    # ---- Panel A (Top-Left): Decode & Peak Progression M0 -> RPC37 v6 ----
     ax, ay, aw, ah = 28, 86, 626, 444
     out.append(f'<rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="10" fill="{CARD}" stroke="{BORDER}"/>')
-    out.append(f'<text x="{ax + 18}" y="{ay + 28}" class="h2">Decode Milestone Progression (M0 → Solo Tier A → 5-GPU RPC v2)</text>')
+    out.append(f'<text x="{ax + 18}" y="{ay + 28}" class="h2">Decode Milestone Progression (M0 → Solo Tier A → 5-GPU RPC v6)</text>')
     out.append(f'<text x="{ax + 18}" y="{ay + 46}" class="lbl">5-prompt mean decode (bars), peak prompt decode (diamond), and EXL3 2.9bpw reference</text>')
 
     # Legend
     leg_e = [
         ("5-Prompt Mean Decode", C_EMERALD, 174),
         ("Peak Prompt Decode", C_PINK, 158),
-        ("EXL3 2.9bpw Reason (24.95)", C_AMBER, 0),
+        ("EXL3 2.9bpw 5G (26.16)", C_AMBER, 0),
     ]
     lx = ax + 18
     for lbl, col, step in leg_e:
@@ -571,16 +571,16 @@ def build_q2kxl_evolution() -> str:
         lx += step
 
     px0, py0, pw, ph = ax + 46, ay + 86, aw - 66, 250
-    max_y = 32.0
-    for yv in (0, 5, 10, 15, 20, 25, 30):
+    max_y = 35.0
+    for yv in (0, 5, 10, 15, 20, 25, 30, 35):
         yy = py0 + ph - (yv / max_y) * ph
         out.append(f'<line x1="{px0}" y1="{yy:.1f}" x2="{px0 + pw}" y2="{yy:.1f}" stroke="{GRID}" stroke-width="1"/>')
         out.append(f'<text x="{px0 - 8}" y="{yy + 4:.1f}" class="axis" text-anchor="end">{yv}</text>')
 
-    # EXL3 2.9bpw reasoning ref line (24.95)
-    y29 = py0 + ph - (24.95 / max_y) * ph
+    # EXL3 2.9bpw 5-GPU peak ref line (26.16)
+    y29 = py0 + ph - (26.16 / max_y) * ph
     out.append(f'<line x1="{px0}" y1="{y29:.1f}" x2="{px0 + pw}" y2="{y29:.1f}" stroke="{C_AMBER}" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.8"/>')
-    out.append(f'<text x="{px0 + 4}" y="{y29 - 5:.1f}" class="valsm" fill="{C_AMBER}">2.9bpw: 24.95</text>')
+    out.append(f'<text x="{px0 + 4}" y="{y29 - 5:.1f}" class="valsm" fill="{C_AMBER}">2.9bpw 5G: 26.16</text>')
 
     milestones = [
         ("M0", "Baseline", 21.00, 21.90, "949 slots", C_SLATE),
@@ -589,10 +589,11 @@ def build_q2kxl_evolution() -> str:
         ("M10", "+Peers+DN", 25.69, 27.69, "7.2 GB/s", C_TEAL),
         ("M16", "Solo TierA", 26.04, 29.75, "1,291 PF", "#10b981"),
         ("RPC36", "5-GPU v1", 26.50, 28.85, "-28.4G RAM", "#60a5fa"),
-        ("RPC37", "5-GPU v2", 27.51, 30.49, "87MB BF16", C_EMERALD),
+        ("RPC37", "5-GPU v2", 27.51, 30.49, "87MB BF16", "#22c55e"),
+        ("RPC37", "v6 Q8+RP", 27.98, 32.35, "-529M DSpk", C_EMERALD),
     ]
     mw = pw / len(milestones)
-    bw = 38
+    bw = 34
     peak_pts = []
     for i, (mcode, msub, mean5, peak, mnote, col) in enumerate(milestones):
         cx = px0 + mw * (i + 0.5)
@@ -616,11 +617,11 @@ def build_q2kxl_evolution() -> str:
     out.append(f'<rect x="{ax + 18}" y="{ay + 394}" width="{aw - 36}" height="38" rx="6" fill="{SUBCARD}" stroke="{GRID}"/>')
     out.append(
         f'<text x="{ax + 28}" y="{ay + 410}" class="lbl">'
-        f'<tspan fill="{C_EMERALD}" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="{C_CYAN}" font-weight="700">5-GPU RPC v2:</tspan> 27.51 avg5 · 30.34 @8K · 30.49 reason · 28.01 @32K.</text>'
+        f'<tspan fill="{C_EMERALD}" font-weight="700">Solo Tier A:</tspan> 1,291 PF @32K · <tspan fill="{C_CYAN}" font-weight="700">5-GPU RPC v6:</tspan> 27.98 avg5 · 32.35 @8K · 29.93 @32K · 30.49 reason.</text>'
     )
     out.append(
         f'<text x="{ax + 28}" y="{ay + 425}" class="axis">'
-        f'Protocol v2 TRIM+BF16+IDLE_SETTLE cuts wire 175.4 → 87.0 MB (63 ms total send) &amp; saves -23 GiB Linux RAM.</text>'
+        f'DS4_DRAFT_DENSE_Q8=1 (-529 MB DSpark VRAM) + ROUTE_PRED + Protocol v2 BF16 (87 MB wire, -23 GiB Linux RAM).</text>'
     )
 
     # ---- Panel B (Top-Right): Verify Round Latency (T=1..6, ms/round) ----

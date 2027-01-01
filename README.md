@@ -233,7 +233,7 @@ All primary 4-GPU numbers below were measured on the same heterogeneous workstat
 #### 2. DeepSeek-V4.1-Flash Prefill Scaling: Short Prompts (`78–3K`) & Medium/Long Context (`8.1K–450K`)
 ![DeepSeek-V4.1-Flash Short, Medium & Long Prefill Scaling](docs/ds4-prefill-short-long.svg)
 
-#### 3. `UD-Q2_K_XL` Optimization Journey (`M0` → Solo Tier A → 5-GPU RPC v2) & Verify Round Latency (`T=1..6`)
+#### 3. `UD-Q2_K_XL` Optimization Journey (`M0` → Solo Tier A → 5-GPU RPC v6) & Verify Round Latency (`T=1..6`)
 ![DeepSeek-V4.1-Flash UD-Q2_K_XL Optimization Journey](docs/ds4-q2kxl-evolution.svg)
 
 #### 4. 5-GPU 1 Gbps Ethernet RPC (`Linux 4× GPU + Windows RTX 3080 16 GB`) & Protocol v2 Wire Compression
