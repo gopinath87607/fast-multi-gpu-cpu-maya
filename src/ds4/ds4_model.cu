@@ -3602,11 +3602,47 @@ struct Model::Impl {
             }
             w.swap(p);
         }
+        // DS4_DRAFT_DENSE_Q8=1|q8_0|q5_k|q4_k|iq4_xs (100% lossless for output tokens — DSpark drafter only):
+        // Quantizes DSpark's BF16 dense matrices (mtp.*) at load to Q8_0 (~529 MB VRAM saved, unlocks INT8 TC
+        // DS4_Q8MV_TC=2 & fused int8 HC_FUSE/DECODE_TRIM) or optionally q5_k/q4_k/iq4_xs (-720..-812 MB VRAM).
+        const int dq_mode = (!q8 && lb <= 0 && (k % 32) == 0) ? draft_dense_q8_mode(pre) : 0;
+        bool q8_eff = q8;
+        int rq = q8 ? dense_req_type(pre) : -1;
+        size_t dq_orig_b = 0;
+        if (dq_mode > 0) {
+            const double tq0 = now_ms();
+            dq_orig_b = w.size();
+            const size_t q8_rb = markov_q8_row_bytes(k);
+            std::vector<uint8_t> q8w((size_t) n * q8_rb);
+            const int nth = (n >= 256) ? std::min(8, std::max(1, (int) std::thread::hardware_concurrency())) : 1;
+            if (nth > 1) {
+                std::vector<std::thread> qth;
+                qth.reserve((size_t) nth);
+                for (int ti = 0; ti < nth; ++ti) {
+                    const int r0i = (int) ((size_t) n * (size_t) ti / (size_t) nth);
+                    const int r1i = (int) ((size_t) n * (size_t) (ti + 1) / (size_t) nth);
+                    if (r1i <= r0i) continue;
+                    qth.emplace_back([&, r0i, r1i] {
+                        markov_q8_rows(w.data() + (size_t) r0i * (size_t) k * 2, kMarkovBF16,
+                                       (size_t) (r1i - r0i), k, q8w.data() + (size_t) r0i * q8_rb);
+                    });
+                }
+                for (auto& th : qth) th.join();
+            } else {
+                markov_q8_rows(w.data(), kMarkovBF16, (size_t) n, k, q8w.data());
+            }
+            w.swap(q8w);
+            q8_eff = true;
+            draft_q8_orig.fetch_add((uint64_t) dq_orig_b, std::memory_order_relaxed);
+            draft_q8_new.fetch_add((uint64_t) w.size(), std::memory_order_relaxed);
+            draft_q8_n.fetch_add(1, std::memory_order_relaxed);
+            draft_q8_us.fetch_add((uint64_t) ((now_ms() - tq0) * 1000.0), std::memory_order_relaxed);
+            if (dq_mode > 1) rq = dq_mode;
+        }
         // MAYA_DS4_DENSE_REQ=q5_k|q4_k|iq4_xs (opt-in, CHANGES THE ANSWERS): the Q8_0 dense matrices
         // MAYA_DS4_DENSE_REQ_MATCH names (default the attention's three largest: attn.wq_b, attn.wo_a, attn.wo_b)
         // re-quantized at load by ggml's quantizer - fewer bytes every token reads, and VRAM the experts then take.
         // They then run as a GGUF's low-bit dense matrix does (ds4_iq's GEMV, its FP16 rows for a prompt)
-        const int rq = q8 ? dense_req_type(pre) : -1;
         bool req = false;
         if (rq >= 0) {
             std::vector<uint8_t> o;
@@ -3614,7 +3650,8 @@ struct Model::Impl {
             const double t0 = now_ms();
             // the converted bytes kept in the pack (<pack>/dense-req-<type>/<name>.bin, a header with the source's size
             // and a sampled checksum): a later start reads them instead of converting again
-            const std::string dir = this->o.pack + "/dense-req-" + dense_req_name(),
+            const std::string req_tag = dq_mode > 1 ? ("mtp-" + std::string(draft_dense_q8_tag())) : std::string(dense_req_name());
+            const std::string dir = this->o.pack + "/dense-req-" + req_tag,
                               file = dir + "/" + pre + (np > 1 ? "." + std::to_string(part) + "-of-" + std::to_string(np) +
                                                                      (r0 >= 0 ? "." + std::to_string(r0) : "")
                                                                : "") + ".bin";
@@ -3643,10 +3680,15 @@ struct Model::Impl {
                 }
             }
             if (ok) {
-                dense_req_saved += (double) w.size() - (double) o.size();
-                dense_req_ms += now_ms() - t0;
-                ++dense_req_n;
-                dense_req_cached += cached ? 1 : 0;
+                if (dq_mode > 1) {
+                    draft_q8_new.fetch_sub((uint64_t) (w.size() - o.size()), std::memory_order_relaxed);
+                    draft_q8_us.fetch_add((uint64_t) ((now_ms() - t0) * 1000.0), std::memory_order_relaxed);
+                } else {
+                    dense_req_saved += (double) w.size() - (double) o.size();
+                    dense_req_ms += now_ms() - t0;
+                    ++dense_req_n;
+                    dense_req_cached += cached ? 1 : 0;
+                }
                 w.swap(o);
                 req = true;
             } else {   // (a reason once: a build without ggml says it for every matrix)
@@ -3662,14 +3704,39 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
-        m.fmt = req ? gg::kFmtGG : q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
+        m.fmt = req ? gg::kFmtGG : q8_eff ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
         m.gg_type = req ? rq : lb > 0 ? lb : 0;
         m.raw = dp;
         m.k = k;
         m.n = n;
         m.ld = req ? (int) ((size_t) gg::iq::block_bytes(rq) * (size_t) (k / 256))
-                   : q8 || lb > 0 ? (int) bytes_of((size_t) k) : k;
+                   : q8_eff ? (int) ((size_t) (k / 32) * gg::kQ8Bytes)
+                   : lb > 0 ? (int) bytes_of((size_t) k) : k;
         return true;
+    }
+    // DS4_DRAFT_DENSE_Q8: lossless drafter-only BF16 -> Q8_0 (1) or Q5_K/Q4_K/IQ4_XS compression
+    std::atomic<uint64_t> draft_q8_orig{0}, draft_q8_new{0}, draft_q8_us{0};
+    std::atomic<int> draft_q8_n{0};
+    static const char* draft_dense_q8_tag() {
+        const char* v = ds4_env("DS4_DRAFT_DENSE_Q8");
+        if (v == nullptr || *v == 0 || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return "";
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "q8_0") == 0) return "q8_0";
+        return v;
+    }
+    static int draft_dense_q8_mode(const std::string& pre) {
+        if (pre.rfind("mtp.", 0) != 0) return 0;
+        static const int mode = [] {
+            const char* v = ds4_env("DS4_DRAFT_DENSE_Q8");
+            if (v == nullptr || *v == 0 || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
+            const std::string s(v);
+            if (s == "1" || s == "q8_0") return 1;
+            if (s == "q5_k") return gg::iq::kQ5_K;
+            if (s == "q4_k") return gg::iq::kQ4_K;
+            if (s == "iq4_xs") return gg::iq::kIQ4_XS;
+            std::fprintf(stderr, "ds4: DS4_DRAFT_DENSE_Q8=%s not known (1|q8_0|q5_k|q4_k|iq4_xs): keeping BF16\n", v);
+            return 0;
+        }();
+        return mode;
     }
     // (MAYA_DS4_DENSE_REQ) the ggml type a dense matrix `pre` is re-quantized to, -1: kept as it is
     double dense_req_saved = 0, dense_req_ms = 0;
@@ -3956,7 +4023,14 @@ struct Model::Impl {
     }
 
     size_t mat_bytes(const std::string& pre) const {
-        if (const Tensor* t = pk.get(pre + ".weight")) return align256(t->bytes);
+        if (const Tensor* t = pk.get(pre + ".weight")) {
+            const int dq = (t->dtype == "BF16" || t->dtype == "F16") && t->shape.size() == 2 && (t->shape[1] % 32 == 0)
+                               ? draft_dense_q8_mode(pre) : 0;
+            if (dq == 1) return align256((size_t) t->shape[0] * ((size_t) t->shape[1] / 32) * gg::kQ8Bytes);
+            if (dq > 1 && (t->shape[1] % 256 == 0))
+                return align256((size_t) t->shape[0] * ((size_t) t->shape[1] / 256) * (size_t) gg::iq::block_bytes(dq));
+            return align256(t->bytes);
+        }
         size_t b = 0;
         for (const char* s : {".trellis", ".suh", ".svh"})
             if (const Tensor* t = pk.get(pre + s)) b += align256(t->bytes);
@@ -6060,6 +6134,15 @@ struct Model::Impl {
         }
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
+        if (const int dqn = draft_q8_n.load(std::memory_order_relaxed); dqn > 0) {
+            const double ob = (double) draft_q8_orig.load(std::memory_order_relaxed) / 1e6;
+            const double nb = (double) draft_q8_new.load(std::memory_order_relaxed) / 1e6;
+            const double ms = (double) draft_q8_us.load(std::memory_order_relaxed) / 1000.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_DRAFT_DENSE_Q8=%s: quantized %d DSpark BF16 dense matrices "
+                         "(%.1f -> %.1f MB, saved %.1f MB VRAM in %.0f ms; 100%% lossless)\n",
+                         draft_dense_q8_tag(), dqn, ob, nb, ob - nb, ms);
+        }
         for (auto& t : pre_th) t.join();
         embed_th.join();
         for (const auto& e : dense_errs)

@@ -26,12 +26,14 @@ param(
     [int]$Port = 50052,
     [int]$PartFrom = 39,
     [int]$Gpu = 0,
-    [int]$ReserveMiB = 750,
+    [int]$ReserveMiB = 450,
     [int]$MaxContext = 1048576,
     [int]$DraftVram = 100,
     [int]$DraftRecent = -1,
     [int]$DraftShortlist = 0,
+    [string]$DraftDenseQ8 = "1",
     [int]$RoutePred = 1,
+    [int]$PrefillCpu = 1,
     [int]$CpuThreads = 8,
     [ValidateSet("", "cores", "pcores", "node", "smt")]
     [string]$CpuLane = "",
@@ -117,6 +119,19 @@ $env:DS4_DRAFT_PRIOR = "$DraftPrior"
 $env:DS4_DSPARK_CONF = "0.60"
 $env:DS4_MARKOV_Q8 = "1"
 $env:DS4_MARKOV_MARGIN = "12.0"
+if (-not [string]::IsNullOrWhiteSpace($DraftDenseQ8) -and $DraftDenseQ8 -ne "0" -and $DraftDenseQ8 -ne "off") {
+    $env:DS4_DRAFT_DENSE_Q8 = "$DraftDenseQ8"
+} else {
+    Remove-Item Env:DS4_DRAFT_DENSE_Q8 -ErrorAction SilentlyContinue
+}
+if ($PrefillCpu -gt 0) {
+    $env:MAYA_DS4_PREFILL_CPU = "1"
+    $env:DS4_PREFILL_CPU_SORT = "1"
+    $env:DS4_PREFILL_CPU_CHEAP = "1"
+    $env:DS4_PREFILL_CPU_MAX_T = "$PrefillChunk"
+} else {
+    Remove-Item Env:MAYA_DS4_PREFILL_CPU -ErrorAction SilentlyContinue
+}
 $env:DS4_RECENT = "32"
 $env:DS4_RECENT_FIT = "2"
 $env:DS4_RECENT_SCORE = "1"

@@ -49,6 +49,7 @@
     "DS4_EG_IOURING": "1",
     "MAYA_DS4_DRAFT_VRAM": "32",
     "DS4_DRAFT_RECENT": "8",
+    "DS4_DRAFT_DENSE_Q8": "1",
     "MAYA_DS4_DRAFT_COST": "1",
     "DS4_DSPARK_CONF": "0.60",
     "DS4_DRAFT_PRIOR": "0.05",
