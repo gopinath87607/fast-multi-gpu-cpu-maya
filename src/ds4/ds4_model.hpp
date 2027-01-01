@@ -227,6 +227,11 @@ public:
     bool ablate_loaded() const;
     void set_ablate(bool on);
     bool ablating() const;
+    /// Opt-in Delta-style decode route turbo controls (DS4_ROUTE_BIAS / _ROWS / DS4_OFFVRAM_SKIP_W / _ROWS /
+    /// DS4_ANSWER_ROUTE_BIAS). All default to 0.0f (100% bit-exact lossless routing). set_route_turbo() updates live
+    /// trunk decode routing (and mirrors over 5-GPU RPC kTurbo when negotiated); prompts & DSpark drafter are unaffected.
+    void set_route_turbo(float prior0, float prior1, float off_skip_w, float row_skip_w);
+    void route_turbo_defaults(float& prior0, float& prior1, float& off_skip_w, float& row_skip_w) const;
     /// The request's log-probabilities (GEN logprobs=<k>, ds4_logprobs.hpp) for every pick after this - sample(),
     /// sample_multi(), verify() and verify_multi() alike: logprobs() then holds a row for each token the pick returned
     /// (verify: the accepted drafts, then the token after them), each its token's logprob and its row's top k, from the

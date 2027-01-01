@@ -43,6 +43,12 @@ param(
     [string]$CpuLane = "",
     [int]$PrefillChunk = 8384,
     [double]$DraftPrior = 0.05,
+    [int]$DnPair = 1,
+    [int]$DsparkSample = 0,
+    [double]$RouteBias = 0.0,
+    [string]$RouteBiasRows = "",
+    [double]$OffVramSkip = 0.0,
+    [double]$OffVramSkipRows = 0.0,
     [int]$DecodeTrim = -1,
     [ValidateSet("off", "on", "auto")]
     [string]$MmapExperts = "off",
@@ -120,6 +126,36 @@ if ($DraftShortlist -ge 1024) {
     Remove-Item Env:DS4_DRAFT_SHORTLIST -ErrorAction SilentlyContinue
 }
 $env:DS4_DRAFT_PRIOR = "$DraftPrior"
+if ($DnPair -gt 0) {
+    $env:MAYA_IQ_DN_PAIR = "$DnPair"
+} else {
+    Remove-Item Env:MAYA_IQ_DN_PAIR -ErrorAction SilentlyContinue
+}
+if ($DsparkSample -gt 0) {
+    $env:DS4_DSPARK_SAMPLE = "1"
+} else {
+    Remove-Item Env:DS4_DSPARK_SAMPLE -ErrorAction SilentlyContinue
+}
+if ($RouteBias -gt 0) {
+    $env:DS4_ROUTE_BIAS = "$RouteBias"
+} else {
+    Remove-Item Env:DS4_ROUTE_BIAS -ErrorAction SilentlyContinue
+}
+if (-not [string]::IsNullOrWhiteSpace($RouteBiasRows)) {
+    $env:DS4_ROUTE_BIAS_ROWS = "$RouteBiasRows"
+} else {
+    Remove-Item Env:DS4_ROUTE_BIAS_ROWS -ErrorAction SilentlyContinue
+}
+if ($OffVramSkip -gt 0) {
+    $env:DS4_OFFVRAM_SKIP_W = "$OffVramSkip"
+} else {
+    Remove-Item Env:DS4_OFFVRAM_SKIP_W -ErrorAction SilentlyContinue
+}
+if ($OffVramSkipRows -gt 0) {
+    $env:DS4_OFFVRAM_SKIP_ROWS = "$OffVramSkipRows"
+} else {
+    Remove-Item Env:DS4_OFFVRAM_SKIP_ROWS -ErrorAction SilentlyContinue
+}
 $env:DS4_DSPARK_CONF = "0.60"
 $env:DS4_MARKOV_Q8 = "1"
 $env:DS4_MARKOV_MARGIN = "12.0"

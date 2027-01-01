@@ -1848,8 +1848,12 @@ class StrataEngine:
         keys = ""
         t = sampling.get("temperature")
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
-        think = f" think_budget={tb} think_end={te}" if isinstance(tb, int) and isinstance(te, int) and tb > 0 and \
-            te >= 0 else ""
+        if isinstance(tb, int) and isinstance(te, int) and tb > 0 and te >= 0:
+            think = f" think_budget={tb} think_end={te}"
+        elif isinstance(te, int) and not isinstance(te, bool) and te >= 0:
+            think = f" think_end={te}"   # lets DS4_ANSWER_ROUTE_BIAS track </think> even with unlimited budget
+        else:
+            think = ""
         also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
         if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
             think += f" think_end_also={also}"
@@ -1893,6 +1897,9 @@ class StrataEngine:
             if isinstance(sn, int) and not isinstance(sn, bool) and 0 <= sn <= 15:
                 tune_keys += f" spec_n_min={sn}"
             tune_keys += glm_dsa_tune.engine_keys(tune)   # GLM-5.3's engine knobs (nothing without them)
+        rb = (tune.get("route_bias") if isinstance(tune, dict) and "route_bias" in tune else sampling.get("route_bias"))
+        if isinstance(rb, (int, float)) and not isinstance(rb, bool) and 0.0 <= float(rb) <= 4.0:
+            tune_keys += f" route_bias={float(rb)!r}"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")

@@ -15,6 +15,7 @@
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
+#include "ds4_turbo.hpp"
 #include "ds4_fly.hpp"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "ds4_numerics.cuh"   // (--drafter dfly2: e4m3/bf16 decoding in the M3 probe kernel)
@@ -1687,25 +1688,36 @@ struct Model::Impl {
         std::vector<float> attn_out[kDfStages], ffn_out[kDfStages], collapsed[kDfStages], ctx_latent[kDfStages];
         std::vector<int> moe_picks[kDfStages], picks[kDfStages], ctx_index[kDfStages];
     } dfp;
-    // DS4_ROUTE_PRIOR (MAYA_DS4_ROUTE_PRIOR; CHANGES THE ANSWERS, 0 = off): a decoded token's, a verify window's and the
-    // drafter's routing (the async path's route_publish / route_pair) add route_prior to the selection score of each
-    // expert this GPU holds in VRAM; the weights stay the router's.  prior_now is route_prior while step(), verify(),
-    // step_runs() or the drafter run, 0 otherwise - a prompt's windows (feed_windows) and its chunks route as before
-    float route_prior = 0.0f;
+    // DS4_ROUTE_PRIOR / DS4_ROUTE_BIAS + DS4_ROUTE_BIAS_ROWS + DS4_OFFVRAM_SKIP_W / _ROWS (CHANGES THE ANSWERS, 0 = off):
+    // a decoded token's, a verify window's and (optionally) the drafter's routing add prior to the selection score of each
+    // expert this GPU holds in VRAM (weights stay the router's) and optionally skip light off-VRAM picks.
+    // turbo_now is turbo_live while step(), verify(), step_runs() or the drafter run, zero otherwise (prompts stay exact).
+    turbo::RouteTurbo turbo_default{};
+    turbo::RouteTurbo turbo_live{};
+    turbo::RouteTurbo turbo_now{};
     float draft_prior = 0.0f;   // DS4_DRAFT_PRIOR (100% lossless: applies ONLY to DSpark l.mtp drafter blocks)
-    float prior_now = 0.0f;
-    struct PriorScope {   // prior_now = v for a scope, then back
-        float& at;
-        const float was;
-        PriorScope(float& a, float v) : at(a), was(a) { a = v; }
-        ~PriorScope() { at = was; }
+    struct TurboScope {   // turbo_now = v for a scope, then back
+        turbo::RouteTurbo& at;
+        const turbo::RouteTurbo was;
+        TurboScope(turbo::RouteTurbo& a, const turbo::RouteTurbo& v) : at(a), was(a) { at = v; }
+        ~TurboScope() { at = was; }
     };
     // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
     // round the scores differently).  DS4_DRAFT_PRIOR applies strictly to DSpark drafter blocks (l.mtp) so target
     // trunk verification remains 100% lossless.
-    float prior_for(const Layer& l) const {
+    float prior0_for(const Layer& l) const {
         if (l.mtp && draft_prior > 0.0f && l.n_vram < l.n_exp) return draft_prior;
-        return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f;
+        return turbo_now.prior0 > 0.0f && l.n_vram < l.n_exp ? turbo_now.prior0 : 0.0f;
+    }
+    float prior1_for(const Layer& l) const {
+        if (l.mtp && draft_prior > 0.0f && l.n_vram < l.n_exp) return draft_prior;
+        return (turbo_now.prior0 > 0.0f || turbo_now.prior1 > 0.0f) && l.n_vram < l.n_exp ? turbo_now.prior1 : 0.0f;
+    }
+    float off_skip_for(const Layer& l) const {
+        return !l.mtp && l.n_vram < l.n_exp ? turbo_now.off_skip_w : 0.0f;
+    }
+    float row_skip_for(const Layer& l) const {
+        return !l.mtp && l.n_vram < l.n_exp ? turbo_now.row_skip_w : 0.0f;
     }
     // DS4_RECENT_SCORE=1|2 (opt-in, 100% lossless: HybriMoE/FineMoE decaying routing-weight*frequency eviction +
     // admission guard for DS4_RECENT & DS4_KV_GROW slots; 0 = classic pure LRU).
@@ -5066,19 +5078,38 @@ struct Model::Impl {
                                      "the next layer's, then the routing and the guesses (DS4_ROUTE_FUSE)%s\n",
                              route_fuse_win ? "; a decode window's rows too (DS4_ROUTE_FUSE=2)" : "");
         }
-        if (const char* v = ds4_env("DS4_ROUTE_PRIOR")) {   // (MAYA_DS4_ROUTE_PRIOR)
+        const char* rp_v = ds4_env("DS4_ROUTE_PRIOR");
+        if (rp_v == nullptr) rp_v = ds4_env("DS4_ROUTE_BIAS");
+        if (rp_v != nullptr && rp_v[0] != '\0') {   // (MAYA_DS4_ROUTE_PRIOR / DS4_ROUTE_BIAS)
             char* end = nullptr;
-            const float f = std::strtof(v, &end);
-            if (end == v || *end != '\0' || !std::isfinite(f) || f < 0.0f) {
-                err = std::string("DS4_ROUTE_PRIOR=") + v + ": a number >= 0 (0 = off)";
+            const float f = std::strtof(rp_v, &end);
+            if (end == rp_v || *end != '\0' || !std::isfinite(f) || f < 0.0f) {
+                err = std::string("DS4_ROUTE_BIAS=") + rp_v + ": a number >= 0 (0 = off)";
                 return false;
             }
-            route_prior = f;
-            if (route_prior > 0.0f)
-                std::fprintf(stderr, "ds4: DS4_ROUTE_PRIOR=%g: decode, verify windows and the drafter pick an expert held "
-                                     "in VRAM with %g more on its routing score, weights unchanged (changes the "
-                                     "answers; prompts route as before)\n", route_prior, route_prior);
+            turbo_default.prior0 = f;
+            turbo_default.prior1 = f;
         }
+        if (const char* v = ds4_env("DS4_ROUTE_BIAS_ROWS")) {   // e.g. "0.05/0.25": row 0 gets b0, draft rows ramp -> b1
+            const turbo::RowBiasEnds rb = turbo::parse_row_bias(v);
+            if (!rb.on && std::strcmp(v, "0") != 0 && std::strcmp(v, "0/0") != 0 && std::strcmp(v, "0,0") != 0) {
+                err = std::string("DS4_ROUTE_BIAS_ROWS=") + v + ": expected b0/b1 in [0, 4]";
+                return false;
+            }
+            turbo_default.prior0 = rb.b0;
+            turbo_default.prior1 = rb.b1;
+        }
+        if (const char* v = ds4_env("DS4_OFFVRAM_SKIP_W")) {
+            turbo_default.off_skip_w = turbo::parse_clamped_float(v, 0.0f, 0.9f, 0.0f);
+        }
+        if (const char* v = ds4_env("DS4_OFFVRAM_SKIP_ROWS")) {
+            turbo_default.row_skip_w = turbo::parse_clamped_float(v, 0.0f, 0.9f, 0.0f);
+        }
+        turbo_live = turbo_default;
+        if (turbo_default.active())
+            std::fprintf(stderr, "ds4: Turbo routing (opt-in; changes answers, prompts stay exact): prior0=%g prior1=%g "
+                                 "offvram_skip_w=%g offvram_skip_rows=%g\n",
+                         turbo_default.prior0, turbo_default.prior1, turbo_default.off_skip_w, turbo_default.row_skip_w);
         if (const char* v = ds4_env("DS4_DRAFT_PRIOR")) {   // (MAYA_DS4_DRAFT_PRIOR: 100% lossless, DSpark only)
             char* end = nullptr;
             const float f = std::strtof(v, &end);
@@ -24188,7 +24219,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     // running product at least cum_min) - the lazy head stops where it stops, but not before min_n rows
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int max_n = 0,
                 float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0) {
-        PriorScope ps(prior_now, route_prior);   // (the DSpark blocks route through layer() too)
+        TurboScope ts(turbo_now, turbo_live);   // (the DSpark blocks route through layer() too)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -24518,7 +24549,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
-        PriorScope ps(prior_now, route_prior);
+        TurboScope ts(turbo_now, turbo_live);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -25674,7 +25705,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const double tv = now_ms();
         bool ok;
         {
-            PriorScope ps(prior_now, route_prior);
+            TurboScope ts(turbo_now, turbo_live);
             ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
         }
         graphs_step = false;
@@ -25902,7 +25933,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         tok_ab_begin();
         bool ok;
         {
-            PriorScope ps(prior_now, route_prior);
+            TurboScope ts(turbo_now, turbo_live);
             graphs_step = true;   // (MAYA_DS4_GRAPHS: a decode step's window, not a prompt's, may replay a graph)
             ok = forward(&token, 1, want_logits ? 1 : 0, err);
             graphs_step = false;
@@ -32383,7 +32414,10 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                 rp.k = l.k_exp;
                 rp.route_scale = g.route_scale;
                 rp.vram = rh_vtab(l);
-                rp.prior = prior_for(l);
+                rp.prior = prior0_for(l);
+                rp.prior1 = prior1_for(l);
+                rp.off_skip_w = off_skip_for(l);
+                rp.row_skip_w = row_skip_for(l);
                 rp.x = d.x;
                 rp.dim = D;
                 rp.idx = d.ridx;
@@ -32431,7 +32465,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
                               na[0], na[1], (!mbox_st.ready && lead && self_answer) ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l), l.mtp);
+                              prior0_for(l), l.mtp, prior1_for(l), off_skip_for(l), row_skip_for(l));
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {
@@ -33374,7 +33408,7 @@ the page cache this host leaves\n", (double) want / 1e9, (unsigned long long) n_
         const double tl = now_ms();
         spec_win = spec;
         {
-            PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
+            TurboScope ts(turbo_now, turbo_live);   // (a multi step's rows are decoded tokens or verify windows)
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
         }
         spec_win = false;
@@ -34138,6 +34172,22 @@ void Model::set_logit_bias(const std::vector<std::pair<int, float>>& entries) {
         }
         p_->part_mirror(part::kBias, w);
     }
+}
+void Model::set_route_turbo(float prior0, float prior1, float off_skip_w, float row_skip_w) {
+    turbo::RouteTurbo next;
+    next.prior0 = std::isfinite(prior0) && prior0 > 0.0f ? prior0 : 0.0f;
+    next.prior1 = std::isfinite(prior1) && prior1 >= 0.0f ? prior1 : next.prior0;
+    next.off_skip_w = std::isfinite(off_skip_w) ? std::max(0.0f, std::min(0.9f, off_skip_w)) : 0.0f;
+    next.row_skip_w = std::isfinite(row_skip_w) ? std::max(0.0f, std::min(0.9f, row_skip_w)) : 0.0f;
+    if (next == p_->turbo_live) return;
+    p_->turbo_live = next;
+    if (p_->part_link()) p_->part_send_turbo();
+}
+void Model::route_turbo_defaults(float& prior0, float& prior1, float& off_skip_w, float& row_skip_w) const {
+    prior0 = p_->turbo_default.prior0;
+    prior1 = p_->turbo_default.prior1;
+    off_skip_w = p_->turbo_default.off_skip_w;
+    row_skip_w = p_->turbo_default.row_skip_w;
 }
 void Model::set_logprobs(int k, int force) {
     p_->lp_k = k < 0 ? -1 : std::min(k, kTopLogprobs);

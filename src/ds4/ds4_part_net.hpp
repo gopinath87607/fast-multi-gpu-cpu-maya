@@ -34,6 +34,7 @@ enum Op : uint32_t {
     kShm = 19,       // a front on the part's own PC: the name and size of the shared memory its chunks' rows go through
     kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
     kImages = 21,    // front vision tower image token spans [start, len) so remote layers apply ffn.gate.bias_vl bit-exactly
+    kTurbo = 22,     // front live route turbo settings (prior0, prior1, off_skip_w, row_skip_w) mirrored to part layers
     kReply = 100,
 };
 

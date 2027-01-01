@@ -33,6 +33,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_turbo.hpp"
 #include "ds4_watchdog.hpp"
 #include "../core/lmx_cpu_opt.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -659,6 +660,7 @@ struct Req {
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
     int lookup = -1;        // suffix_draft=0|1: this request's prompt lookup off / on (-1: as the engine was started)
     int trust = -1;         // lookup_trust=0|1: its trusted rounds without a draft off / on (-1: MAYA_DS4_LOOKUP_TRUST)
+    float route_bias = -1.0f;   // route_bias=<f>: per-request override of DS4_ROUTE_BIAS (0 = exact; -1 = engine default)
     // the penalties (penalty_last_n / _repeat / _freq / _present, llama.cpp's): over the last pen_n tokens of the state
     // (-1: the whole context, which the engine caps at its window; 0: none)
     int pen_n = 0;
@@ -827,6 +829,11 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);   // (the server's strata_tune names)
         else if (k == "suffix_draft") r.lookup = std::atoi(v.c_str()) != 0;
         else if (k == "lookup_trust") r.trust = std::atoi(v.c_str()) != 0;
+        else if (k == "route_bias") {
+            char* end = nullptr;
+            const float f = std::strtof(v.c_str(), &end);
+            if (end != v.c_str() && *end == '\0' && std::isfinite(f) && f >= 0.0f && f <= 4.0f) r.route_bias = f;
+        }
         else if (k == "penalty_last_n") r.pen_n = std::atoi(v.c_str());
         else if (k == "penalty_repeat") r.pen_repeat = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
@@ -924,6 +931,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     if (m.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
         std::printf("INFO ablate=1 ablate_default=%d\n", m.ablating() ? 1 : 0);
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // Opt-in Delta 1.0 phase-aware Turbo routing (DS4_ANSWER_ROUTE_BIAS / DS4_THINK_FIRST / GEN route_bias=<f>):
+    // Defaults to off (< 0 / 0) so 100% lossless exact routing is untouched unless opted in.
+    maya::ds4::turbo::RouteTurbo turbo_base{};
+    m.route_turbo_defaults(turbo_base.prior0, turbo_base.prior1, turbo_base.off_skip_w, turbo_base.row_skip_w);
+    maya::ds4::turbo::PhasePolicy phase_pol{};
+    if (const char* v = ds4_env("DS4_ANSWER_ROUTE_BIAS"))
+        phase_pol.answer_bias = maya::ds4::turbo::parse_clamped_float(v, 0.0f, 4.0f, -1.0f);
+    if (const char* v = ds4_env("DS4_THINK_FIRST"))
+        phase_pol.think_first = std::max(0, std::atoi(v));
+    if (const char* v = ds4_env("DS4_THINK_FIRST_BIAS"))
+        phase_pol.think_first_bias = maya::ds4::turbo::parse_clamped_float(v, 0.0f, 4.0f, 0.10f);
+    if (const char* v = ds4_env("DS4_THINK_END_ID")) {
+        const int id = std::atoi(v);
+        if (id >= 0) phase_pol.default_think_end = id;
+    }
+    if (phase_pol.active())
+        std::fprintf(stderr, "maya ds4 serve: phase-aware route bias active (answer_bias=%g, think_first=%d @ %g, "
+                             "default_think_end=%d)\n",
+                     phase_pol.answer_bias, phase_pol.think_first, phase_pol.think_first_bias,
+                     phase_pol.default_think_end);
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
     else
@@ -2215,6 +2242,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (#363: the budget was the GLM engine's only - DeepSeek reasoned past it to max_tokens.  A round never runs
         //  past the budget, and the round at it is a plain step whose next token, not fed yet, becomes think_end)
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
+        // Phase-aware Turbo routing (DS4_ANSWER_ROUTE_BIAS / DS4_THINK_FIRST / per-request route_bias=<f>):
+        // Tracks </think> independently of thinking_budget so unlimited thinking still switches to exact answers!
+        const int phase_te = r.think_end >= 0 ? r.think_end : phase_pol.default_think_end;
+        bool phase_in_think = true;
+        if (phase_te >= 0 && !r.ids.empty()) {
+            const size_t tail0 = r.ids.size() > 8 ? r.ids.size() - 8 : 0;
+            for (size_t i = tail0; i < r.ids.size(); ++i)
+                if (r.ids[i] == phase_te) { phase_in_think = false; break; }
+        }
+        const bool turbo_ctl = phase_pol.active() || r.route_bias >= 0.0f;
+        const auto apply_phase_turbo = [&]() {
+            if (!turbo_ctl) return;
+            const auto tc = phase_pol.eval(turbo_base, phase_in_think, produced, r.route_bias);
+            m.set_route_turbo(tc.prior0, tc.prior1, tc.off_skip_w, tc.row_skip_w);
+        };
+        apply_phase_turbo();
         for (;;) {
             if (in.stop.load()) {
                 finish = "cancel";
@@ -2233,6 +2276,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             beat();
             ++produced;
             if (lk) lk->sfx.append(tok);
+            if (phase_in_think && phase_te >= 0 && tok == phase_te) phase_in_think = false;
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
@@ -2245,6 +2289,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
+                apply_phase_turbo();
                 int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 const bool close_think = in_think && (produced >= r.think_budget || r.soft_hit);
                 if (close_think) room = 1;
@@ -2283,6 +2328,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         m.set_logprobs(-1);
+        if (turbo_ctl)
+            m.set_route_turbo(turbo_base.prior0, turbo_base.prior1, turbo_base.off_skip_w, turbo_base.row_skip_w);
         if (dump_f != nullptr) std::fflush(dump_f);
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
         //  the checkpoint at this prompt's end)

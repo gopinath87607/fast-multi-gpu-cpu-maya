@@ -75,6 +75,7 @@ struct PartTx {
 static constexpr uint32_t kPoolCapTrim   = 1u << 0;  // omit unused cand / topk / ik per frame (bit-exact)
 static constexpr uint32_t kPoolCapBf16   = 1u << 1;  // pack hand-off h + taps as BF16 over TCP (opt-in)
 static constexpr uint32_t kPoolCapVision = 1u << 2;  // mirror image token spans (kImages) for remote bias_vl routing
+static constexpr uint32_t kPoolCapTurbo  = 1u << 3;  // mirror live route turbo settings (kTurbo) to remote part layers
 static constexpr uint8_t kHandH    = 1u << 0;
 static constexpr uint8_t kHandPre  = 1u << 1;
 static constexpr uint8_t kHandTopk = 1u << 2;
@@ -672,7 +673,8 @@ bool part_connect(std::string& err) {
     pc = std::make_unique<part::Conn>();
     if (!pc->connect(part_host, part_port, 5000, err)) return false;
     pc->set_timeout(part_timeout_ms * 6);   // (the first answer: the part may still warm up)
-    const uint32_t req_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_env() ? kPoolCapBf16 : 0u) | kPoolCapVision;
+    const uint32_t req_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_env() ? kPoolCapBf16 : 0u) |
+                              kPoolCapVision | kPoolCapTurbo;
     part::Writer w;
     w.put<uint32_t>(2);
     w.put<int32_t>(g.nl);
@@ -714,10 +716,12 @@ bool part_connect(std::string& err) {
     part_pending = false;
     part_failed = false;
     std::fprintf(stderr, "ds4 pool: layers 0-%d here, %d-%d, the head, sampling and the drafter on %s (%s); %zu KV "
-                 "source(s) shipped, %zu bytes a row [v%d%s%s%s%s]\n",
+                 "source(s) shipped, %zu bytes a row [v%d%s%s%s%s%s]\n",
                  K - 1, K, g.nl - 1, pc->peer().c_str(), msg.c_str(), part_srcs.size(), part_hand_row(),
                  part_v2_hdr() ? 2 : 1, part_trim() ? " trim" : "", part_bf16() ? " bf16" : "",
-                 (part_caps & kPoolCapVision) ? " vision" : "", pspec_on() ? " pipespec" : "");
+                 (part_caps & kPoolCapVision) ? " vision" : "", (part_caps & kPoolCapTurbo) ? " turbo" : "",
+                 pspec_on() ? " pipespec" : "");
+    if (turbo_live.active()) part_send_turbo();
     return true;
 }
 // forward()'s end on a front: the window's frame (its tokens, the sources' new rows, the hand-off) built - sent as
@@ -1118,6 +1122,15 @@ void part_send_images() {
         w.put<int64_t>(im.rows ? (int64_t) (im.rows->size() / (size_t) g.dim) : 0);
     }
     part_mirror(part::kImages, w);
+}
+void part_send_turbo() {
+    if (!part_link() || (part_caps & kPoolCapTurbo) == 0) return;
+    part::Writer w;
+    w.put<float>(turbo_live.prior0);
+    w.put<float>(turbo_live.prior1);
+    w.put<float>(turbo_live.off_skip_w);
+    w.put<float>(turbo_live.row_skip_w);
+    part_mirror(part::kTurbo, w);
 }
 bool part_restore_check(int64_t limit, bool here, int64_t here_pos) {
     part::Writer w;
@@ -1616,7 +1629,8 @@ std::string part_session() {
             const int ch = r.get<int32_t>();
             (void) r.get<int32_t>();
             const uint32_t req_caps = (ver >= 2 && r.at + 4 <= r.n) ? r.get<uint32_t>() : 0u;
-            const uint32_t srv_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_srv_ok() ? kPoolCapBf16 : 0u) | kPoolCapVision;
+            const uint32_t srv_caps = (part_trim_env() ? kPoolCapTrim : 0u) | (part_bf16_srv_ok() ? kPoolCapBf16 : 0u) |
+                                      kPoolCapVision | kPoolCapTurbo;
             if (nl != g.nl || dim != g.dim || vocab != g.vocab) ok = false, err = "another model";
             else if (ctx > o.max_context) ok = false, err = "the front's context " + std::to_string(ctx) + " > " +
                                                          std::to_string(o.max_context);
@@ -1625,9 +1639,10 @@ std::string part_session() {
             if (ok) {
                 part_caps = req_caps & srv_caps;
                 char b[160];
-                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d%s%s%s", part_lo, g.nl - 1, chunk,
+                std::snprintf(b, sizeof b, "layers %d-%d, chunk %d%s%s%s%s", part_lo, g.nl - 1, chunk,
                               part_trim() ? ", trim" : "", part_bf16() ? ", bf16" : "",
-                              (part_caps & kPoolCapVision) ? ", vision" : "");
+                              (part_caps & kPoolCapVision) ? ", vision" : "",
+                              (part_caps & kPoolCapTurbo) ? ", turbo" : "");
                 part::Writer h;
                 h.put<int32_t>(0);
                 h.put_str(b);
@@ -1869,6 +1884,17 @@ std::string part_session() {
                 if (len > 0) part_imgs.push_back({s, s + len});
             }
             std::sort(part_imgs.begin(), part_imgs.end());
+            break;
+        }
+        case part::kTurbo: {
+            const float p0 = r.get<float>(), p1 = r.get<float>();
+            const float ow = r.get<float>(), rw = r.get<float>();
+            if (!r.bad) {
+                turbo_live.prior0 = std::isfinite(p0) && p0 > 0.0f ? p0 : 0.0f;
+                turbo_live.prior1 = std::isfinite(p1) && p1 >= 0.0f ? p1 : turbo_live.prior0;
+                turbo_live.off_skip_w = std::isfinite(ow) ? std::max(0.0f, std::min(0.9f, ow)) : 0.0f;
+                turbo_live.row_skip_w = std::isfinite(rw) ? std::max(0.0f, std::min(0.9f, rw)) : 0.0f;
+            }
             break;
         }
         case part::kShm: {   // (a front on this PC: the block its chunks' rows come through)

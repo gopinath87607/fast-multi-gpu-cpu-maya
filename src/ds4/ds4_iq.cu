@@ -2112,10 +2112,10 @@ static bool gu_pair() {
     static const bool on = !(std::getenv("MAYA_IQ_GU_PAIR") && std::getenv("MAYA_IQ_GU_PAIR")[0] == '0');
     return on;
 }
-// (down_kernel's PAIR form for the token windows' experts - opt-in: MAYA_IQ_DN_PAIR=1; off by default)
-static bool dn_pair() {
-    static const bool on = parse_dn_pair_env(std::getenv("MAYA_IQ_DN_PAIR"));
-    return on;
+// (down_kernel's PAIR form for the token windows' experts - opt-in: MAYA_IQ_DN_PAIR=1 [IQ3] or =2/all [all 6 DS4 types]; off by default)
+static int dn_pair_mode() {
+    static const int mode = parse_dn_pair_mode(std::getenv("MAYA_IQ_DN_PAIR"));
+    return mode;
 }
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
@@ -2175,11 +2175,19 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
         if (rp) { pdl_launch(down_kernel<T, NE, 4, false>, g4, kThreads, 0, s, a, ng); return; }
         if (ah) { pdl_launch(down_kernel<T, NE, 1, true>, grid, kThreads, 0, s, a, ng); return; }
     }
-    // (PAIR: 4 rows a warp, RW 2's bits - opt-in via MAYA_IQ_DN_PAIR=1 when n_ff's 32-value sub-blocks do not divide
-    //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
-    //  8 lanes/row runs 9 full iterations)
+    // (PAIR: 4 rows a warp, RW 2's bits - opt-in via MAYA_IQ_DN_PAIR=1 [IQ3] or =2/all [IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/
+    //  IQ3_S/Q2_K, NE=1..8, matching Delta 1.0 STRATA_DOWN72] when n_ff's 32-value sub-blocks do not divide 16 evenly,
+    //  e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's 8 lanes/row runs
+    //  9 full iterations with identical reduction order)
     if constexpr (dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) && !kPersist<T, 0> && kDnRW == 2) {
-        if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
+        if (dn_pair_mode() >= 1 && dn_pair_shape_ok(grid.x, a.n_ff)) {
+            pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
+    } else if constexpr (dn_pair_type_ok_ext(T, NE, kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ3_XXS, kIQ3_S, kQ2_K) &&
+                         kDnRW == 2) {
+        if (dn_pair_mode() >= 2 && dn_pair_shape_ok(grid.x, a.n_ff)) {
             pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
             return;

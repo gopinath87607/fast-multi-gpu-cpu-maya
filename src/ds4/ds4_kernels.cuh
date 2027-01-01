@@ -430,7 +430,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
                    const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f,
-                   bool is_draft = false);
+                   bool is_draft = false, float prior1 = -1.0f, float off_skip_w = 0.0f, float row_skip_w = 0.0f);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -463,7 +463,10 @@ struct RoutePair {
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
-    float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
+    float prior = 0.0f;            // (DS4_ROUTE_PRIOR / DS4_ROUTE_BIAS: row 0 VRAM selection bonus; 0 = exact)
+    float prior1 = -1.0f;          // (DS4_ROUTE_BIAS_ROWS: max draft-row bonus; < 0 uses prior)
+    float off_skip_w = 0.0f;       // (DS4_OFFVRAM_SKIP_W: skip off-VRAM picks with weight share < w; 0 = off)
+    float row_skip_w = 0.0f;       // (DS4_OFFVRAM_SKIP_ROWS: skip off-VRAM picks < w on draft rows t >= 1 only; 0 = off)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
