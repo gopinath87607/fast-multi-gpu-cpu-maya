@@ -259,6 +259,29 @@ Implemented and benchmarked two upgrades inspired by [`musicurgy/delta-inference
 - **100% lossless `MAYA_IQ_DN_PAIR=2` sets brand-new all-time repo records (`28.36 avg5` / `27.85 avg6` / `30.95` reasoning / `32.34 @ 8.1K` / `29.37 @ 32.3K`)** with bit-identical greedy output (`28c61f2cb0b8`), `-429 ms` Linux layer time vs `v6`, and `-2,307 ms` Windows wait once WDDM sits cleanly above the `750 MiB` free floor (`970 MiB` CUDA free via `vram-late.txt`).
 - **100% exact routing beats lossy `DS4_ROUTE_BIAS` on FastMaya's RAM-pinned 5-GPU Dual-Xeon rig (`28.36` vs `26.11` / `25.56`):** Lossy routing bias cuts single-round latency (`-6%` to `-28%`), but shifting trunk routing away from DSpark's training distribution lowers DSpark pos-1 acceptance from `88–97%` to `74–76%`, adding `+10%–22%` more verify rounds (`323 → 356`). Lossy `DS4_ROUTE_BIAS` + `DS4_ANSWER_ROUTE_BIAS=0.0` remains available as an opt-in flag (`0` by default) for low-RAM/SSD (`--mmap-experts on`) setups where avoiding `5.5 ms` NVMe reads dominates.
 
+---
+
+## `EXL3 2.9bpw` `part37` Lossless Verification & Opt-In `kTurbo` A/B (`2027-01-01`)
+
+> **Benchmarks & optimization by Gopi ([@gopinath87607](https://github.com/gopinath87607)) — https://github.com/gopinath87607/fast-multi-gpu-cpu-maya**
+
+Tested the same 3-tier lossless vs opt-in `kTurbo` sweep on **EXL3 `2.9bpw` 5-GPU 1 Gbps RPC `part37`** (`L0..36` on `4× Linux GPUs`, `L37..39` + `96/128` DSpark + Head on `Windows RTX 3080 16 GB`, `[v2 trim bf16 vision turbo]`, `VmSwap=0M`, `PeakEng RSS = 174.4 GiB`, `DS4_KV_GROW: 0 MISMATCH / 0 LATE`):
+
+| Test (`PF / DEC tok/s`) | Previous ATH (`v1_dc`, 100% lossless) | **`t1_exact` (new build, 100% lossless)** | `t2_mild_turbo` (`0.03/0.12` + `skip=0.08`, exact ans) | `t3_strong_turbo` (`0.18` + `skip=0.10`, exact ans) |
+| :--- | :---: | :---: | :---: | :---: |
+| `warmup` (`38t / 13t`) | `22.4 / 21.04` *(sha `623dfd5154bf`)* | `22.2 / 21.41` *(exact sha)* | `22.4 / 21.46` *(exact sha)* | `22.4 / 21.63` *(exact sha)* |
+| `code_256` (`78t / 256t`) | `18.6 / 20.00` | `19.1 / 20.44` | `18.5 / 20.74` | **`18.8 / 21.87`** (`+9.4%`) |
+| `reason_256` (`122t / 256t`) | **`41.3 / 24.46`** | `38.9 / 22.09` | `40.4 / 23.83` (`+7.9%` vs `t1`) | `40.9 / 21.91` |
+| `prefill4k_128` (`8.1K / 128t`) | `519.7` / **`26.16`** | **`529.1`** / `25.19` | `521.6` / `25.87` | `525.4` / `24.91` |
+| `warm_code_256` (`78t / 256t`) | `32.5` / **`26.05`** | `30.5` / `25.45` | `31.1` / `24.94` | `31.1` / `22.96` |
+| **`prefill16k_64` (`32.3K / 64t`)** | `1,086.4 / 22.52` *(sha `beaa59b61866`)* | **`1,099.6 / 23.67`** (**`+11.1%` vs Solo**, exact sha!) | `1,093.2 / 22.48` *(exact sha)* | `1,082.2 / 24.46` *(exact sha `beaa59b61866`)* |
+| **5-Test Avg / 6-Test Avg Decode** | **`23.84` / `23.37 tok/s`** | `23.37` / `23.04 tok/s` | `23.57` / `23.22 tok/s` | `23.22` / `22.96 tok/s` |
+| **Per-Round Latency (Linux + Win)** | `254` rnds · `101.6 + 47.9 = 149.8 ms/r` | `286` rnds · **`98.3 + 44.7 = 143.2 ms/r`** | `272` rnds · `100.4 + 46.5 = 147.2 ms/r` | `297` rnds · **`90.2 + 44.2 = 134.7 ms/r`** (`-6.0%`) |
+
+### Takeaway
+- **100% lossless exact routing wins on both quants** on this RAM-pinned 5-GPU rig (`28.36 avg5` on `UD-Q2_K_XL`, `23.84 avg5` / `23.67 @ 32.3K` [`1,099.6 PF`] on `EXL3 2.9bpw`), while `t3_strong_turbo` cuts per-round latency `-6.0%` (`134.7 ms/r`) at the cost of extra verify rounds from lower DSpark acceptance (`73.2–80.9%`). Both configs keep `kTurbo` off (`0`) by default.
+
+
 
 
 

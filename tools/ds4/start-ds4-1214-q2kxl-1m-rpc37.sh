@@ -33,7 +33,7 @@ try:
 except OSError as e:
     raise SystemExit(
         f"Cannot reach remote part server at {host}:{port} ({e}).\n"
-        f"Start tools/ds4/start-ds4-1214-part39-win.ps1 -PartFrom 37 -DraftVram 64 -CopyGb 12 -CpuThreads 8 on the remote machine first."
+        f"Start tools/ds4/start-ds4-1214-part39-win.ps1 -PackDir C:\\maya-part32\\maya-ds4 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CopyGb 12 -CpuThreads 8 -DnPair 2 on the remote machine first."
     )
 print(f"remote part server reachable at {host}:{port}")
 PY

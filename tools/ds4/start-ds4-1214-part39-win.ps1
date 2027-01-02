@@ -4,7 +4,7 @@
 #   - --part-from 37 (UD-Q2_K_XL, 25.8 GB, 32.35 @ 8.1K / 30.95 reason / 29.93 @ 32.3K / 28.36 avg5 ATH on 32 GB Windows):
 #       -PackDir C:\maya-part32\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CopyGb 12 -CpuThreads 8 -DnPair 2
 #       (11.3 GB VRAM + 100% of spilled experts pinned in Windows RAM via DMA, 0 cold SSD experts)
-#   - --part-from 37 (EXL3 2.9bpw, 24.8 GB, 26.16 @ 8.1K / 26.05 warm / 24.46 reason / 23.84 avg5 record!):
+#   - --part-from 37 (EXL3 2.9bpw, 24.8 GB, 26.16 @ 8.1K / 26.05 warm / 24.46 reason / 23.67 @ 32.3K / 23.84 avg5 record!):
 #       -PackDir C:\maya-part37-29bpw\maya-ds4 -Port 50052 -PartFrom 37 -ReserveMiB 750 -DraftVram 96 -CpuThreads 8
 #       (10.65 GB VRAM + 784 MiB free above WDDM floor + 100% RAM-backed spill, -22.5 GiB Linux RAM!)
 #   - --part-from 36 (UD-Q2_K_XL, 31.1 GB, 26.50 tok/s 5-test avg on 32 GB Windows):

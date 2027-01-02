@@ -217,7 +217,7 @@ def build_quant_overview() -> str:
     )
     out.append(
         f'<text x="{qx + 18}" y="{qy + qh - 9}" class="axis">'
-        f'Long-ctx: 1.60bpw @121K (24.0), Q2_K_XL 5-GPU @32K (29.9) / Solo (26.4), 2.9bpw @32K (22.5) / @450K (24.9), IQ3 @474K+ (15.0).</text>'
+        f'Long-ctx: 1.60bpw @121K (24.0), Q2_K_XL 5-GPU @32K (29.9) / Solo (26.4), 2.9bpw @32K (23.7) / @450K (24.9), IQ3 @474K+ (15.0).</text>'
     )
 
     # ---- Panel C (Bottom Full Width): Exact Winning Flag Recipes per Quant ----
@@ -232,10 +232,10 @@ def build_quant_overview() -> str:
             C_EMERALD,
             "Solo & RPC Front: DS4_KV_GROW=1 (+147 slots) DS4_RECENT_SCORE=1 DS4_ROUTE_PRED=1 DS4_EG_IOURING=1 DS4_EXL3_LEND=3 DS4_RECENT=32 DS4_EXL3_DIRECT_SWAPS=1 MAYA_IQ_DN_PAIR=2",
             "GPU TC & Fusions: DS4_Q8MV_TC=2 DS4_BF16_TC=1 DS4_HC_STREAM=0 MAYA_DS4_ATTN_OL=1 DS4_LATE_POST=1 DS4_HC_MIX_SPLIT=1 DS4_PUB_FOLD=1 DS4_ROUTE_WARP=1 DS4_DRAFT_DENSE_Q8=1",
-            "5-GPU RPC v6:     --remote-part 10.0.0.2:50052 MAYA_MIXED_FRONT=37 DS4_POOL_TRIM=1 DS4_POOL_BF16=1 (87 MB wire!) + Win RTX 3080 -PartFrom 37 -DraftVram 96 -CopyGb 12 -CpuThreads 8",
+            "5-GPU RPC v6+DN2: --remote-part 10.0.0.2:50052 MAYA_MIXED_FRONT=37 DS4_POOL_TRIM=1 DS4_POOL_BF16=1 (86.2 MB wire!) + Win RTX 3080 -PartFrom 37 -DraftVram 96 -CopyGb 12 -DnPair 2",
         ),
         (
-            "EXL3 2.9bpw (199 GB)  —  Solo 22.03 avg5 (544/1,112/1,365 PF)  ·  5-GPU RPC (part37): 23.84 avg5 (+8.2%) · 26.16 @8K · 26.05 warm · 24.46 reason · 22.52 @32K",
+            "EXL3 2.9bpw (199 GB)  —  Solo 22.03 avg5 (544/1,112/1,365 PF)  ·  5-GPU RPC (part37): 23.84 avg5 (+8.2%) · 26.16 @8K · 26.05 warm · 24.46 reason · 23.67 @32K",
             C_AMBER,
             "Placement & RAM:   --reserve-mib 380  DS4_SPLIT=5,5,5,6,6@0,2@1,2@2,9@3  DS4_SPLIT_CYCLIC=1  DS4_PACKED_INTERLEAVE=2  DS4_KV_GROW=1 (+154 slots)  DS4_ROUTE_PRED=1  ARENA_THP=0",
             "Stream & Drafter:  DS4_EXL3_STREAM=2 (AUTO=1, CE=0, FP16=1, SAIL=1, PEER_MAX=2,1,1,2)  DS4_EXL3_PREFETCH=2,1,1,2  MAYA_DS4_DRAFT_COST=1  DS4_MARKOV_MARGIN=12.0  --dspark-conf 0.60",
@@ -818,7 +818,7 @@ def build_5gpu_rpc() -> str:
         ("v1 FP32 Baseline (Q2)", "92,192 B/row", 175.4, 226, "15.01s wait · 26.13 avg5", C_SLATE),
         ("v2 trim + idle-settle (Q2)", "84,000 B/row (bit-exact)", 157.5, 166, "14.83s wait · 26.71 avg5 (-26.5% send)", C_CYAN),
         ("v6 Q8+DN2 + BF16 (Q2)", "43,040 B/row (-53.3%!)", 86.2, 71, "28.36 avg5 ATH · 32.35 @8K · 30.95 reason · 29.93 @32K", C_EMERALD),
-        ("v2 BF16 + DraftCost (2.9bpw)", "43,040 B/row (-53.3%!)", 83.2, 72, "23.84 avg5 (+8.2%) · 26.16 @8K · 26.05 warm · -20.7G RAM", C_AMBER),
+        ("v2 BF16 + DraftCost (2.9bpw)", "43,040 B/row (-53.3%!)", 83.2, 72, "23.84 avg5 (+8.2%) · 26.16 @8K · 23.67 @32K · -20.7G RAM", C_AMBER),
     ]
     bar_x = bx + 18
     bar_w = bw2 - 36
